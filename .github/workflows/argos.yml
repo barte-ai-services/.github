@@ -488,13 +488,14 @@ jobs:
           rm -f "$links"
           # O checkout é do runner e o contêiner roda como root: sem o safe.directory, o git do contêiner
           # recusa o repositório («dubious ownership») e o roteamento não acha o diff.
-          # #60: the caller's pipeline results, written by the runner and mounted read-only. Anything but a JSON
-          # array or object is the caller's defect, and the review does not run on it.
+          # #60: the caller's pipeline results, written by the runner and mounted read-only. Anything but one JSON
+          # array or object is the caller's defect, and the review does not run on it: `-s` reads every document,
+          # since `jq -e` alone takes its status from the last one.
           checks_mount=()
           checks_arg=()
           if [ -n "$ARGOS_CHECKS" ]; then
             checks_file="$RUNNER_TEMP/argos-checks.json"
-            if ! printf '%s' "$ARGOS_CHECKS" | jq -e 'type == "array" or type == "object"' > /dev/null 2>&1; then
+            if ! printf '%s' "$ARGOS_CHECKS" | jq -e -s 'length == 1 and (.[0] | type == "array" or type == "object")' > /dev/null 2>&1; then
               echo "::error::the input checks is not a JSON array or object"
               exit 1
             fi

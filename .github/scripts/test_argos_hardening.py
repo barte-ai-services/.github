@@ -890,7 +890,7 @@ class PipelineChecksInput(unittest.TestCase):
 
     def test_checks_that_are_not_a_json_array_or_object_stop_the_step(self) -> None:
         """#60/AC-2"""
-        for bad in ("not json", '"a string"', "42"):
+        for bad in ("not json", '"a string"', "42", "null", "  ", '"x" []', "{} {}"):
             with self.subTest(bad=bad):
                 self.ws.args_file.unlink(missing_ok=True)
                 done, _ = self.ws.run(ARGOS_CHECKS=bad)
