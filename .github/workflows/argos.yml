@@ -13,6 +13,14 @@ name: argos
 # como antes e o comentário diz que o parecer não considera o CI. O reusable não pede as duas permissões:
 # um reusable que pede mais do que o caller dá derruba o workflow.
 #
+# The deterministic pipeline's results can also come from the caller, in the input `checks` (#60): the JSON of
+# `toJSON(needs)` or an array of {name, conclusion, url?, summary?}. The Argos reads it as the file `--checks`,
+# its prompt and the Decisor's dossier get it, and the Argos neither waits nor reads the commit's checks from the
+# API. A caller uses it when the API's list misleads: it keeps every run of the same commit, so a `ci` cancelled
+# by a newer run or the failed argos/verdict of the draft run reads as a red check. The caller that passes it
+# runs its review job after the pipeline (`needs`), so the Argos reads a finished pipeline. The value is data:
+# it reaches the step by env, is checked to be a JSON array or object, and goes into the container read-only.
+#
 # Quem decide o merge é o parecer do Argos, e não o Decisor (decisão do Fernando de 12/11/2026, em
 # barte-ai-services/.github#45):
 #   - approve com 0 bloqueantes e warnings: o Erodos faz uma rodada de autofix dos warnings mecânicos
@@ -188,6 +196,10 @@ on:
         default: ""
       environment:
         description: "O environment em que o job roda e de que lê o secret ARGOS_APP_PRIVATE_KEY. Vazio: o job não declara environment."
+        type: string
+        default: ""
+      checks:
+        description: "The deterministic pipeline's results, as JSON (`toJSON(needs)` or an array of {name, conclusion}). Empty: the Argos reads the commit's checks from the API, as before."
         type: string
         default: ""
     secrets:
@@ -370,6 +382,8 @@ jobs:
           # The Erodos pushes only with the app's token: a push by the github.token would not start the new review.
           ARGOS_FIX: ${{ inputs.fix && steps.push.outputs.token != '' }}
           ARGOS_MAX_ROUNDS: ${{ inputs.max-rounds }}
+          # #60: the pipeline's results, data only: read from env, never interpolated into the script.
+          ARGOS_CHECKS: ${{ inputs.checks }}
           ARGOS_PUSH_TOKEN: ${{ steps.push.outputs.token }}
           # Not passed to the container: only the leak check below reads it. (#50)
           APP_TOKEN: ${{ steps.app.outputs.token }}
@@ -474,6 +488,20 @@ jobs:
           rm -f "$links"
           # O checkout é do runner e o contêiner roda como root: sem o safe.directory, o git do contêiner
           # recusa o repositório («dubious ownership») e o roteamento não acha o diff.
+          # #60: the caller's pipeline results, written by the runner and mounted read-only. Anything but a JSON
+          # array or object is the caller's defect, and the review does not run on it.
+          checks_mount=()
+          checks_arg=()
+          if [ -n "$ARGOS_CHECKS" ]; then
+            checks_file="$RUNNER_TEMP/argos-checks.json"
+            if ! printf '%s' "$ARGOS_CHECKS" | jq -e 'type == "array" or type == "object"' > /dev/null 2>&1; then
+              echo "::error::the input checks is not a JSON array or object"
+              exit 1
+            fi
+            printf '%s' "$ARGOS_CHECKS" > "$checks_file"
+            checks_mount=(-v "$checks_file:/github/checks.json:ro")
+            checks_arg=(--checks /github/checks.json)
+          fi
           set +e
           # The event goes in read-only: the runtime reads from it whether the head is of this repository and
           # its branch, which is where the Erodos pushes. The Erodos pushes from the copy: it names the remote (#50)
@@ -495,7 +523,8 @@ jobs:
             -e GIT_CONFIG_COUNT=2 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
             -e GIT_CONFIG_KEY_1=diff.ignoreSubmodules -e GIT_CONFIG_VALUE_1=all \
             -v "$repo_copy:/repo" -w /repo \
-            "$ARGOS_IMAGE" --pr "$PR" --changed "$BASE...$HEAD" \
+            "${checks_mount[@]}" \
+            "$ARGOS_IMAGE" --pr "$PR" --changed "$BASE...$HEAD" "${checks_arg[@]}" \
             > "$RUNNER_TEMP/review.json" 2> "$RUNNER_TEMP/review.log"
           status=$?
           set -e
