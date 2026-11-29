@@ -1,8 +1,21 @@
 name: argos
 
 # Reusable: o Argos, o revisor da Ahrena (ahrenatechnology/ahrena-agents), lê o PR contra as regras do
-# ahrena-framework e publica o parecer no PR. É a primeira coisa que olha um PR na Barte: roda em paralelo
-# ao CI e não soma tempo a ele.
+# ahrena-framework e publica o parecer no PR.
+#
+# The Argos reviews a finished pipeline (#62): before the review, the job waits for the newest run of the caller's
+# `ci-workflow` (default `ci.yml`) on the PR's head and hands its jobs to the Argos as `checks`, which reach its
+# prompt and the Decisor's dossier. On a push, an opened or a reopened, runs created before the event do not count
+# (the API may list the old run first); a ready_for_review starts no run, so the head's last one counts. A red ci
+# reaches the Argos as a red check, which it holds as a blocker. The job reads the runs with the github.token, so the
+# caller gives `actions: read` (the Argos app has no Actions permission). Without it, without the workflow, or with
+# no run of the head in 5 min, the step warns and the Argos reviews as before; a ci that does not finish in 40 min
+# reaches it as timed_out. A caller that passes `checks` itself waits for nothing here; `ci-workflow: ''` turns the
+# wait off. Only a run of the caller's own repository counts, and the job names, which the head's ci.yml writes,
+# reach the Argos without control characters and cut at 100 characters. `actions: read` also reaches the
+# github.token the container gets as GH_TOKEN: it reads the repository's runs, logs and artifacts. The model has no
+# Bash, WebFetch or /proc there, so it cannot use the token; a separate job with its own permissions would keep it
+# out, but a reusable job that asks for more than the caller gives fails, and callers differ (issues: write).
 #
 # O Argos só lê: as ferramentas dele são Read, Grep e Glob, ele não sobe a aplicação, não builda e não roda
 # teste.
@@ -60,8 +73,9 @@ name: argos
 #     contents: read
 #     pull-requests: write
 #     issues: write   # os follow-ups, enquanto o app do Argos não tem Issues: write
-#     checks: read
+#     checks: read    # o resultado do CI, que o Argos lê quando não há execução do ci para esperar
 #     statuses: read
+#     actions: read   # o ci do head, que o Argos espera e lê antes do parecer (#62)
 #   jobs:
 #     argos:
 #       uses: barte-ai-services/.github/.github/workflows/argos.yml@main
@@ -198,6 +212,10 @@ on:
         description: "O environment em que o job roda e de que lê o secret ARGOS_APP_PRIVATE_KEY. Vazio: o job não declara environment."
         type: string
         default: ""
+      ci-workflow:
+        description: "The file name of the caller's ci workflow, whose newest pull_request run on the head the Argos waits for and reads (#62). Empty: no wait. Ignored when `checks` is given."
+        type: string
+        default: ci.yml
       checks:
         description: "The deterministic pipeline's results, as JSON (`toJSON(needs)` or an array of {name, conclusion}). Empty: the Argos reads the commit's checks from the API, as before."
         type: string
@@ -237,7 +255,8 @@ jobs:
     # null é o valor de uma expressão que deixa o campo sem valor. (#50)
     environment: ${{ inputs.environment || null }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The review's 30 min, after up to 40 min of waiting for the ci (#62).
+    timeout-minutes: 75
     # A new push supersedes the review of the previous one, except the Erodos's own push: it lands while the
     # run that made it still posts the opinion, so the new review waits for it instead of cancelling it.
     concurrency:
@@ -367,6 +386,76 @@ jobs:
             fi
           } >> "$GITHUB_OUTPUT"
 
+      # #62: see the top of this file. Every value comes by env; the API's answers are data, read with jq.
+      - name: o ci do head, antes da review
+        id: ci
+        if: inputs.checks == '' && inputs.ci-workflow != '' && steps.inherit.outputs.inherited != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CI_WORKFLOW: ${{ inputs.ci-workflow }}
+          ACTION: ${{ github.event.action }}
+          EVENT_AT: ${{ github.event.pull_request.updated_at }}
+          WAIT_SECONDS: '2400'
+          START_SECONDS: '300'
+          POLL_SECONDS: '30'
+        run: |
+          since=0
+          case "$ACTION" in
+            opened | reopened | synchronize) since=$(( $(jq -rn --arg at "$EVENT_AT" '$at | fromdate') - 120 )) ;;
+          esac
+          now=$(date +%s)
+          deadline=$(( now + WAIT_SECONDS ))
+          start_deadline=$(( now + START_SECONDS ))
+          runs="repos/$REPO/actions/workflows/$CI_WORKFLOW/runs?head_sha=$HEAD&event=pull_request&per_page=50"
+          # A 404, or a 403 that is not a rate limit: the caller gives no actions: read, or has no such workflow.
+          denied() {
+            grep -qE 'HTTP 404|Resource not accessible by integration' "$RUNNER_TEMP/ci.err" &&
+              ! grep -qi 'rate limit' "$RUNNER_TEMP/ci.err"
+          }
+          # Any other failure of the API is passing: the next poll tries again, until the deadline.
+          run=""
+          while :; do
+            # Only a run of this repository: a fork's PR can run the ci on the same head SHA.
+            if found="$(gh api "$runs" 2> "$RUNNER_TEMP/ci.err" | jq -c --arg repo "$REPO" --argjson since "$since" \
+                '[.workflow_runs[] | select(.head_repository.full_name == $repo and (.created_at | fromdate) >= $since)]
+                | sort_by(.created_at) | last // empty | {id, status, conclusion}')"; then
+              run="${found:-$run}"
+              if [ -n "$run" ] && [ "$(jq -r .status <<<"$run")" = completed ]; then break; fi
+            elif denied; then
+              echo "::warning::the job cannot read the runs of $CI_WORKFLOW (the caller gives no actions: read, or the workflow does not exist): the Argos reviews without the ci"
+              exit 0
+            fi
+            if [ -z "$run" ] && [ "$(date +%s)" -ge "$start_deadline" ]; then
+              echo "::warning::no run of $CI_WORKFLOW for $HEAD in $START_SECONDS seconds: the Argos reviews without the ci"
+              exit 0
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::warning::the ci of $HEAD did not finish in $WAIT_SECONDS seconds"
+              jq -cn --arg name "$CI_WORKFLOW" '[{name: $name, conclusion: "timed_out"}]' | sed 's/^/checks=/' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep "$POLL_SECONDS"
+          done
+          id="$(jq -r .id <<<"$run")"
+          conclusion="$(jq -r .conclusion <<<"$run")"
+          echo "the $CI_WORKFLOW run $id of $HEAD ended $conclusion"
+          # The jobs, retried like the runs; without them, the run's own conclusion reaches the Argos.
+          for _ in 1 2 3 4 5; do
+            if gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" --paginate > "$RUNNER_TEMP/ci-jobs.json" 2> "$RUNNER_TEMP/ci.err"; then
+              # The head's ci.yml names its jobs, so a name is untrusted text: no control character, at most 100 characters.
+              if checks="$(jq -cs '[.[].jobs[] | {name: (.name // "" | gsub("[[:cntrl:]]"; "") | .[0:100]), conclusion,
+                  url: .html_url}]' "$RUNNER_TEMP/ci-jobs.json")"; then
+                echo "checks=$checks" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+            sleep "$POLL_SECONDS"
+          done
+          echo "::warning::the jobs of the run $id could not be read: the Argos gets the run's conclusion"
+          jq -cn --arg name "$CI_WORKFLOW" --arg conclusion "$conclusion" '[{name: $name, conclusion: $conclusion}]' \
+            | sed 's/^/checks=/' >> "$GITHUB_OUTPUT"
+
       - name: o Argos lê o PR
         id: argos
         env:
@@ -383,7 +472,8 @@ jobs:
           ARGOS_FIX: ${{ inputs.fix && steps.push.outputs.token != '' }}
           ARGOS_MAX_ROUNDS: ${{ inputs.max-rounds }}
           # #60: the pipeline's results, data only: read from env, never interpolated into the script.
-          ARGOS_CHECKS: ${{ inputs.checks }}
+          # #62: or the ci run the step above waited for.
+          ARGOS_CHECKS: ${{ inputs.checks || steps.ci.outputs.checks }}
           ARGOS_PUSH_TOKEN: ${{ steps.push.outputs.token }}
           # Not passed to the container: only the leak check below reads it. (#50)
           APP_TOKEN: ${{ steps.app.outputs.token }}
