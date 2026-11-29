@@ -444,10 +444,11 @@ jobs:
           for _ in 1 2 3 4 5; do
             if gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" --paginate > "$RUNNER_TEMP/ci-jobs.json" 2> "$RUNNER_TEMP/ci.err"; then
               # The head's ci.yml names its jobs, so a name is untrusted text: no control character, at most 100 characters.
-              checks="$(jq -cs '[.[].jobs[] | {name: (.name | gsub("[[:cntrl:]]"; "") | .[0:100]), conclusion, url: .html_url}]' \
-                "$RUNNER_TEMP/ci-jobs.json")"
-              echo "checks=$checks" >> "$GITHUB_OUTPUT"
-              exit 0
+              if checks="$(jq -cs '[.[].jobs[] | {name: (.name // "" | gsub("[[:cntrl:]]"; "") | .[0:100]), conclusion,
+                  url: .html_url}]' "$RUNNER_TEMP/ci-jobs.json")"; then
+                echo "checks=$checks" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
             fi
             sleep "$POLL_SECONDS"
           done
