@@ -856,5 +856,54 @@ class NestedGitlink(unittest.TestCase):
             self.assertFalse(self.marker.exists(), f"`git {' '.join(args)}` ran the nested fsmonitor")
 
 
+class PipelineChecksInput(unittest.TestCase):
+    """#60: the caller's pipeline results reach the Argos as a read-only file, as data."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = Workspace(Path(self.tmp.name))
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_the_checks_go_in_read_only_with_the_checks_argument(self) -> None:
+        """#60/AC-1"""
+        checks = json.dumps({"ci": {"result": "success"}, "bscp": {"result": "success"}})
+        done, _ = self.ws.run(ARGOS_CHECKS=checks)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        args = self.ws.docker_args()
+        mount = next(args[i + 1] for i, a in enumerate(args) if a == "-v" and args[i + 1].endswith(":/github/checks.json:ro"))
+        source = Path(mount.split(":")[0])
+        self.assertEqual(source.parent, self.ws.temp)
+        self.assertEqual(json.loads(source.read_text()), json.loads(checks))
+        image = args.index("image@sha256:0")
+        self.assertEqual(args[image + 1 :][-2:], ["--checks", "/github/checks.json"])
+
+    def test_without_checks_the_docker_run_is_unchanged(self) -> None:
+        """#60/AC-1"""
+        done, _ = self.ws.run(ARGOS_CHECKS="")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        args = self.ws.docker_args()
+        self.assertNotIn("--checks", args)
+        self.assertFalse(any(a.endswith(":/github/checks.json:ro") for a in args))
+        self.assertEqual(args[-5:], ["image@sha256:0", "--pr", "1", "--changed", f"main...{SHA}"])
+
+    def test_checks_that_are_not_a_json_array_or_object_stop_the_step(self) -> None:
+        """#60/AC-2"""
+        for bad in ("not json", '"a string"', "42", "null", "  ", '"x" []', "{} {}"):
+            with self.subTest(bad=bad):
+                self.ws.args_file.unlink(missing_ok=True)
+                done, _ = self.ws.run(ARGOS_CHECKS=bad)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("the input checks is not a JSON array or object", done.stdout)
+                self.assertFalse(self.ws.args_file.exists(), "the Argos did not run")
+
+    def test_the_checks_reach_the_step_by_env_only(self) -> None:
+        """#60/AC-3"""
+        self.assertIn("          ARGOS_CHECKS: ${{ inputs.checks }}\n", TEXT)
+        self.assertEqual(TEXT.count("inputs.checks"), 1)
+        self.assertNotIn("${{ inputs.checks }}", step_script("argos"))
+
+
 if __name__ == "__main__":
     unittest.main()
