@@ -27,9 +27,12 @@ JOBS = [
 # is a sequence: each call reads the next file, and the last one repeats. A file `error` makes every call fail with
 # its text on stderr, as gh does on an HTTP error.
 FAKE_GH = """#!/bin/bash
-path="$2"; filter="$4"
+path="$2"; filter="${4:-.}"
 echo "$path" >> "$FIXTURES/calls"
 if [ -f "$FIXTURES/error" ]; then cat "$FIXTURES/error" >&2; exit 1; fi
+case "$path" in
+  */jobs*) if [ -f "$FIXTURES/jobs-error" ]; then echo "gh: Server Error (HTTP 502)" >&2; exit 1; fi ;;
+esac
 case "$path" in
   */actions/workflows/ci.yml/runs*)
     n=$(cat "$FIXTURES/count" 2>/dev/null || echo 0)
@@ -43,8 +46,16 @@ jq "$filter" "$file"
 """
 
 
-def ci_run(run_id: int, status: str, conclusion: str | None, created: str) -> dict[str, object]:
-    return {"id": run_id, "status": status, "conclusion": conclusion, "created_at": created}
+def ci_run(
+    run_id: int, status: str, conclusion: str | None, created: str, repo: str = "o/r"
+) -> dict[str, object]:
+    return {
+        "id": run_id,
+        "status": status,
+        "conclusion": conclusion,
+        "created_at": created,
+        "head_repository": {"full_name": repo},
+    }
 
 
 class WaitsForTheCi(unittest.TestCase):
@@ -134,6 +145,30 @@ class WaitsForTheCi(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
         self.assertIn("run 7 of", done.stdout)
 
+    def test_a_run_of_a_fork_on_the_same_head_is_not_read(self) -> None:
+        """#62/AC-1: a fork's PR can run the ci on the same SHA, later than the PR's own run."""
+        self.runs(
+            [
+                ci_run(7, "completed", "failure", "2026-11-29T10:00:10Z"),
+                ci_run(8, "completed", "success", "2026-11-29T10:00:20Z", repo="fork/r"),
+            ]
+        )
+        done = self.run_step()
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertIn("run 7 of", done.stdout)
+
+    def test_a_job_name_is_cut_and_has_no_control_character(self) -> None:
+        """#62/AC-1: the head's ci.yml names its jobs, and the name reaches a model."""
+        name = "line\nchecks=forged\u0007" + "x" * 200
+        (self.fixtures / "jobs.json").write_text(
+            json.dumps({"jobs": [{"name": name, "conclusion": "success", "html_url": "u"}]})
+        )
+        self.runs([ci_run(7, "completed", "success", "2026-11-29T10:00:10Z")])
+        done = self.run_step()
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        [job] = self.checks()
+        self.assertEqual(job["name"], ("linechecks=forged" + "x" * 200)[:100])
+
     def test_ready_for_review_reads_the_last_run(self) -> None:
         """#62/AC-2: marking a draft ready starts no run, so the head's last one counts."""
         self.runs([ci_run(6, "completed", "success", "2026-11-29T09:00:00Z")])
@@ -157,6 +192,33 @@ class WaitsForTheCi(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
                 self.assertIn("::warning::the job cannot read the runs", done.stdout)
                 self.assertEqual(self.output.read_text(), "")
+
+    def test_a_rate_limit_is_not_read_as_a_missing_permission(self) -> None:
+        """#62/AC-3: GitHub answers a rate limit with a 403 too."""
+        (self.fixtures / "error").write_text("gh: API rate limit exceeded for installation (HTTP 403)")
+        self.runs([ci_run(7, "completed", "success", "2026-11-29T10:00:10Z")])
+        fixer = subprocess.Popen(["bash", "-c", f"sleep 1; rm {self.fixtures / 'error'}"])
+        done = self.run_step(POLL_SECONDS="1")
+        fixer.wait()
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertNotIn("cannot read the runs", done.stdout)
+        self.assertIn("run 7 of", done.stdout)
+
+    def test_without_the_jobs_the_argos_gets_the_run_s_conclusion(self) -> None:
+        """#62/AC-3: a failure of the jobs call does not leave the PR without a review."""
+        (self.fixtures / "jobs-error").write_text("")
+        self.runs([ci_run(7, "completed", "failure", "2026-11-29T10:00:10Z")])
+        done = self.run_step()
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertEqual(self.checks(), [{"name": "ci.yml", "conclusion": "failure"}])
+
+    def test_api_failures_without_a_run_end_at_the_start_deadline(self) -> None:
+        """#62/AC-3: not as a timed_out ci, which the Argos would hold."""
+        (self.fixtures / "error").write_text("gh: Server Error (HTTP 502)")
+        done = self.run_step(START_SECONDS="0")
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertIn("::warning::no run of ci.yml", done.stdout)
+        self.assertEqual(self.output.read_text(), "")
 
     def test_with_no_run_of_the_head_the_argos_reviews_as_before(self) -> None:
         """#62/AC-3"""
@@ -197,10 +259,11 @@ class TheStepInTheWorkflow(unittest.TestCase):
         self.assertIn("          WAIT_SECONDS: '2400'\n", TEXT)
 
     def test_the_header_asks_the_caller_for_actions_read(self) -> None:
-        """#62/AC-4"""
-        self.assertIn("#     actions: read", TEXT)
-        template = Path(__file__).resolve().parents[2] / "workflow-templates" / "argos.yml"
-        self.assertIn("  actions: read", template.read_text(encoding="utf-8"))
+        """#62/AC-4: and keeps checks: read and statuses: read, which the Argos reads without a run to wait for."""
+        template = (Path(__file__).resolve().parents[2] / "workflow-templates" / "argos.yml").read_text(encoding="utf-8")
+        for scope in ("actions", "checks", "statuses"):
+            self.assertIn(f"#     {scope}: read", TEXT)
+            self.assertIn(f"\n  {scope}: read", template)
 
 
 if __name__ == "__main__":

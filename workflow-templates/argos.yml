@@ -11,6 +11,8 @@ permissions:
   contents: read
   pull-requests: write
   issues: write # os follow-ups dos warnings, enquanto o app do Argos não tem Issues: write
+  checks: read # o resultado do CI, que o Argos lê quando não há execução do ci para esperar
+  statuses: read
   actions: read # o ci do head, que o Argos espera e lê antes do parecer
 
 jobs:
