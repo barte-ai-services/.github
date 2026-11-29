@@ -899,10 +899,10 @@ class PipelineChecksInput(unittest.TestCase):
                 self.assertFalse(self.ws.args_file.exists(), "the Argos did not run")
 
     def test_the_checks_reach_the_step_by_env_only(self) -> None:
-        """#60/AC-3"""
-        self.assertIn("          ARGOS_CHECKS: ${{ inputs.checks }}\n", TEXT)
-        self.assertEqual(TEXT.count("inputs.checks"), 1)
-        self.assertNotIn("${{ inputs.checks }}", step_script("argos"))
+        """#60/AC-3, and #62: the caller's checks, or else the ci run the job waited for."""
+        self.assertIn("          ARGOS_CHECKS: ${{ inputs.checks || steps.ci.outputs.checks }}\n", TEXT)
+        self.assertEqual(TEXT.count("${{ inputs.checks"), 1)
+        self.assertNotIn("inputs.checks", step_script("argos"))
 
 
 if __name__ == "__main__":
