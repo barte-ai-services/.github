@@ -1,0 +1,15 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  handbook:
+    uses: barte-ai-services/.github/.github/workflows/handbook-check.yml@main
+    permissions:
+      contents: read
