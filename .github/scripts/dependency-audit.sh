@@ -143,6 +143,7 @@ for name in ${private//,/ }; do
 done
 
 results="$work/osv.json"
+code=0 # #67: the osv-scanner's exit code, handed to the evaluator below
 if [ ${#lockfiles[@]} -eq 0 ]; then
   echo "aviso: nenhum lockfile encontrado em $root (uv.lock, pnpm-lock.yaml, package-lock.json, go.sum, Cargo.lock); nada a auditar"
   echo '{"results": []}' > "$results"
@@ -157,7 +158,10 @@ else
     echo "aviso: o osv-scanner nao achou pacotes nos lockfiles; nada a auditar"
     echo '{"results": []}' > "$results"
   elif [ "$code" -gt 1 ] || [ ! -s "$results" ]; then
-    tail -n 15 "$work/osv.err" >&2
+    # #67: named fields only: the lockfiles the scanner could not read, never its error text or the runner's paths
+    for lock in "${lockfiles[@]}"; do
+      ! grep -qF "${lock#/}: could not extract" "$work/osv.err" || echo "lockfile ilegivel: ${lock#"$root"/}" >&2
+    done
     die "osv-scanner falhou (saida $code); a auditoria falha fechada"
   fi
   grep -E 'has been filtered out|Filtered [0-9]+ ignored' "$work/osv.err" || true
@@ -165,6 +169,7 @@ fi
 
 eval_args=(--results "$results" --root "$root")
 [ -z "$exceptions" ] || eval_args+=(--exceptions "$exceptions")
+eval_args+=(--scanner-exit "$code")
 code=0; python3 -I "$here/dependency_audit.py" "${eval_args[@]}" > "$work/report.txt" || code=$?
 cat "$work/report.txt"
 if [ -n "$summary" ]; then

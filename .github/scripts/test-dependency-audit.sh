@@ -143,5 +143,8 @@ printf '{"name":"x","version":"1.0.0","lockfileVersion":3,"requires":true,"packa
 check lockfile-without-packages-passes 0 'passou' "$r"
 r="$work/mono"; lodash_npm "$r/web"; idna_uv "$r/api"
 check monorepo-audits-every-lockfile 1 'package-lock\.json.*|uv\.lock' "$r"
+r="$work/corrupt"; mkdir -p "$r"; printf '{"lockfileVersion"' > "$r/package-lock.json"
+check corrupt-lockfile-is-a-tool-error-naming-the-lockfile 2 'lockfile ilegivel: package-lock\.json' "$r"
+if grep -qE 'could not extract|unexpected end' "$work/out.$case_n"; then echo "FAIL corrupt-lockfile-log: a saida traz o texto do erro do osv-scanner"; fail=1; fi
 check unknown-flag-is-a-usage-error 2 '' "$r" --nope
 exit "$fail"

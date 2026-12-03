@@ -14,7 +14,8 @@ vulnerability's id or any alias (CVE, GHSA, PYSEC, GO). The date is the review d
 the exception is expired from the next. A malformed line and an expired exception fail the audit; an exception that
 matches nothing is a notice.
 
-Exit codes: 0 pass, 1 a blocking finding or an expired or malformed exception, 2 usage or unreadable input.
+Exit codes: 0 pass, 1 a blocking finding or an expired or malformed exception, 2 usage or unreadable input, a report
+without a results list, or an osv-scanner exit 1 (--scanner-exit) with no finding found.
 """
 
 from __future__ import annotations
@@ -171,13 +172,29 @@ def _group_finding(group: Json, by_id: dict[str, Json], pkg: Json, lockfile: str
     return finding, names
 
 
+def _orphan_finding(record: Json, pkg: Json, lockfile: str) -> tuple[Finding, set[str]]:
+    """#67: a vulnerability that no group lists is its own finding, classified from its own record alone."""
+    names = {record["id"]} | set(record.get("aliases", []))
+    severity, blocking = classify({}, [record])
+    p = pkg.get("package", {})
+    ids = (record["id"],) + tuple(a for a in sorted(names) if a != record["id"])
+    finding = Finding(
+        ids, p.get("name", "?"), p.get("version", "?"), p.get("ecosystem", "?"),
+        lockfile, severity, blocking, _fixed_version([record], p), None,
+    )
+    return finding, names
+
+
 def _findings(osv: Json, root: str | None) -> list[tuple[Finding, set[str]]]:
     out: list[tuple[Finding, set[str]]] = []
-    for result in osv.get("results", []):
+    for result in osv["results"]:
         lockfile = _relative(result.get("source", {}).get("path", "?"), root)
         for pkg in result.get("packages", []):
             by_id = {v["id"]: v for v in pkg.get("vulnerabilities", [])}
-            out += [_group_finding(grp, by_id, pkg, lockfile) for grp in pkg.get("groups", [])]
+            groups = pkg.get("groups", [])
+            out += [_group_finding(grp, by_id, pkg, lockfile) for grp in groups]
+            grouped = {i for grp in groups for i in grp.get("ids", [])}
+            out += [_orphan_finding(v, pkg, lockfile) for vid, v in by_id.items() if vid not in grouped]
     return out
 
 
@@ -229,6 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--results", help="osv-scanner JSON file; default: stdin")
     parser.add_argument("--exceptions", help="exceptions file; absent: no exceptions; given and missing: error")
     parser.add_argument("--today", help="AAAA-MM-DD; default: today in UTC (tests inject it)")
+    parser.add_argument("--scanner-exit", type=int, default=0, help="osv-scanner's exit code; 1 with no finding is a tool error")
     parser.add_argument("--root", help="directory the lockfile paths are shown relative to")
     try:
         args = parser.parse_args(argv)
@@ -249,8 +267,14 @@ def main(argv: list[str] | None = None) -> int:
     if not isinstance(osv, dict):
         print("dependency-audit: erro: o JSON do osv-scanner nao e um objeto", file=sys.stderr)
         return 2
+    if not isinstance(osv.get("results"), list):
+        print("dependency-audit: erro: o JSON do osv-scanner nao tem a lista results", file=sys.stderr)
+        return 2
     exceptions, errors = parse_exceptions(text)
     report = evaluate(osv, exceptions, today, args.root)
+    if args.scanner_exit == 1 and not report.findings:
+        print("dependency-audit: erro: o osv-scanner saiu 1 (achou vulnerabilidade) e o avaliador nao achou nenhuma", file=sys.stderr)
+        return 2
     report.malformed = errors
     print("\n".join(render(report)))
     return 1 if report.failed else 0

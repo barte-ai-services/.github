@@ -143,6 +143,79 @@ class BlockingFindings(unittest.TestCase):
         self.assertEqual(audit({"results": []})[0], 0)
 
 
+class FailClosed(unittest.TestCase):
+    """REL-4: a report the evaluator cannot read as complete is never a pass."""
+
+    def test_json_without_a_results_list_is_a_tool_error_naming_fields_only(self) -> None:
+        for body in ({}, {"results": None}, {"results": {"a": 1}}, {"results": "SECRET-FRAGMENT"}):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                res = Path(tmp) / "osv.json"
+                res.write_text(json.dumps(body), encoding="utf-8")
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    code = dependency_audit.main(["--results", str(res)])
+                self.assertEqual(code, 2)
+                self.assertIn("results", err.getvalue())
+                self.assertNotIn("SECRET-FRAGMENT", err.getvalue())
+
+    def test_a_vulnerability_in_no_group_is_its_own_blocking_finding(self) -> None:
+        osv = results(package([vuln("GHSA-orphan-high", ["CVE-2024-1"], "HIGH")], []))
+        code, out = audit(osv)
+        self.assertEqual(code, 1)
+        self.assertIn("GHSA-orphan-high", out)
+        self.assertIn("CVE-2024-1", out)
+        self.assertIn("lodash 4.17.15", out)
+
+    def test_a_vulnerability_in_no_group_without_severity_blocks_as_unpublished(self) -> None:
+        code, out = audit(results(package([vuln("GO-2024-0001")], [])))
+        self.assertEqual(code, 1)
+        self.assertIn("sem severidade publicada", out)
+
+    def test_a_vulnerability_in_no_group_that_is_moderate_does_not_fail(self) -> None:
+        code, out = audit(results(package([vuln("GHSA-orphan-mod", [], "MODERATE")], [])))
+        self.assertEqual(code, 0)
+        self.assertIn("GHSA-orphan-mod", out)
+
+    def test_a_vulnerability_already_in_a_group_is_not_counted_twice(self) -> None:
+        code, out = audit(HIGH)
+        self.assertEqual(code, 1)
+        self.assertIn("1 achado(s) no total", out)
+
+    def test_an_orphan_vulnerability_can_be_excepted_by_its_id(self) -> None:
+        osv = results(package([vuln("GHSA-orphan-high", [], "HIGH")], []))
+        code, _ = audit(osv, "GHSA-orphan-high | motivo | 2026-12-31\n")
+        self.assertEqual(code, 0)
+
+    def test_scanner_exit_1_with_no_findings_is_a_tool_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res = Path(tmp) / "osv.json"
+            res.write_text(json.dumps({"results": []}), encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = dependency_audit.main(["--results", str(res), "--scanner-exit", "1"])
+        self.assertEqual(code, 2)
+        self.assertIn("scanner", err.getvalue())
+
+    def test_scanner_exit_1_with_findings_is_judged_on_the_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res = Path(tmp) / "osv.json"
+            res.write_text(json.dumps(HIGH), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = dependency_audit.main(["--results", str(res), "--scanner-exit", "1"])
+        self.assertEqual(code, 1)
+
+    def test_scanner_exit_0_with_no_findings_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res = Path(tmp) / "osv.json"
+            res.write_text(json.dumps({"results": []}), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = dependency_audit.main(["--results", str(res), "--scanner-exit", "0"])
+        self.assertEqual(code, 0)
+
+    def test_the_script_hands_the_scanner_exit_to_the_evaluator(self) -> None:
+        self.assertIn('--scanner-exit "$code"', SCRIPT)
+
+
 class Exceptions(unittest.TestCase):
     def test_valid_exception_by_id_passes_and_reports_the_excepted_vulnerability(self) -> None:
         code, out = audit(HIGH, "GHSA-p6mc-m468-83gw | no exploit path, only dev tooling | 2026-12-31\n")
