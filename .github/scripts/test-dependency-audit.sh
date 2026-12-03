@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Runs dependency-audit.sh against throwaway caller repositories, barte-ai-services/.github#67.
+# Needs the network: it downloads the pinned osv-scanner from its GitHub release and queries api.osv.dev.
+# The fixtures pin packages with a known HIGH vulnerability, so the tests do not depend on a real lock.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+audit="$here/dependency-audit.sh"
+fail=0
+
+lodash_npm() { # dir: a package-lock.json with lodash 4.17.15 (GHSA-p6mc-m468-83gw, CVE-2020-8203) and an internal package
+  mkdir -p "$1"; cat > "$1/package-lock.json" <<'JSON'
+{"name":"x","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"x","version":"1.0.0","dependencies":{"lodash":"4.17.15","@barte/internal-lib":"1.0.0"}},"node_modules/lodash":{"version":"4.17.15","resolved":"https://registry.npmjs.org/lodash/-/lodash-4.17.15.tgz","integrity":"sha512-8xOcRHvCjnocdS5cpwXQXVzmmh5e5+saE2QGoeQmbKmRS6J3VQppPOIt0MnmE+4xlZoumy0GPG0D0MVIQbNA1A=="},"node_modules/@barte/internal-lib":{"version":"1.0.0","resolved":"https://registry.example.invalid/internal-lib-1.0.0.tgz"}}}
+JSON
+}
+lodash_pnpm() {
+  mkdir -p "$1"; cat > "$1/pnpm-lock.yaml" <<'YAML'
+lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      lodash:
+        specifier: 4.17.15
+        version: 4.17.15
+
+packages:
+
+  lodash@4.17.15:
+    resolution: {integrity: sha512-8xOcRHvCjnocdS5cpwXQXVzmmh5e5+saE2QGoeQmbKmRS6J3VQppPOIt0MnmE+4xlZoumy0GPG0D0MVIQbNA1A==}
+
+snapshots:
+
+  lodash@4.17.15: {}
+YAML
+}
+idna_uv() { # dir: a uv.lock with idna 3.6 (PYSEC-2024-60, CVE-2024-3651)
+  mkdir -p "$1"; cat > "$1/uv.lock" <<'TOML'
+version = 1
+requires-python = ">=3.10"
+
+[[package]]
+name = "idna"
+version = "3.6"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "demo"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [{ name = "idna" }]
+TOML
+}
+net_go() { # dir: go.mod + go.sum with golang.org/x/net 0.7.0 (GHSA-4374-p667-p6c8)
+  mkdir -p "$1"
+  printf 'module example.com/x\n\ngo 1.21\n\nrequire golang.org/x/net v0.7.0\n' > "$1/go.mod"
+  printf 'golang.org/x/net v0.7.0 h1:x\ngolang.org/x/net v0.7.0/go.mod h1:y\n' > "$1/go.sum"
+}
+
+case_n=0
+check() { # name expected-exit expected-text repo [audit args...]
+  local name="$1" want="$2" text="$3" repo="$4"; shift 4
+  case_n=$((case_n + 1))
+  local out="$work/out.$case_n" got
+  if bash "$audit" --root "$repo" "$@" > "$out" 2>&1; then got=0; else got=$?; fi
+  if [ "$got" != "$want" ]; then echo "FAIL $name: esperava saida $want, veio $got"; sed 's/^/     | /' "$out" | tail -15; fail=1; return; fi
+  if [ -n "$text" ] && ! grep -qE -- "$text" "$out"; then
+    echo "FAIL $name: a saida nao tem /$text/"; sed 's/^/     | /' "$out" | tail -15; fail=1; return
+  fi
+  echo "ok   $name"
+}
+
+today="$(date +%Y-%m-%d)"; future="$(date -d '+30 days' +%Y-%m-%d)"
+
+r="$work/npm"; lodash_npm "$r"
+check npm-high-fails 1 'GHSA-p6mc-m468-83gw.*lodash 4\.17\.15' "$r"
+printf '# a comment\nGHSA-p6mc-m468-83gw | nao ha caminho de exploracao | %s\n' "$future" > "$work/by-id.txt"
+check exception-by-id-leaves-the-others 1 'GHSA-r5fr-rjxr-66jc|GHSA-35jh-r3h4-6jhm' "$r" --exceptions "$work/by-id.txt"
+all='GHSA-p6mc-m468-83gw GHSA-r5fr-rjxr-66jc GHSA-35jh-r3h4-6jhm'
+: > "$work/all.txt"; for id in $all; do printf '%s | motivo | %s\n' "$id" "$future" >> "$work/all.txt"; done
+check valid-exceptions-pass 0 'excecao ate' "$r" --exceptions "$work/all.txt"
+# lodash 4.17.15 carries five advisories, three of them HIGH; the CVE aliases of those three are accepted as well
+: > "$work/alias.txt"
+for id in CVE-2020-8203 CVE-2021-23337 CVE-2026-4800; do printf '%s | motivo | %s\n' "$id" "$today" >> "$work/alias.txt"; done
+check exception-dated-today-passes 0 'passou' "$r" --exceptions "$work/alias.txt"
+sed "s/| $today\$/| 2020-01-01/" "$work/alias.txt" > "$work/expired.txt"
+check expired-exception-fails 1 'excecao vencida: CVE-' "$r" --exceptions "$work/expired.txt"
+printf 'isto nao e uma excecao\n' > "$work/bad.txt"
+check malformed-exception-fails 1 'linha 1' "$r" --exceptions "$work/bad.txt"
+check explicit-missing-exceptions-file-is-an-error 2 '' "$r" --exceptions "$work/nao-existe.txt"
+mkdir -p "$r/.github"; cp "$work/alias.txt" "$r/.github/dependency-audit-exceptions.txt"
+check default-exceptions-path-is-read 0 'passou' "$r"
+printf '[[IgnoredVulns]]\nid = "GHSA-p6mc-m468-83gw"\n' > "$r/osv-scanner.toml"
+rm "$r/.github/dependency-audit-exceptions.txt"
+check callers-own-osv-config-cannot-bypass 1 'GHSA-p6mc-m468-83gw' "$r"
+
+check private-package-is-not-sent-nor-blocking 0 'passou' "$r" --private 'lodash'
+check private-package-leaves-the-other-findings 1 'GHSA-p6mc-m468-83gw' "$r" --private '@barte/internal-lib'
+check private-list-accepts-commas-and-spaces 0 'passou' "$r" --private '@barte/internal-lib, lodash'
+
+r="$work/pnpm"; lodash_pnpm "$r"
+check pnpm-high-fails 1 'GHSA-p6mc-m468-83gw.*pnpm-lock.yaml' "$r"
+r="$work/uv"; idna_uv "$r"
+check uv-high-fails 1 'idna 3\.6.*uv\.lock' "$r"
+printf 'CVE-2024-3651 | motivo | %s\n' "$future" > "$work/uv-exc.txt"
+check uv-exception-by-alias-passes 0 'excecao ate' "$r" --exceptions "$work/uv-exc.txt"
+r="$work/go"; net_go "$r"
+check go-high-fails-through-go-mod 1 'golang\.org/x/net 0\.7\.0.*go\.mod' "$r"
+r="$work/gosum-only"; mkdir -p "$r"; printf 'golang.org/x/net v0.7.0 h1:x\n' > "$r/go.sum"
+check go-sum-without-go-mod-is-an-error 2 'go\.mod' "$r"
+
+r="$work/empty"; mkdir -p "$r"
+check no-lockfile-passes-with-a-notice 0 'nenhum lockfile' "$r"
+r="$work/vendored"; lodash_npm "$r/node_modules/dep"; lodash_npm "$r/vendor/x"; lodash_npm "$r/target/x"
+check lockfiles-in-node_modules-and-vendor-are-skipped 0 'nenhum lockfile' "$r"
+r="$work/mono"; lodash_npm "$r/web"; idna_uv "$r/api"
+check monorepo-audits-every-lockfile 1 'package-lock\.json.*|uv\.lock' "$r"
+check unknown-flag-is-a-usage-error 2 '' "$r" --nope
+exit "$fail"
