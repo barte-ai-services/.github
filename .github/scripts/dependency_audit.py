@@ -253,6 +253,37 @@ def render(report: Report) -> list[str]:
     return lines
 
 
+def private_names(osv: Json, prefixes: list[str]) -> list[str]:
+    """#67: the exact names in an osv-scanner inventory that fall under a private prefix (`@barte/*` is `@barte/`)."""
+    heads = tuple(p[:-1] for p in prefixes)
+    names = {
+        str(pkg.get("package", {}).get("name", ""))
+        for result in osv["results"]
+        for pkg in result.get("packages", [])
+    }
+    return sorted(n for n in names if n and n.startswith(heads))
+
+
+def _expand_private(args: argparse.Namespace) -> int:
+    """#67: prints the names of an inventory under the private prefixes; a tool error prints nothing and exits 2."""
+    try:
+        osv = json.loads(Path(args.results).read_text(encoding="utf-8")) if args.results else None
+    except (OSError, ValueError) as error:
+        print(f"dependency-audit: erro: tipo={type(error).__name__} entrada=inventory", file=sys.stderr)
+        return 2
+    problem = _shape_problem(osv) if osv is not None else "dependency-audit: erro: falta --results"
+    if problem:
+        print(problem, file=sys.stderr)
+        return 2
+    prefixes = [p for p in args.expand_private if p.endswith("*") and len(p) > 1]
+    if len(prefixes) != len(args.expand_private):
+        print("dependency-audit: erro: um prefixo privado termina em * e tem ao menos um caractere antes", file=sys.stderr)
+        return 2
+    for name in private_names(osv, prefixes):
+        print(name)
+    return 0
+
+
 def _read_inputs(args: argparse.Namespace) -> tuple[date, Json, str] | None:
     failing = "today"  # #67: which input was being read, for the log; never the error's text
     try:
@@ -292,10 +323,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--today", help="AAAA-MM-DD; default: today in UTC (tests inject it)")
     parser.add_argument("--scanner-exit", type=int, default=0, help="osv-scanner's exit code; 1 with no finding is a tool error")
     parser.add_argument("--root", help="directory the lockfile paths are shown relative to")
+    parser.add_argument("--expand-private", action="append", metavar="PREFIX",
+                        help="with --results (an inventory): print the names under PREFIX*; repeatable")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exit_:
         return 2 if exit_.code else 0
+    if args.expand_private:
+        return _expand_private(args)
     inputs = _read_inputs(args)
     if inputs is None:
         return 2

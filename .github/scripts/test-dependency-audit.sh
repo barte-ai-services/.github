@@ -56,6 +56,17 @@ net_go() { # #67: dir: go.mod + go.sum with golang.org/x/net 0.7.0 (GHSA-4374-p6
   printf 'golang.org/x/net v0.7.0 h1:x\ngolang.org/x/net v0.7.0/go.mod h1:y\n' > "$1/go.sum"
 }
 
+scoped_npm() { # #67: dir: lodash 4.17.15, two packages of the private scope @barte/, and @barteish/sibling, which is not under it
+  mkdir -p "$1"; cat > "$1/package-lock.json" <<'JSON'
+{"name":"x","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"x","version":"1.0.0"},"node_modules/lodash":{"version":"4.17.15","resolved":"https://registry.npmjs.org/lodash/-/lodash-4.17.15.tgz","integrity":"sha512-8xOcRHvCjnocdS5cpwXQXVzmmh5e5+saE2QGoeQmbKmRS6J3VQppPOIt0MnmE+4xlZoumy0GPG0D0MVIQbNA1A=="},"node_modules/@barte/internal-lib":{"version":"1.0.0","resolved":"https://registry.example.invalid/internal-lib-1.0.0.tgz"},"node_modules/@barte/other-lib":{"version":"2.0.0","resolved":"https://registry.example.invalid/other-lib-2.0.0.tgz"},"node_modules/@barteish/sibling":{"version":"3.0.0","resolved":"https://registry.example.invalid/sibling-3.0.0.tgz"}}}
+JSON
+}
+scoped_go() { # #67: dir: golang.org/x/net 0.7.0 and two modules under github.com/barte-ai-services/
+  mkdir -p "$1"
+  printf 'module example.com/x\n\ngo 1.21\n\nrequire (\n\tgolang.org/x/net v0.7.0\n\tgithub.com/barte-ai-services/core v1.0.0\n\tgithub.com/barte-ai-services/kit v1.2.0\n)\n' > "$1/go.mod"
+  printf 'golang.org/x/net v0.7.0 h1:x\ngolang.org/x/net v0.7.0/go.mod h1:y\ngithub.com/barte-ai-services/core v1.0.0 h1:x\ngithub.com/barte-ai-services/core v1.0.0/go.mod h1:y\ngithub.com/barte-ai-services/kit v1.2.0 h1:x\ngithub.com/barte-ai-services/kit v1.2.0/go.mod h1:y\n' > "$1/go.sum"
+}
+
 case_n=0
 path_suffix="" # #67: appended to PATH for the audit run; ":" makes an empty PATH entry
 utc_date() { # #67: UTC date N days from today, portable (no GNU date): the evaluator works in UTC
@@ -117,6 +128,55 @@ check callers-own-osv-config-cannot-bypass 1 "$first_id" "$r"
 check private-package-is-not-sent-nor-blocking 0 'passou' "$r" --private 'lodash'
 check private-package-leaves-the-other-findings 1 'GHSA-p6mc-m468-83gw' "$r" --private '@barte/internal-lib'
 check private-list-accepts-commas-and-spaces 0 'passou' "$r" --private '@barte/internal-lib, lodash'
+
+# #67: the scanner's own line proves the package was dropped before the query; the exact names and the prefix both go through it
+has() { grep -qF -- "$1" "$work/out.$case_n" || { echo "FAIL $2: a saida nao tem '$1'"; fail=1; }; }
+hasnt() { ! grep -qF -- "$1" "$work/out.$case_n" || { echo "FAIL $2: a saida tem '$1'"; fail=1; }; }
+check private-exact-name-is-filtered-out-before-the-query 1 'has been filtered out' "$r" --private '@barte/internal-lib'
+has '@barte/internal-lib' private-exact-name-is-filtered-out-before-the-query
+hasnt 'lodash/4.17.15 has been filtered' private-exact-name-is-filtered-out-before-the-query
+
+r="$work/scoped"; scoped_npm "$r"
+check private-scope-filters-every-package-under-it 1 'has been filtered out' "$r" --private '@barte/*'
+has '@barte/internal-lib' private-scope-filters-every-package-under-it
+has '@barte/other-lib' private-scope-filters-every-package-under-it
+hasnt '@barteish/sibling/3.0.0 has been filtered' private-scope-filters-every-package-under-it
+hasnt 'lodash/4.17.15 has been filtered' private-scope-filters-every-package-under-it
+check private-scope-leaves-the-public-findings 1 'GHSA-p6mc-m468-83gw.*lodash 4\.17\.15' "$r" --private '@barte/*'
+check private-scope-and-exact-name-and-comma-list-together 1 'has been filtered out' "$r" --private '@barteish/sibling, @barte/*'
+has '@barteish/sibling' private-scope-and-exact-name-and-comma-list-together
+check private-scope-that-matches-nothing-filters-nothing 1 'GHSA-p6mc-m468-83gw' "$r" --private '@nada/*'
+hasnt 'has been filtered out' private-scope-that-matches-nothing-filters-nothing
+r="$work/scoped-go"; scoped_go "$r"
+check private-go-module-prefix-filters-the-modules-under-it 1 'golang\.org/x/net 0\.7\.0' "$r" --private 'github.com/barte-ai-services/*'
+has 'github.com/barte-ai-services/core' private-go-module-prefix-filters-the-modules-under-it
+has 'github.com/barte-ai-services/kit' private-go-module-prefix-filters-the-modules-under-it
+r="$work/scoped-mono"; scoped_npm "$r/web"; scoped_npm "$r/sub/api"
+check private-scope-is-expanded-across-every-lockfile 1 'has been filtered out' "$r" --private '@barte/*'
+[ "$(grep -c '@barte/internal-lib' "$work/out.$case_n")" -ge 2 ] || { echo "FAIL private-scope-is-expanded-across-every-lockfile: um lockfile ficou sem o filtro"; fail=1; }
+
+# #67: the proof that no private name reaches the query: run the pinned scanner with the config the script generated and
+# #67: --all-packages, which lists every package it matched (and so sent); the private names are not among them
+osv_cached="${XDG_CACHE_HOME:-$HOME/.cache}/barte-dependency-audit/$(sed -n 's/^OSV_SCANNER_VERSION="\(.*\)"$/\1/p' "$audit")/osv-scanner"
+r="$work/scoped"
+check private-scope-config-is-kept-for-inspection 1 'has been filtered out' "$r" --private '@barte/*' --keep-config "$work/kept.toml"
+for n in '@barte/internal-lib' '@barte/other-lib'; do
+  grep -qxF "name = \"$n\"" "$work/kept.toml" || { echo "FAIL kept-config: sem o override de $n"; fail=1; }
+done
+! grep -qE 'barteish|lodash|\*' "$work/kept.toml" || { echo "FAIL kept-config: ha um nome publico ou um curinga no config"; fail=1; }
+"$osv_cached" scan source --format json --all-packages --all-vulns --no-resolve --config "$work/kept.toml" \
+  -L "$r/package-lock.json" > "$work/queried.json" 2> /dev/null || true
+grep -q '"name": "lodash"' "$work/queried.json" || { echo "FAIL queried: lodash devia estar na consulta"; fail=1; }
+grep -q '"name": "@barteish/sibling"' "$work/queried.json" || { echo "FAIL queried: o irmao fora do escopo devia estar na consulta"; fail=1; }
+! grep -q '@barte/' "$work/queried.json" || { echo "FAIL queried: um nome privado esta na consulta ao api.osv.dev"; fail=1; }
+
+# #67: only a trailing * and the safe characters are accepted: nothing that could break out of the generated TOML
+r="$work/scoped"
+for bad in 'a"b' 'a"b*' '@barte/*"' 'a\b' 'a*b' '*' '**' '@barte/**' 'a]b' "a'b"; do
+  check "private-rejects-$(printf '%s' "$bad" | tr -c 'A-Za-z0-9' _)" 2 'nome de pacote privado invalido' "$r" --private "$bad"
+done
+printf -v nl 'lodash\n@barte/*'; check private-newline-is-a-separator-never-part-of-a-name 0 'has been filtered out' "$r" --private "$nl"
+grep -q 'lodash/4.17.15 has been filtered' "$work/out.$case_n" || { echo "FAIL private-newline: lodash devia ser um nome a parte"; fail=1; }
 
 # #67: an empty PATH entry must not turn the audit into a pass: it fails on the findings (1) or on the tool (2), never 0
 path_suffix=":"

@@ -360,6 +360,68 @@ class ReviewDateCeiling(unittest.TestCase):
         self.assertIn("1 excecao(oes) alem do limite", out)
 
 
+def inventory(*names: str) -> Json:
+    """An osv-scanner inventory (`--all-packages`, no query): one package per name, across two lockfiles."""
+    pkgs = [{"package": {"name": n, "version": "1.0.0", "ecosystem": "npm"}} for n in names]
+    return {"results": [{"source": {"path": "/r/package-lock.json"}, "packages": pkgs[:2]},
+                        {"source": {"path": "/r/sub/package-lock.json"}, "packages": pkgs[2:]}]}
+
+
+class PrivatePrefixes(unittest.TestCase):
+    """#67: a private prefix or scope (`@barte/*`) is expanded to the exact names the lockfiles hold, before the query."""
+
+    NAMES = ("@barte/a", "lodash", "@barte/b", "@barteish/c", "github.com/barte-ai-services/x")
+
+    def test_a_scope_expands_to_every_name_under_it_across_lockfiles(self) -> None:
+        self.assertEqual(dependency_audit.private_names(inventory(*self.NAMES), ["@barte/*"]), ["@barte/a", "@barte/b"])
+
+    def test_a_scope_does_not_match_a_longer_sibling_scope(self) -> None:
+        self.assertNotIn("@barteish/c", dependency_audit.private_names(inventory(*self.NAMES), ["@barte/*"]))
+
+    def test_a_go_module_prefix_expands(self) -> None:
+        got = dependency_audit.private_names(inventory(*self.NAMES), ["github.com/barte-ai-services/*"])
+        self.assertEqual(got, ["github.com/barte-ai-services/x"])
+
+    def test_several_prefixes_are_joined_without_repeats(self) -> None:
+        got = dependency_audit.private_names(inventory(*self.NAMES), ["@barte/*", "@barte/*", "@barteish/*"])
+        self.assertEqual(got, ["@barte/a", "@barte/b", "@barteish/c"])
+
+    def test_a_prefix_that_matches_nothing_gives_no_name(self) -> None:
+        self.assertEqual(dependency_audit.private_names(inventory(*self.NAMES), ["@nada/*"]), [])
+
+    def test_the_command_prints_one_name_per_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = Path(tmp) / "inventory.json"
+            inv.write_text(json.dumps(inventory(*self.NAMES)), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = dependency_audit.main(["--results", str(inv), "--expand-private", "@barte/*"])
+        self.assertEqual((code, out.getvalue()), (0, "@barte/a\n@barte/b\n"))
+
+    def test_an_inventory_without_a_results_list_is_a_tool_error_that_prints_no_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = Path(tmp) / "inventory.json"
+            inv.write_text("{}", encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = dependency_audit.main(["--results", str(inv), "--expand-private", "@barte/*"])
+        self.assertEqual((code, out.getvalue()), (2, ""))
+
+    def test_the_script_expands_offline_before_the_query_and_fails_closed(self) -> None:
+        self.assertRegex(SCRIPT, r'--offline[^\n]*\n?[^\n]*--all-packages|--all-packages[^\n]*--offline')
+        self.assertIn("--expand-private", SCRIPT)
+        self.assertIn("nao consegui expandir", SCRIPT)
+
+    def test_the_script_accepts_only_a_trailing_star_and_safe_characters(self) -> None:
+        self.assertIn(r'^[A-Za-z0-9@_./+-]+\*?$', SCRIPT)
+
+    def test_help_and_doc_document_the_prefix(self) -> None:
+        self.assertIn("@barte/*", SCRIPT)
+        for term in ("@barte/*", "github.com/barte-ai-services/*", "prefixo"):
+            with self.subTest(term=term):
+                self.assertIn(term, DOC)
+
+
 class FixedClock(datetime):
     """A datetime whose now() is 23:30 UTC on 2020-01-01, the last hour of that day in UTC."""
 

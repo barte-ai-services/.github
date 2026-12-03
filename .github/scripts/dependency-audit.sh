@@ -5,15 +5,21 @@ set -euo pipefail
 usage() {
   cat <<'USAGE'
 Usage: dependency-audit.sh [--root DIR] [--exceptions FILE] [--private NAMES] [--osv-scanner PATH] [--summary FILE]
+                           [--keep-config FILE]
   --root DIR          the repository to audit (default .)
   --exceptions FILE   exceptions, one `ID | motivo | AAAA-MM-DD` per line; the date is at most 90 days from today (UTC),
                       later fails naming the ID and the maximum date (default DIR/.github/dependency-audit-exceptions.txt;
                       absent default = no exceptions; a file given here and missing is an error)
-  --private NAMES     names of the internal packages, separated by space or comma; they are dropped from the scan
-                      before the query to api.osv.dev, so their names never leave the machine, and never fail it
+  --private NAMES     the internal packages, separated by space or comma: an exact name, or a prefix/scope ending in *
+                      (`@barte/*`, `github.com/barte-ai-services/*`). They are dropped from the scan before the query to
+                      api.osv.dev, so their names never leave the machine, and never fail it. A prefix is expanded to
+                      the exact names in the lockfiles by an offline read (no request); if that read fails the audit
+                      stops with exit 2 and queries nothing. Only A-Z a-z 0-9 @ _ . / + - and a final * are accepted.
   --osv-scanner PATH  a preinstalled osv-scanner, accepted only when it is the pinned version and has the pinned SHA256
                       of this platform (also OSV_SCANNER_BIN)
   --summary FILE      appends the result as markdown to FILE (the workflow gives $GITHUB_STEP_SUMMARY)
+  --keep-config FILE  copies to FILE the osv-scanner.toml this run generated, to inspect what is handed to the scanner
+                      (tests and diagnosis; it lists the private names, so do not publish it)
 Exit: 0 pass, 1 a HIGH or CRITICAL vulnerability without a valid exception or an expired, too-distant or malformed exception,
 2 usage or tool error (the audit fails closed: an osv-scanner that could not read a lockfile is not a pass).
 Lockfiles: uv.lock, pnpm-lock.yaml, package-lock.json, Cargo.lock, and go.sum. osv-scanner has no go.sum reader, so
@@ -39,15 +45,15 @@ osv_sha256() { # #67: the platform's checksum, empty when there is no binary for
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 die() { echo "dependency-audit: erro: $*" >&2; exit 2; }
 
-root="." exceptions="" private="" osv_bin="${OSV_SCANNER_BIN:-}" summary=""
+root="." exceptions="" private="" osv_bin="${OSV_SCANNER_BIN:-}" summary="" keep_config=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
-    --root|--exceptions|--private|--osv-scanner|--summary)
+    --root|--exceptions|--private|--osv-scanner|--summary|--keep-config)
       [ $# -ge 2 ] || die "$1 pede um valor"
       case "$1" in
         --root) root="$2" ;; --exceptions) exceptions="$2" ;; --private) private="$2" ;;
-        --osv-scanner) osv_bin="$2" ;; --summary) summary="$2" ;;
+        --osv-scanner) osv_bin="$2" ;; --summary) summary="$2" ;; --keep-config) keep_config="$2" ;;
       esac
       shift 2 ;;
     *) die "argumento desconhecido: $1 (veja $0 --help)" ;;
@@ -137,13 +143,39 @@ while IFS= read -r found; do
   esac
 done < "$work/lockfiles"
 
+# #67: --private is an exact name, or a prefix/scope ending in * that is expanded to the exact names in the lockfiles.
+# #67: Only the safe characters and a final * pass, so a name can never break out of the TOML written below.
+private_re='^[A-Za-z0-9@_./+-]+\*?$'
+private_names=() private_prefixes=()
+set -f # #67: a * here is a prefix, never a shell glob
+for name in ${private//,/ }; do
+  [[ "$name" =~ $private_re ]] || die "nome de pacote privado invalido: $name"
+  case "$name" in *\*) private_prefixes+=("$name") ;; *) private_names+=("$name") ;; esac
+done
+set +f
+if [ ${#private_prefixes[@]} -gt 0 ] && [ ${#lockfiles[@]} -gt 0 ]; then
+  # #67: an offline read of the same lockfiles lists their packages; it makes no request. The scanner's exit is ignored
+  # #67: (offline it cannot match the database), the inventory is what counts: without a valid one nothing is queried.
+  inventory_args=(scan source --offline --format json --all-packages --no-resolve --no-call-analysis go --no-call-analysis rust)
+  for lock in "${lockfiles[@]}"; do inventory_args+=(-L "$lock"); done
+  "$osv_bin" "${inventory_args[@]}" > "$work/inventory.json" 2> /dev/null || true
+  expand_args=(--results "$work/inventory.json")
+  for prefix in "${private_prefixes[@]}"; do expand_args+=(--expand-private "$prefix"); done
+  python3 -I "$here/dependency_audit.py" "${expand_args[@]}" > "$work/expanded-names" 2> /dev/null \
+    || die "nao consegui expandir os prefixos privados; nada foi consultado"
+  while IFS= read -r name; do
+    [[ "$name" =~ $private_re ]] && [[ "$name" != *\* ]] || die "um pacote privado tem caracteres que nao posso gravar no config; nada foi consultado"
+    private_names+=("$name")
+  done < "$work/expanded-names"
+fi
+
 # #67: an explicit config replaces the caller's osv-scanner.toml, so its IgnoredVulns cannot skip the dated exceptions
 # #67: each private package is an ignored override: osv-scanner filters it out before it queries OSV
 config="$work/osv-scanner.toml"; : > "$config"
-for name in ${private//,/ }; do
-  [[ "$name" =~ ^[A-Za-z0-9@_./+-]+$ ]] || die "nome de pacote privado invalido: $name"
+for name in ${private_names[@]+"${private_names[@]}"}; do
   printf '[[PackageOverrides]]\nname = "%s"\nignore = true\nreason = "pacote privado"\n\n' "$name" >> "$config"
 done
+[ -z "$keep_config" ] || cp "$config" "$keep_config"
 
 results="$work/osv.json"
 code=0 # #67: the osv-scanner's exit code, handed to the evaluator below

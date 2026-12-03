@@ -47,8 +47,22 @@ CVE-2024-3651 | atualização depende do upstream, acompanhada na issue #123 | 2
 ## Pacotes privados
 
 `--private` (no workflow, `private-packages`) lista, separados por espaço ou vírgula, os pacotes internos que nenhum
-registro público conhece. O `osv-scanner` os tira do inventário antes de consultar o OSV (o filtro roda antes do
-casamento com o banco), então eles não falham a auditoria e o nome deles não sai da máquina.
+registro público conhece. Cada item é um **nome exato** (`@barte/internal-lib`) ou um **prefixo/escopo terminado em `*`**
+(`@barte/*`, `github.com/barte-ai-services/*`). O prefixo casa pelo começo do nome: `@barte/*` cobre `@barte/a` e não
+cobre `@barteish/a`.
+
+O `osv-scanner` os tira do inventário antes de consultar o OSV (o filtro roda antes do casamento com o banco), então
+eles não falham a auditoria e o nome deles não sai da máquina. O `osv-scanner` só filtra por nome exato, então o script
+expande cada prefixo para os nomes exatos que aparecem nos lockfiles, com uma leitura offline (`--offline`, nenhuma
+requisição), e entrega esses nomes ao filtro. Se a leitura offline falha, a auditoria termina com erro (saída `2`) sem
+consultar o OSV. A saída mostra uma linha `has been filtered out` por pacote filtrado.
+
+Só entram `A-Z a-z 0-9 @ _ . / + -` e um `*` final; aspas, barra invertida, `*` no meio e qualquer outro caractere
+são recusados (saída `2`), porque o nome vira uma linha de um TOML gerado. O que sai e o que não sai está no
+[ADR 0001](architecture/decisions/0001-auditoria-envia-ao-osv-so-pacotes-publicos.md).
+
+`--keep-config ARQUIVO` copia para `ARQUIVO` o `osv-scanner.toml` que o script gerou, para conferir o que o scanner
+recebeu (testes e diagnóstico). Ele lista os nomes privados: não o publique.
 
 ## No CI do componente
 

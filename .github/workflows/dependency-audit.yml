@@ -20,8 +20,8 @@ name: dependency-audit
 # valid through the end of that day in UTC, an expired one fails, a malformed line fails, and an exception that matches
 # nothing is only a notice. An osv-scanner.toml of the caller does not skip any of this: the script gives the tool its own config.
 #
-# Private packages: `private-packages` lists the names (space or comma) of the internal packages that no public
-# registry knows. They are dropped before the query, so they never fail the audit and their names are not sent to OSV.
+# Private packages: `private-packages` lists the internal packages (space or comma) that no public registry
+# knows, each an exact name or a prefix/scope ending in * (`@barte/*`). They are dropped before the query, so they never fail the audit and their names are not sent to OSV.
 #
 # The workflow runs this repository's own script, at the commit the caller pinned: the `job` context gives the
 # repository and the sha of this workflow file (`job.workflow_repository`, `job.workflow_sha`), and a second checkout
@@ -53,7 +53,7 @@ on:
         type: string
         default: ".github/dependency-audit-exceptions.txt"
       private-packages:
-        description: "Names of the internal packages, separated by space or comma; not sent to OSV and never a failure."
+        description: "Internal packages, separated by space or comma: an exact name or a prefix ending in * (@barte/*); not sent to OSV and never a failure."
         type: string
         default: ""
       working-directory:
