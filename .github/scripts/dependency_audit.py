@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Evaluates an osv-scanner JSON report against the exceptions file (barte-ai-services/.github#67).
+
+Offline and stdlib only: dependency-audit.sh runs osv-scanner and pipes its `--format json` here.
+
+Severity. A finding (one osv-scanner group: a vulnerability and its aliases, in one package) blocks when
+  - its CVSS score (the group's `max_severity`) is 7.0 or more, or
+  - the database severity of any of its records is HIGH or CRITICAL, or
+  - there is neither a score nor a database severity (fail-closed: "sem severidade publicada").
+MODERATE, MEDIUM and LOW are reported and do not fail.
+
+Exceptions file, one per line: `ID | motivo | AAAA-MM-DD`. `#` comments and blank lines are ignored. The ID is the
+vulnerability's id or any alias (CVE, GHSA, PYSEC, GO). The date is the review date: it is valid through that day and
+the exception is expired from the next. A malformed line and an expired exception fail the audit; an exception that
+matches nothing is a notice.
+
+Exit codes: 0 pass, 1 a blocking finding or an expired or malformed exception, 2 usage or unreadable input.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass, field, replace
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+BLOCKING_SCORE = 7.0
+BLOCKING_LABELS = {"HIGH", "CRITICAL"}
+REPORT_LABELS = {"MODERATE", "MEDIUM", "LOW"}
+NO_SEVERITY = "sem severidade publicada"
+LINE_FORMAT = "ID | motivo | AAAA-MM-DD"
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+@dataclass(frozen=True)
+class ExceptionEntry:
+    """One line of the exceptions file."""
+
+    vuln_id: str
+    reason: str
+    review: date
+    line: int
+
+
+@dataclass(frozen=True)
+class Finding:
+    ids: tuple[str, ...]
+    package: str
+    version: str
+    ecosystem: str
+    lockfile: str
+    severity: str
+    blocking: bool
+    fixed: str
+    excepted_by: ExceptionEntry | None
+
+
+@dataclass
+class Report:
+    findings: list[Finding] = field(default_factory=list)
+    expired: list[ExceptionEntry] = field(default_factory=list)
+    unused: list[ExceptionEntry] = field(default_factory=list)
+    malformed: list[str] = field(default_factory=list)
+
+    @property
+    def failed(self) -> bool:
+        blocking = any(f.blocking and f.excepted_by is None for f in self.findings)
+        return blocking or bool(self.expired) or bool(self.malformed)
+
+
+def parse_exceptions(text: str) -> tuple[list[ExceptionEntry], list[str]]:
+    """Returns the exceptions and one message per malformed line."""
+    found: list[ExceptionEntry] = []
+    errors: list[str] = []
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        problem = _line_problem(parts)
+        if problem:
+            errors.append(f"linha {number}: {problem} (formato: {LINE_FORMAT})")
+            continue
+        found.append(ExceptionEntry(parts[0], parts[1], date.fromisoformat(parts[2]), number))
+    return found, errors
+
+
+def _line_problem(parts: list[str]) -> str:
+    if len(parts) != 3:
+        return "esperava 3 campos separados por |"
+    if not parts[0] or " " in parts[0]:
+        return "identificador vazio ou com espaço"
+    if not parts[1]:
+        return "motivo vazio"
+    if not DATE_RE.match(parts[2]):
+        return f"data de revisão inválida: {parts[2]!r}"
+    try:
+        date.fromisoformat(parts[2])
+    except ValueError:
+        return f"data de revisão inválida: {parts[2]!r}"
+    return ""
+
+
+def _score(value: object) -> float | None:
+    try:
+        return float(str(value))
+    except ValueError:
+        return None
+
+
+def classify(group: dict[str, Any], records: list[dict[str, Any]]) -> tuple[str, bool]:
+    """Returns the severity label to print and whether the finding blocks."""
+    score = _score(group.get("max_severity", ""))
+    labels = {
+        str(r.get("database_specific", {}).get("severity", "")).upper()
+        for r in records
+    } - {""}
+    if score is None and not labels:
+        return NO_SEVERITY, True
+    if (score is not None and score >= BLOCKING_SCORE) or labels & BLOCKING_LABELS:
+        label = "CRITICAL" if "CRITICAL" in labels or (score or 0) >= 9.0 else "HIGH"
+        return f"{label} (CVSS {score})" if score is not None else label, True
+    shown = f"CVSS {score}" if score is not None else "/".join(sorted(labels & REPORT_LABELS) or sorted(labels))
+    return shown, False
+
+
+def _fixed_version(records: list[dict[str, Any]], package: dict[str, Any]) -> str:
+    fixed: list[str] = []
+    for record in records:
+        for affected in record.get("affected", []):
+            target = affected.get("package", {})
+            if target.get("name") != package.get("name"):
+                continue
+            for rng in affected.get("ranges", []):
+                fixed += [e["fixed"] for e in rng.get("events", []) if "fixed" in e]
+    return ", ".join(sorted(set(fixed)))
+
+
+def _relative(path: str, root: str | None) -> str:
+    if root:
+        try:
+            return str(Path(path).relative_to(root))
+        except ValueError:
+            return path
+    return path
+
+
+def _findings(osv: dict[str, Any], root: str | None) -> list[tuple[Finding, set[str]]]:
+    out: list[tuple[Finding, set[str]]] = []
+    for result in osv.get("results", []):
+        lockfile = _relative(result.get("source", {}).get("path", "?"), root)
+        for pkg in result.get("packages", []):
+            by_id = {v["id"]: v for v in pkg.get("vulnerabilities", [])}
+            for grp in pkg.get("groups", []):
+                records = [by_id[i] for i in grp.get("ids", []) if i in by_id]
+                names = set(grp.get("ids", [])) | set(grp.get("aliases", []))
+                for record in records:
+                    names |= set(record.get("aliases", []))
+                severity, blocking = classify(grp, records)
+                p = pkg.get("package", {})
+                ids = tuple(grp.get("ids", [])) + tuple(
+                    a for a in sorted(names) if a not in grp.get("ids", [])
+                )
+                finding = Finding(
+                    ids, p.get("name", "?"), p.get("version", "?"), p.get("ecosystem", "?"),
+                    lockfile, severity, blocking, _fixed_version(records, p), None,
+                )
+                out.append((finding, names))
+    return out
+
+
+def evaluate(osv: dict[str, Any], exceptions: list[ExceptionEntry], today: date, root: str | None = None) -> Report:
+    report = Report()
+    report.expired = [e for e in exceptions if e.review < today]
+    live = {e.vuln_id: e for e in exceptions if e.review >= today}
+    used: set[str] = set()
+    for finding, names in _findings(osv, root):
+        match = next((live[n] for n in sorted(names) if n in live), None)
+        if match:
+            used.add(match.vuln_id)
+            finding = replace(finding, excepted_by=match)
+        report.findings.append(finding)
+    report.unused = [e for e in live.values() if e.vuln_id not in used]
+    return report
+
+
+def render(report: Report) -> list[str]:
+    lines: list[str] = []
+    for f in sorted(report.findings, key=lambda x: (not x.blocking, x.lockfile, x.package, x.ids)):
+        if f.excepted_by:
+            status = f"excecao ate {f.excepted_by.review.isoformat()} ({f.excepted_by.reason})"
+        else:
+            status = "BLOQUEIA" if f.blocking else "aviso"
+        fixed = f"; corrigido em {f.fixed}" if f.fixed else ""
+        lines.append(
+            f"{status}: {f.severity}: {' '.join(f.ids)}: {f.package} {f.version} ({f.ecosystem}) em {f.lockfile}{fixed}"
+        )
+    for e in report.expired:
+        lines.append(
+            f"BLOQUEIA: excecao vencida: {e.vuln_id} (revisao {e.review.isoformat()}, linha {e.line}): {e.reason}"
+        )
+    for message in report.malformed:
+        lines.append(f"BLOQUEIA: excecao malformada: {message}")
+    for e in report.unused:
+        lines.append(f"aviso: excecao sem uso: {e.vuln_id} (revisao {e.review.isoformat()}, linha {e.line})")
+    blocking = sum(1 for f in report.findings if f.blocking and not f.excepted_by)
+    lines.append(
+        f"dependency-audit: {'FALHOU' if report.failed else 'passou'}: {blocking} achado(s) bloqueante(s), "
+        f"{len(report.expired)} excecao(oes) vencida(s), {len(report.malformed)} linha(s) malformada(s), "
+        f"{len(report.findings)} achado(s) no total"
+    )
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--results", help="osv-scanner JSON file; default: stdin")
+    parser.add_argument("--exceptions", help="exceptions file; absent: no exceptions; given and missing: error")
+    parser.add_argument("--today", help="AAAA-MM-DD; default: today (tests inject it)")
+    parser.add_argument("--root", help="directory the lockfile paths are shown relative to")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exit_:
+        return 2 if exit_.code else 0
+    try:
+        today = date.fromisoformat(args.today) if args.today else date.today()
+        raw = Path(args.results).read_text(encoding="utf-8") if args.results else sys.stdin.read()
+        osv = json.loads(raw)
+        text = Path(args.exceptions).read_text(encoding="utf-8") if args.exceptions else ""
+    except (OSError, ValueError) as error:
+        print(f"dependency-audit: erro: {type(error).__name__}: {error}", file=sys.stderr)
+        return 2
+    if not isinstance(osv, dict):
+        print("dependency-audit: erro: o JSON do osv-scanner nao e um objeto", file=sys.stderr)
+        return 2
+    exceptions, errors = parse_exceptions(text)
+    report = evaluate(osv, exceptions, today, args.root)
+    report.malformed = errors
+    print("\n".join(render(report)))
+    return 1 if report.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
