@@ -17,8 +17,9 @@ Exit: 0 pass, 1 a HIGH or CRITICAL vulnerability without a valid exception or an
 2 usage or tool error (the audit fails closed: an osv-scanner that could not read a lockfile is not a pass).
 Lockfiles: uv.lock, pnpm-lock.yaml, package-lock.json, Cargo.lock, and go.sum. osv-scanner has no go.sum reader, so
 for a go.sum the go.mod beside it is scanned (the same module graph, with the versions). Excluded: node_modules, .venv,
-.git, a vendor directory beside a go.mod, a target directory beside a Cargo.toml. Severity and exceptions:
-dependency_audit.py, which sits beside this script.
+.git, a vendor directory beside a go.mod, a target directory beside a Cargo.toml, and the workflow's own checkout at
+DIR/.dependency-audit (only that one, at the root: a .dependency-audit aninhado, such as sub/.dependency-audit, is the
+component's and is audited). Severity and exceptions: dependency_audit.py, which sits beside this script.
 USAGE
 }
 
@@ -120,7 +121,8 @@ in_skipped_dir() { # #67: $1 is the directory of a lockfile
 
 # #67: lockfiles, relative to the root. A go.sum stands for the go.mod beside it.
 # #67: The listing goes to a file first, so a failing find or sort is an error (exit 2), never an empty list that passes.
-find "$root" \( -name node_modules -o -name .venv -o -name .git -o -name .dependency-audit \) -prune \
+# #67: .dependency-audit is skipped only at "$root/.dependency-audit", where the workflow checks out its own scripts; a nested one is audited
+find "$root" \( -name node_modules -o -name .venv -o -name .git -o -path "$root/.dependency-audit" \) -prune \
   -o -type f \( -name uv.lock -o -name pnpm-lock.yaml -o -name package-lock.json -o -name Cargo.lock -o -name go.sum \) -print \
   | sort > "$work/lockfiles" || die "nao consegui listar os lockfiles em $root"
 lockfiles=()

@@ -11,7 +11,7 @@ contra o OSV e falha em vulnerabilidade **alta ou crítica** sem exceção regis
 | `uv.lock`, `pnpm-lock.yaml`, `package-lock.json`, `Cargo.lock` | direto |
 | `go.sum` | o `osv-scanner` não lê `go.sum`: o script audita o `go.mod` ao lado dele. Um `go.sum` sem `go.mod` é erro |
 
-Ficam de fora `node_modules`, `.venv` e `.git`, e também um `vendor` com um `go.mod` ao lado e um `target` com um `Cargo.toml` ao lado; um `vendor` ou `target` sem esse arquivo ao lado é auditado. Sem nenhum lockfile, a auditoria passa com um aviso.
+Ficam de fora `node_modules`, `.venv` e `.git`, o checkout do próprio workflow em `<raiz>/.dependency-audit` (só esse, na raiz: um `.dependency-audit` aninhado, como `sub/.dependency-audit/`, é do componente e é auditado), e também um `vendor` com um `go.mod` ao lado e um `target` com um `Cargo.toml` ao lado; um `vendor` ou `target` sem esse arquivo ao lado é auditado. Sem nenhum lockfile, a auditoria passa com um aviso.
 
 A ferramenta é o [osv-scanner](https://github.com/google/osv-scanner) na versão fixada em `dependency-audit.sh`
 (`OSV_SCANNER_VERSION`), com o SHA256 do binário de cada plataforma no próprio script. O binário é baixado da release,

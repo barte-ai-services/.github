@@ -36,6 +36,7 @@ def read_text(path: Path) -> str:
 
 WORKFLOW = read_text(REPO / ".github" / "workflows" / "dependency-audit.yml")
 SCRIPT = read_text(HERE / "dependency-audit.sh")
+DOC = read_text(REPO / "docs" / "dependency-audit.md")
 
 TODAY = "2026-12-03"
 
@@ -371,6 +372,19 @@ class ScriptPins(unittest.TestCase):
 
     def test_the_scan_does_not_hide_vulnerabilities(self) -> None:
         self.assertIn("--all-vulns", SCRIPT)
+
+    def test_only_the_workflows_own_checkout_at_the_root_is_pruned(self) -> None:
+        self.assertIn('-path "$root/.dependency-audit"', SCRIPT)
+        self.assertNotIn("-name .dependency-audit", SCRIPT)
+
+    def test_help_documents_the_one_excluded_checkout(self) -> None:
+        usage = re.search(r"<<'USAGE'\n(.*?)\nUSAGE\n", SCRIPT, re.S)
+        self.assertIsNotNone(usage)
+        text = usage.group(1) if usage else ""
+        self.assertTrue("DIR/.dependency-audit" in text and "aninhado" in text, "help sem a exclusao do checkout")
+
+    def test_the_doc_documents_the_one_excluded_checkout(self) -> None:
+        self.assertTrue(".dependency-audit" in DOC and "aninhado" in DOC, "doc sem a exclusao do checkout")
 
 
 class WorkflowContract(unittest.TestCase):
