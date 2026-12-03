@@ -1,0 +1,104 @@
+name: dependency-audit
+
+# Reusable: the audit of the dependencies of a repository, the same in every component of the org (#66, #67).
+# It audits every lockfile of the caller (uv.lock, pnpm-lock.yaml, package-lock.json, go.sum, Cargo.lock) against
+# OSV, and fails on a HIGH or CRITICAL vulnerability that has no exception. The `make check` of the component runs the
+# same script, so a red audit is red on the laptop before it is red here.
+#
+# The tool: osv-scanner, fixed by version (2.7.1) and by the SHA256 of its binary in the script. One tool reads the five
+# lockfiles and carries OSV's severity, which pip-audit does not. It has no go.sum reader, so for a go.sum the script
+# scans the go.mod beside it. The scan sends the packages and versions of the lockfiles to api.osv.dev; it uses no
+# token and the workflow has no secret.
+#
+# Severity: a finding blocks when its CVSS score is 7.0 or more, or its database severity is HIGH or CRITICAL.
+# MODERATE and LOW are listed and do not fail. A vulnerability with no published severity fails too ("sem severidade
+# publicada"): the audit fails closed, and the way out is an exception, not a guess.
+#
+# Exceptions: a versioned file of the caller, by default `.github/dependency-audit-exceptions.txt` (input `exceptions`,
+# relative to `working-directory`). One per line, `ID | motivo | AAAA-MM-DD`; `#` comments and blank lines are ignored.
+# The ID is the vulnerability's id or any alias (CVE, GHSA, PYSEC, GO). The date is the review date: the exception is
+# valid through the end of that day in UTC, an expired one fails, a malformed line fails, and an exception that matches
+# nothing is only a notice. An osv-scanner.toml of the caller does not skip any of this: the script gives the tool its own config.
+#
+# Private packages: `private-packages` lists the internal packages (space or comma) that no public registry
+# knows, each an exact name or a prefix/scope ending in * (`@barte/*`). They are dropped before the query, so they never fail the audit and their names are not sent to OSV.
+#
+# The workflow runs this repository's own script, at the commit the caller pinned: the `job` context gives the
+# repository and the sha of this workflow file (`job.workflow_repository`, `job.workflow_sha`), and a second checkout
+# brings .github/scripts into .dependency-audit/. The caller has nothing to pass beside the pin of the `uses:`.
+#
+# Ativação no repo chamador (.github/workflows/ci.yml, as a job; pinned by SHA, as every action):
+#   on:
+#     pull_request:
+#     push:
+#       branches: [main]
+#   jobs:
+#     dependency-audit:
+#       permissions:
+#         contents: read
+#       uses: barte-ai-services/.github/.github/workflows/dependency-audit.yml@<sha> # <date or tag>
+#       with:
+#         exceptions: .github/dependency-audit-exceptions.txt   # the default
+#         private-packages: "@barte/internal-lib barte-internal"  # optional
+#         working-directory: .                                    # optional, for a repository with the code in a subfolder
+#
+# Local, in the component's `make check` (this repository is public): docs/dependency-audit.md has the Makefile target,
+# which fetches the script and its evaluator at the same <sha> into a gitignored cache and runs it.
+
+on:
+  workflow_call:
+    inputs:
+      exceptions:
+        description: "Exceptions file, one `ID | motivo | AAAA-MM-DD` per line; relative to working-directory. A missing default means no exceptions."
+        type: string
+        default: ".github/dependency-audit-exceptions.txt"
+      private-packages:
+        description: "Internal packages, separated by space or comma: an exact name or a prefix ending in * (@barte/*); not sent to OSV and never a failure."
+        type: string
+        default: ""
+      working-directory:
+        description: "The folder to audit, relative to the repository root."
+        type: string
+        default: "."
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: dependency-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the caller
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Checkout this workflow's scripts at its own commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .dependency-audit
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Audit the lockfiles
+        env:
+          EXCEPTIONS: ${{ inputs.exceptions }}
+          PRIVATE_PACKAGES: ${{ inputs.private-packages }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+          DEFAULT_EXCEPTIONS: .github/dependency-audit-exceptions.txt
+        run: |
+          set -euo pipefail
+          root="$GITHUB_WORKSPACE/$WORKING_DIRECTORY"
+          args=(--root "$root" --summary "$GITHUB_STEP_SUMMARY")
+          if [ -f "$root/$EXCEPTIONS" ]; then
+            args+=(--exceptions "$root/$EXCEPTIONS")
+          elif [ "$EXCEPTIONS" != "$DEFAULT_EXCEPTIONS" ]; then
+            echo "::error::exceptions file not found: $EXCEPTIONS"
+            exit 2
+          fi
+          [ -z "$PRIVATE_PACKAGES" ] || args+=(--private "$PRIVATE_PACKAGES")
+          bash "$GITHUB_WORKSPACE/.dependency-audit/.github/scripts/dependency-audit.sh" "${args[@]}"
