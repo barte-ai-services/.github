@@ -17,8 +17,8 @@ name: dependency-audit
 # Exceptions: a versioned file of the caller, by default `.github/dependency-audit-exceptions.txt` (input `exceptions`,
 # relative to `working-directory`). One per line, `ID | motivo | AAAA-MM-DD`; `#` comments and blank lines are ignored.
 # The ID is the vulnerability's id or any alias (CVE, GHSA, PYSEC, GO). The date is the review date: the exception is
-# valid through that day, an expired one fails, a malformed line fails, and an exception that matches nothing is only
-# a notice. An osv-scanner.toml of the caller does not skip any of this: the script gives the tool its own config.
+# valid through the end of that day in UTC, an expired one fails, a malformed line fails, and an exception that matches
+# nothing is only a notice. An osv-scanner.toml of the caller does not skip any of this: the script gives the tool its own config.
 #
 # Private packages: `private-packages` lists the names (space or comma) of the internal packages that no public
 # registry knows. They are dropped before the query, so they never fail the audit and their names are not sent to OSV.

@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# Runs dependency-audit.sh against throwaway caller repositories, barte-ai-services/.github#67.
-# Needs the network: it downloads the pinned osv-scanner from its GitHub release and queries api.osv.dev.
-# The fixtures pin packages with a known HIGH vulnerability, so the tests do not depend on a real lock.
+# #67: runs dependency-audit.sh against throwaway caller repositories; fixtures only, never a real lock
+# #67: needs the network, to download the pinned osv-scanner from its release and to query api.osv.dev
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 audit="$here/dependency-audit.sh"
 fail=0
 
-lodash_npm() { # dir: a package-lock.json with lodash 4.17.15 (GHSA-p6mc-m468-83gw, CVE-2020-8203) and an internal package
+lodash_npm() { # #67: dir: a package-lock.json with lodash 4.17.15 (GHSA-p6mc-m468-83gw, CVE-2020-8203) and an internal package
   mkdir -p "$1"; cat > "$1/package-lock.json" <<'JSON'
 {"name":"x","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"x","version":"1.0.0","dependencies":{"lodash":"4.17.15","@barte/internal-lib":"1.0.0"}},"node_modules/lodash":{"version":"4.17.15","resolved":"https://registry.npmjs.org/lodash/-/lodash-4.17.15.tgz","integrity":"sha512-8xOcRHvCjnocdS5cpwXQXVzmmh5e5+saE2QGoeQmbKmRS6J3VQppPOIt0MnmE+4xlZoumy0GPG0D0MVIQbNA1A=="},"node_modules/@barte/internal-lib":{"version":"1.0.0","resolved":"https://registry.example.invalid/internal-lib-1.0.0.tgz"}}}
 JSON
@@ -34,7 +33,7 @@ snapshots:
   lodash@4.17.15: {}
 YAML
 }
-idna_uv() { # dir: a uv.lock with idna 3.6 (PYSEC-2024-60, CVE-2024-3651)
+idna_uv() { # #67: dir: a uv.lock with idna 3.6 (PYSEC-2024-60, CVE-2024-3651)
   mkdir -p "$1"; cat > "$1/uv.lock" <<'TOML'
 version = 1
 requires-python = ">=3.10"
@@ -51,14 +50,14 @@ source = { virtual = "." }
 dependencies = [{ name = "idna" }]
 TOML
 }
-net_go() { # dir: go.mod + go.sum with golang.org/x/net 0.7.0 (GHSA-4374-p667-p6c8)
+net_go() { # #67: dir: go.mod + go.sum with golang.org/x/net 0.7.0 (GHSA-4374-p667-p6c8)
   mkdir -p "$1"
   printf 'module example.com/x\n\ngo 1.21\n\nrequire golang.org/x/net v0.7.0\n' > "$1/go.mod"
   printf 'golang.org/x/net v0.7.0 h1:x\ngolang.org/x/net v0.7.0/go.mod h1:y\n' > "$1/go.sum"
 }
 
 case_n=0
-check() { # name expected-exit expected-text repo [audit args...]
+check() { # #67: name expected-exit expected-text repo [audit args...]
   local name="$1" want="$2" text="$3" repo="$4"; shift 4
   case_n=$((case_n + 1))
   local out="$work/out.$case_n" got
@@ -70,29 +69,41 @@ check() { # name expected-exit expected-text repo [audit args...]
   echo "ok   $name"
 }
 
+fake="$work/osv-scanner-fake"
+printf '#!/bin/sh\necho "osv-scanner version: 2.7.1"\n' > "$fake"; chmod +x "$fake"
+r="$work/fake"; lodash_npm "$r"
+check provided-binary-with-the-right-version-but-another-checksum-is-rejected 2 'SHA256' "$r" --osv-scanner "$fake"
+
 today="$(date +%Y-%m-%d)"; future="$(date -d '+30 days' +%Y-%m-%d)"
 
 r="$work/npm"; lodash_npm "$r"
 check npm-high-fails 1 'GHSA-p6mc-m468-83gw.*lodash 4\.17\.15' "$r"
-printf '# a comment\nGHSA-p6mc-m468-83gw | nao ha caminho de exploracao | %s\n' "$future" > "$work/by-id.txt"
-check exception-by-id-leaves-the-others 1 'GHSA-r5fr-rjxr-66jc|GHSA-35jh-r3h4-6jhm' "$r" --exceptions "$work/by-id.txt"
-all='GHSA-p6mc-m468-83gw GHSA-r5fr-rjxr-66jc GHSA-35jh-r3h4-6jhm'
-: > "$work/all.txt"; for id in $all; do printf '%s | motivo | %s\n' "$id" "$future" >> "$work/all.txt"; done
+# #67: the IDs come from the run itself, so a new advisory against the fixture does not turn the test red
+bash "$audit" --root "$r" > "$work/blocking.out" 2>&1 || true
+grep '^BLOQUEIA: .* lodash 4\.17\.15 ' "$work/blocking.out" | awk -F': ' '{print $3}' > "$work/blocking.ids"
+[ "$(wc -l < "$work/blocking.ids")" -ge 2 ] || { echo "FAIL: o fixture lodash devia ter 2 achados bloqueantes ou mais"; sed 's/^/     | /' "$work/blocking.out" | tail -15; exit 1; }
+first_id="$(head -1 "$work/blocking.ids" | cut -d' ' -f1)"
+printf '# a comment\n%s | nao ha caminho de exploracao | %s\n' "$first_id" "$future" > "$work/by-id.txt"
+check exception-by-id-leaves-the-others 1 'BLOQUEIA: ' "$r" --exceptions "$work/by-id.txt"
+: > "$work/all.txt"; : > "$work/alias.txt"
+while read -r -a ids; do
+  for id in "${ids[@]}"; do printf '%s | motivo | %s\n' "$id" "$future" >> "$work/all.txt"; done
+  alias="${ids[0]}"; for id in "${ids[@]}"; do case "$id" in CVE-*) alias="$id"; break ;; esac; done
+  printf '%s | motivo | %s\n' "$alias" "$today" >> "$work/alias.txt"
+done < "$work/blocking.ids"
 check valid-exceptions-pass 0 'excecao ate' "$r" --exceptions "$work/all.txt"
-# lodash 4.17.15 carries five advisories, three of them HIGH; the CVE aliases of those three are accepted as well
-: > "$work/alias.txt"
-for id in CVE-2020-8203 CVE-2021-23337 CVE-2026-4800; do printf '%s | motivo | %s\n' "$id" "$today" >> "$work/alias.txt"; done
+# #67: one alias per blocking finding, dated today, which is still valid
 check exception-dated-today-passes 0 'passou' "$r" --exceptions "$work/alias.txt"
 sed "s/| $today\$/| 2020-01-01/" "$work/alias.txt" > "$work/expired.txt"
-check expired-exception-fails 1 'excecao vencida: CVE-' "$r" --exceptions "$work/expired.txt"
+check expired-exception-fails 1 'excecao vencida: ' "$r" --exceptions "$work/expired.txt"
 printf 'isto nao e uma excecao\n' > "$work/bad.txt"
 check malformed-exception-fails 1 'linha 1' "$r" --exceptions "$work/bad.txt"
 check explicit-missing-exceptions-file-is-an-error 2 '' "$r" --exceptions "$work/nao-existe.txt"
 mkdir -p "$r/.github"; cp "$work/alias.txt" "$r/.github/dependency-audit-exceptions.txt"
 check default-exceptions-path-is-read 0 'passou' "$r"
-printf '[[IgnoredVulns]]\nid = "GHSA-p6mc-m468-83gw"\n' > "$r/osv-scanner.toml"
+printf '[[IgnoredVulns]]\nid = "%s"\n' "$first_id" > "$r/osv-scanner.toml"
 rm "$r/.github/dependency-audit-exceptions.txt"
-check callers-own-osv-config-cannot-bypass 1 'GHSA-p6mc-m468-83gw' "$r"
+check callers-own-osv-config-cannot-bypass 1 "$first_id" "$r"
 
 check private-package-is-not-sent-nor-blocking 0 'passou' "$r" --private 'lodash'
 check private-package-leaves-the-other-findings 1 'GHSA-p6mc-m468-83gw' "$r" --private '@barte/internal-lib'
@@ -112,7 +123,15 @@ check go-sum-without-go-mod-is-an-error 2 'go\.mod' "$r"
 r="$work/empty"; mkdir -p "$r"
 check no-lockfile-passes-with-a-notice 0 'nenhum lockfile' "$r"
 r="$work/vendored"; lodash_npm "$r/node_modules/dep"; lodash_npm "$r/vendor/x"; lodash_npm "$r/target/x"
-check lockfiles-in-node_modules-and-vendor-are-skipped 0 'nenhum lockfile' "$r"
+printf 'module x\n' > "$r/go.mod"; printf '[package]\nname = "x"\n' > "$r/Cargo.toml"
+check lockfiles-in-node_modules-and-vendor-beside-go-mod-are-skipped 0 'nenhum lockfile' "$r"
+r="$work/not-vendor"; lodash_npm "$r/services/vendor"
+check a-vendor-dir-without-go-mod-beside-is-audited 1 'services/vendor/package-lock\.json' "$r"
+r="$work/not-target"; lodash_npm "$r/services/target"
+check a-target-dir-without-cargo-toml-beside-is-audited 1 'services/target/package-lock\.json' "$r"
+r="$work/no-packages"; mkdir -p "$r"
+printf '{"name":"x","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"x","version":"1.0.0"}}}\n' > "$r/package-lock.json"
+check lockfile-without-packages-passes 0 'passou' "$r"
 r="$work/mono"; lodash_npm "$r/web"; idna_uv "$r/api"
 check monorepo-audits-every-lockfile 1 'package-lock\.json.*|uv\.lock' "$r"
 check unknown-flag-is-a-usage-error 2 '' "$r" --nope

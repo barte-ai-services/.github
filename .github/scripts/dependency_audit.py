@@ -24,9 +24,12 @@ import json
 import re
 import sys
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+
+# #67: osv-scanner JSON, untyped by design
+Json = dict[str, Any]
 
 BLOCKING_SCORE = 7.0
 BLOCKING_LABELS = {"HIGH", "CRITICAL"}
@@ -112,7 +115,7 @@ def _score(value: object) -> float | None:
         return None
 
 
-def classify(group: dict[str, Any], records: list[dict[str, Any]]) -> tuple[str, bool]:
+def classify(group: Json, records: list[Json]) -> tuple[str, bool]:
     """Returns the severity label to print and whether the finding blocks."""
     score = _score(group.get("max_severity", ""))
     labels = {
@@ -128,7 +131,7 @@ def classify(group: dict[str, Any], records: list[dict[str, Any]]) -> tuple[str,
     return shown, False
 
 
-def _fixed_version(records: list[dict[str, Any]], package: dict[str, Any]) -> str:
+def _fixed_version(records: list[Json], package: Json) -> str:
     fixed: list[str] = []
     for record in records:
         for affected in record.get("affected", []):
@@ -149,31 +152,36 @@ def _relative(path: str, root: str | None) -> str:
     return path
 
 
-def _findings(osv: dict[str, Any], root: str | None) -> list[tuple[Finding, set[str]]]:
+def _names(group: Json, records: list[Json]) -> set[str]:
+    """Every id and alias of a group, the group's and its records'."""
+    names = set(group.get("ids", [])) | set(group.get("aliases", []))
+    return names.union(*(set(r.get("aliases", [])) for r in records))
+
+
+def _group_finding(group: Json, by_id: dict[str, Json], pkg: Json, lockfile: str) -> tuple[Finding, set[str]]:
+    records = [by_id[i] for i in group.get("ids", []) if i in by_id]
+    names = _names(group, records)
+    severity, blocking = classify(group, records)
+    p = pkg.get("package", {})
+    ids = tuple(group.get("ids", [])) + tuple(a for a in sorted(names) if a not in group.get("ids", []))
+    finding = Finding(
+        ids, p.get("name", "?"), p.get("version", "?"), p.get("ecosystem", "?"),
+        lockfile, severity, blocking, _fixed_version(records, p), None,
+    )
+    return finding, names
+
+
+def _findings(osv: Json, root: str | None) -> list[tuple[Finding, set[str]]]:
     out: list[tuple[Finding, set[str]]] = []
     for result in osv.get("results", []):
         lockfile = _relative(result.get("source", {}).get("path", "?"), root)
         for pkg in result.get("packages", []):
             by_id = {v["id"]: v for v in pkg.get("vulnerabilities", [])}
-            for grp in pkg.get("groups", []):
-                records = [by_id[i] for i in grp.get("ids", []) if i in by_id]
-                names = set(grp.get("ids", [])) | set(grp.get("aliases", []))
-                for record in records:
-                    names |= set(record.get("aliases", []))
-                severity, blocking = classify(grp, records)
-                p = pkg.get("package", {})
-                ids = tuple(grp.get("ids", [])) + tuple(
-                    a for a in sorted(names) if a not in grp.get("ids", [])
-                )
-                finding = Finding(
-                    ids, p.get("name", "?"), p.get("version", "?"), p.get("ecosystem", "?"),
-                    lockfile, severity, blocking, _fixed_version(records, p), None,
-                )
-                out.append((finding, names))
+            out += [_group_finding(grp, by_id, pkg, lockfile) for grp in pkg.get("groups", [])]
     return out
 
 
-def evaluate(osv: dict[str, Any], exceptions: list[ExceptionEntry], today: date, root: str | None = None) -> Report:
+def evaluate(osv: Json, exceptions: list[ExceptionEntry], today: date, root: str | None = None) -> Report:
     report = Report()
     report.expired = [e for e in exceptions if e.review < today]
     live = {e.vuln_id: e for e in exceptions if e.review >= today}
@@ -220,14 +228,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--results", help="osv-scanner JSON file; default: stdin")
     parser.add_argument("--exceptions", help="exceptions file; absent: no exceptions; given and missing: error")
-    parser.add_argument("--today", help="AAAA-MM-DD; default: today (tests inject it)")
+    parser.add_argument("--today", help="AAAA-MM-DD; default: today in UTC (tests inject it)")
     parser.add_argument("--root", help="directory the lockfile paths are shown relative to")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exit_:
         return 2 if exit_.code else 0
     try:
-        today = date.fromisoformat(args.today) if args.today else date.today()
+        today = date.fromisoformat(args.today) if args.today else datetime.now(timezone.utc).date()
         raw = Path(args.results).read_text(encoding="utf-8") if args.results else sys.stdin.read()
         osv = json.loads(raw)
         text = Path(args.exceptions).read_text(encoding="utf-8") if args.exceptions else ""

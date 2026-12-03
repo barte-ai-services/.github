@@ -15,7 +15,10 @@ import re
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -23,6 +26,8 @@ sys.path.insert(0, str(HERE))
 
 import dependency_audit  # noqa: E402  (after the path insert)
 
+# #67: osv-scanner JSON, untyped by design
+Json = dict[str, Any]
 
 
 def read_text(path: Path) -> str:
@@ -35,46 +40,34 @@ SCRIPT = read_text(HERE / "dependency-audit.sh")
 TODAY = "2026-12-03"
 
 
-def package(
-    vulns: list[dict],
-    groups: list[dict],
-    name: str = "lodash",
-    version: str = "4.17.15",
-    ecosystem: str = "npm",
-) -> dict:
+def package(vulns: list[Json], groups: list[Json]) -> Json:
+    """A lodash 4.17.15 package from npm, the one every fixture here is about."""
     return {
-        "package": {"name": name, "version": version, "ecosystem": ecosystem},
+        "package": {"name": "lodash", "version": "4.17.15", "ecosystem": "npm"},
         "groups": groups,
         "vulnerabilities": vulns,
     }
 
 
-def vuln(
-    vid: str,
-    aliases: list[str] | None = None,
-    db_severity: str | None = None,
-    fixed: str | None = None,
-    name: str = "lodash",
-    ecosystem: str = "npm",
-) -> dict:
-    out: dict = {"id": vid, "aliases": aliases or [], "database_specific": {}}
+def vuln(vid: str, aliases: list[str] | None = None, db_severity: str | None = None, fixed: str | None = None) -> Json:
+    out: Json = {"id": vid, "aliases": aliases or [], "database_specific": {}}
     if db_severity:
         out["database_specific"]["severity"] = db_severity
     if fixed:
         out["affected"] = [
             {
-                "package": {"name": name, "ecosystem": ecosystem},
+                "package": {"name": "lodash", "ecosystem": "npm"},
                 "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": fixed}]}],
             }
         ]
     return out
 
 
-def group(ids: list[str], aliases: list[str], score: str = "") -> dict:
+def group(ids: list[str], aliases: list[str], score: str = "") -> Json:
     return {"ids": ids, "aliases": aliases, "max_severity": score}
 
 
-def results(*packages: dict, source: str = "/work/repo/package-lock.json") -> dict:
+def results(*packages: Json, source: str = "/work/repo/package-lock.json") -> Json:
     return {"results": [{"source": {"path": source, "type": "lockfile"}, "packages": list(packages)}]}
 
 
@@ -86,7 +79,7 @@ HIGH = results(
 )
 
 
-def audit(osv: dict, exceptions: str | None = None, today: str = TODAY) -> tuple[int, str]:
+def audit(osv: Json, exceptions: str | None = None, today: str = TODAY) -> tuple[int, str]:
     """Runs the evaluator's main on a fixture and returns (exit code, what it printed)."""
     with tempfile.TemporaryDirectory() as tmp:
         res = Path(tmp) / "osv.json"
@@ -111,7 +104,7 @@ class BlockingFindings(unittest.TestCase):
         self.assertIn("lodash", out)
         self.assertIn("4.17.15", out)
         self.assertIn("package-lock.json", out)
-        self.assertIn("4.17.19", out)  # the fixed version, when OSV gives one
+        self.assertIn("4.17.19", out)  # #67: the fixed version, when OSV gives one
 
     def test_critical_by_database_severity_without_score_fails(self) -> None:
         osv = results(package([vuln("GHSA-aaaa-bbbb-cccc", [], "CRITICAL")], [group(["GHSA-aaaa-bbbb-cccc"], [])]))
@@ -226,7 +219,30 @@ class Exceptions(unittest.TestCase):
         self.assertEqual(code, 2)
 
 
+class FixedClock(datetime):
+    """A datetime whose now() is 23:30 UTC on 2020-01-01, the last hour of that day in UTC."""
+
+    @classmethod
+    def now(cls, tz: Any = None) -> FixedClock:
+        return cls(2020, 1, 1, 23, 30, tzinfo=timezone.utc).astimezone(tz)
+
+
+class TheDayIsTheUtcDay(unittest.TestCase):
+    def test_an_exception_reviewed_on_the_utc_day_is_valid_through_its_end_in_utc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(dependency_audit, "datetime", FixedClock):
+            res, exc = Path(tmp) / "osv.json", Path(tmp) / "exceptions.txt"
+            res.write_text(json.dumps(HIGH), encoding="utf-8")
+            exc.write_text("CVE-2020-8203 | motivo | 2020-01-01\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = dependency_audit.main(["--results", str(res), "--exceptions", str(exc)])
+        self.assertEqual(code, 0)
+
+
 class ScriptPins(unittest.TestCase):
+    def test_the_download_has_a_connect_and_a_total_timeout(self) -> None:
+        self.assertIn("--connect-timeout 10 --max-time 300", SCRIPT)
+        self.assertIn("--retry", SCRIPT)
+
     def test_script_exists_and_is_strict_bash(self) -> None:
         self.assertTrue(SCRIPT, "dependency-audit.sh missing")
         self.assertTrue(SCRIPT.startswith("#!/usr/bin/env bash"))

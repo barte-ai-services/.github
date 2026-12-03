@@ -11,11 +11,11 @@ contra o OSV e falha em vulnerabilidade **alta ou crítica** sem exceção regis
 | `uv.lock`, `pnpm-lock.yaml`, `package-lock.json`, `Cargo.lock` | direto |
 | `go.sum` | o `osv-scanner` não lê `go.sum`: o script audita o `go.mod` ao lado dele. Um `go.sum` sem `go.mod` é erro |
 
-Ficam de fora `node_modules`, `.venv`, `vendor`, `target` e `.git`. Sem nenhum lockfile, a auditoria passa com um aviso.
+Ficam de fora `node_modules`, `.venv` e `.git`, e também um `vendor` com um `go.mod` ao lado e um `target` com um `Cargo.toml` ao lado; um `vendor` ou `target` sem esse arquivo ao lado é auditado. Sem nenhum lockfile, a auditoria passa com um aviso.
 
 A ferramenta é o [osv-scanner](https://github.com/google/osv-scanner) na versão fixada em `dependency-audit.sh`
 (`OSV_SCANNER_VERSION`), com o SHA256 do binário de cada plataforma no próprio script. O binário é baixado da release,
-conferido a cada uso e guardado em `${XDG_CACHE_HOME:-$HOME/.cache}/barte-dependency-audit/<versão>/`. A varredura envia
+conferido a cada uso (inclusive o binário indicado por `--osv-scanner` ou `OSV_SCANNER_BIN`) e guardado em `${XDG_CACHE_HOME:-$HOME/.cache}/barte-dependency-audit/<versão>/`. A varredura envia
 a lista de pacotes e versões dos lockfiles para `api.osv.dev`; não usa token.
 
 ## Severidade
@@ -36,7 +36,7 @@ CVE-2024-3651 | atualização depende do upstream, acompanhada na issue #123 | 2
 ```
 
 - O ID é o da vulnerabilidade ou qualquer alias dela (CVE, GHSA, PYSEC, GO).
-- A data é a da revisão. A exceção vale até o fim desse dia; **vencida, ela falha** e o relatório diz qual.
+- A data é a da revisão. A exceção vale até o fim desse dia em UTC (a data de hoje é a de UTC, a mesma no CI e no seu laptop); **vencida, ela falha** e o relatório diz qual.
 - Linha malformada falha e o relatório diz a linha. Exceção que não casa com nada vira só um aviso.
 - Um `osv-scanner.toml` do componente não pula nada disso: o script entrega ao `osv-scanner` a própria configuração.
 
