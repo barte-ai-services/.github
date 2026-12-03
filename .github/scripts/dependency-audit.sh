@@ -104,19 +104,35 @@ fi
 
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 
+# #67: a vendor directory beside a go.mod, or a target directory beside a Cargo.toml, anywhere above the file, is not audited.
+# Done in bash, not with find -execdir: GNU find refuses -execdir when PATH has an empty entry, and the audit must not depend on it.
+in_skipped_dir() { # #67: $1 is the directory of a lockfile
+  local d="$1"
+  while [ "$d" != "$root" ] && [ "$d" != "/" ] && [ -n "$d" ]; do
+    case "${d##*/}" in
+      vendor) [ ! -f "${d%/*}/go.mod" ] || return 0 ;;
+      target) [ ! -f "${d%/*}/Cargo.toml" ] || return 0 ;;
+    esac
+    d="${d%/*}"
+  done
+  return 1
+}
+
 # #67: lockfiles, relative to the root. A go.sum stands for the go.mod beside it.
+# The listing goes to a file first, so a failing find or sort is an error (exit 2), never an empty list that passes.
+find "$root" \( -name node_modules -o -name .venv -o -name .git -o -name .dependency-audit \) -prune \
+  -o -type f \( -name uv.lock -o -name pnpm-lock.yaml -o -name package-lock.json -o -name Cargo.lock -o -name go.sum \) -print \
+  | sort > "$work/lockfiles" || die "nao consegui listar os lockfiles em $root"
 lockfiles=()
 while IFS= read -r found; do
+  ! in_skipped_dir "${found%/*}" || continue
   case "$found" in
     */go.sum)
       [ -f "${found%go.sum}go.mod" ] || die "go.sum sem go.mod ao lado: ${found#"$root"/} (o osv-scanner le o go.mod)"
       lockfiles+=("${found%go.sum}go.mod") ;;
     *) lockfiles+=("$found") ;;
   esac
-done < <(find "$root" \( -name node_modules -o -name .venv -o -name .git -o -name .dependency-audit \
-  -o \( -type d -name vendor -execdir test -f go.mod \; \) \
-  -o \( -type d -name target -execdir test -f Cargo.toml \; \) \) -prune \
-  -o -type f \( -name uv.lock -o -name pnpm-lock.yaml -o -name package-lock.json -o -name Cargo.lock -o -name go.sum \) -print | sort)
+done < "$work/lockfiles"
 
 # #67: an explicit config replaces the caller's osv-scanner.toml, so its IgnoredVulns cannot skip the dated exceptions
 # #67: each private package is an ignored override: osv-scanner filters it out before it queries OSV

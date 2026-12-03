@@ -57,11 +57,15 @@ net_go() { # #67: dir: go.mod + go.sum with golang.org/x/net 0.7.0 (GHSA-4374-p6
 }
 
 case_n=0
+path_suffix="" # #67: appended to PATH for the audit run; ":" makes an empty PATH entry
+utc_date() { # #67: UTC date N days from today, portable (no GNU date): the evaluator works in UTC
+  python3 -c 'import sys; from datetime import datetime, timezone, timedelta; print((datetime.now(timezone.utc) + timedelta(days=int(sys.argv[1]))).date())' "$1"
+}
 check() { # #67: name expected-exit expected-text repo [audit args...]
   local name="$1" want="$2" text="$3" repo="$4"; shift 4
   case_n=$((case_n + 1))
   local out="$work/out.$case_n" got
-  if bash "$audit" --root "$repo" "$@" > "$out" 2>&1; then got=0; else got=$?; fi
+  if PATH="$PATH$path_suffix" bash "$audit" --root "$repo" "$@" > "$out" 2>&1; then got=0; else got=$?; fi
   if [ "$got" != "$want" ]; then echo "FAIL $name: esperava saida $want, veio $got"; sed 's/^/     | /' "$out" | tail -15; fail=1; return; fi
   if [ -n "$text" ] && ! grep -qE -- "$text" "$out"; then
     echo "FAIL $name: a saida nao tem /$text/"; sed 's/^/     | /' "$out" | tail -15; fail=1; return
@@ -74,7 +78,7 @@ printf '#!/bin/sh\necho "osv-scanner version: 2.7.1"\n' > "$fake"; chmod +x "$fa
 r="$work/fake"; lodash_npm "$r"
 check provided-binary-with-the-right-version-but-another-checksum-is-rejected 2 'SHA256' "$r" --osv-scanner "$fake"
 
-today="$(date +%Y-%m-%d)"; future="$(date -d '+30 days' +%Y-%m-%d)"
+today="$(utc_date 0)"; future="$(utc_date 30)"
 
 r="$work/npm"; lodash_npm "$r"
 check npm-high-fails 1 'GHSA-p6mc-m468-83gw.*lodash 4\.17\.15' "$r"
@@ -108,6 +112,11 @@ check callers-own-osv-config-cannot-bypass 1 "$first_id" "$r"
 check private-package-is-not-sent-nor-blocking 0 'passou' "$r" --private 'lodash'
 check private-package-leaves-the-other-findings 1 'GHSA-p6mc-m468-83gw' "$r" --private '@barte/internal-lib'
 check private-list-accepts-commas-and-spaces 0 'passou' "$r" --private '@barte/internal-lib, lodash'
+
+# #67: an empty PATH entry must not turn the audit into a pass: it fails on the findings (1) or on the tool (2), never 0
+path_suffix=":"
+check empty-path-entry-does-not-hide-the-findings 1 'GHSA-p6mc-m468-83gw.*lodash 4\.17\.15' "$r"
+path_suffix=""
 
 r="$work/pnpm"; lodash_pnpm "$r"
 check pnpm-high-fails 1 'GHSA-p6mc-m468-83gw.*pnpm-lock.yaml' "$r"

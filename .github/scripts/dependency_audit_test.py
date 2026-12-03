@@ -3,7 +3,7 @@
 Offline: the evaluator reads an osv-scanner JSON fixture, so no network and no osv-scanner binary are needed. The
 run that downloads the tool and queries api.osv.dev is test-dependency-audit.sh.
 
-    python3 -m unittest .github/scripts/test_dependency_audit.py -v
+    python3 -m unittest .github/scripts/dependency_audit_test.py -v
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import re
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -223,7 +223,7 @@ class FixedClock(datetime):
     """A datetime whose now() is 23:30 UTC on 2020-01-01, the last hour of that day in UTC."""
 
     @classmethod
-    def now(cls, tz: Any = None) -> FixedClock:
+    def now(cls, tz: tzinfo | None = None) -> FixedClock:
         return cls(2020, 1, 1, 23, 30, tzinfo=timezone.utc).astimezone(tz)
 
 

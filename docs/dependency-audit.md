@@ -101,5 +101,5 @@ ferramenta (a auditoria nunca passa quando o `osv-scanner` não conseguiu ler).
 
 ## Testes
 
-`python3 -m unittest discover -s .github/scripts -p test_dependency_audit.py -v` (offline) e
+`python3 -m unittest discover -s .github/scripts -p dependency_audit_test.py -v` (offline) e
 `bash .github/scripts/test-dependency-audit.sh` (baixa o `osv-scanner` e consulta o OSV).

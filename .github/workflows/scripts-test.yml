@@ -37,5 +37,5 @@ jobs:
         with:
           persist-credentials: false
       # Only this module: the test_argos_*.py of the folder are not run by this workflow.
-      - run: python3 -m unittest discover -s .github/scripts -p test_dependency_audit.py -v
+      - run: python3 -m unittest discover -s .github/scripts -p dependency_audit_test.py -v
       - run: bash .github/scripts/test-dependency-audit.sh
