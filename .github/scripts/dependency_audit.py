@@ -241,17 +241,7 @@ def render(report: Report) -> list[str]:
     return lines
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--results", help="osv-scanner JSON file; default: stdin")
-    parser.add_argument("--exceptions", help="exceptions file; absent: no exceptions; given and missing: error")
-    parser.add_argument("--today", help="AAAA-MM-DD; default: today in UTC (tests inject it)")
-    parser.add_argument("--scanner-exit", type=int, default=0, help="osv-scanner's exit code; 1 with no finding is a tool error")
-    parser.add_argument("--root", help="directory the lockfile paths are shown relative to")
-    try:
-        args = parser.parse_args(argv)
-    except SystemExit as exit_:
-        return 2 if exit_.code else 0
+def _read_inputs(args: argparse.Namespace) -> tuple[date, Json, str] | None:
     failing = "today"  # #67: which input was being read, for the log; never the error's text
     try:
         today = date.fromisoformat(args.today) if args.today else datetime.now(timezone.utc).date()
@@ -263,17 +253,50 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as error:
         # #67: named fields only; the exception's text can carry a path or a fragment of the input.
         print(f"dependency-audit: erro: tipo={type(error).__name__} entrada={failing}", file=sys.stderr)
-        return 2
+        return None
+    return today, osv, text
+
+
+def _shape_problem(osv: Json) -> str:
+    """The error message when the scanner JSON lacks the shape `_findings` reads, else ''."""
     if not isinstance(osv, dict):
-        print("dependency-audit: erro: o JSON do osv-scanner nao e um objeto", file=sys.stderr)
-        return 2
+        return "dependency-audit: erro: o JSON do osv-scanner nao e um objeto"
     if not isinstance(osv.get("results"), list):
-        print("dependency-audit: erro: o JSON do osv-scanner nao tem a lista results", file=sys.stderr)
+        return "dependency-audit: erro: o JSON do osv-scanner nao tem a lista results"
+    return ""
+
+
+def _report_problem(report: Report, scanner_exit: int) -> str:
+    """The error message when osv-scanner reported findings the evaluator did not find, else ''."""
+    if scanner_exit == 1 and not report.findings:
+        return "dependency-audit: erro: o osv-scanner saiu 1 (achou vulnerabilidade) e o avaliador nao achou nenhuma"
+    return ""
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--results", help="osv-scanner JSON file; default: stdin")
+    parser.add_argument("--exceptions", help="exceptions file; absent: no exceptions; given and missing: error")
+    parser.add_argument("--today", help="AAAA-MM-DD; default: today in UTC (tests inject it)")
+    parser.add_argument("--scanner-exit", type=int, default=0, help="osv-scanner's exit code; 1 with no finding is a tool error")
+    parser.add_argument("--root", help="directory the lockfile paths are shown relative to")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exit_:
+        return 2 if exit_.code else 0
+    inputs = _read_inputs(args)
+    if inputs is None:
+        return 2
+    today, osv, text = inputs
+    problem = _shape_problem(osv)
+    if problem:
+        print(problem, file=sys.stderr)
         return 2
     exceptions, errors = parse_exceptions(text)
     report = evaluate(osv, exceptions, today, args.root)
-    if args.scanner_exit == 1 and not report.findings:
-        print("dependency-audit: erro: o osv-scanner saiu 1 (achou vulnerabilidade) e o avaliador nao achou nenhuma", file=sys.stderr)
+    problem = _report_problem(report, args.scanner_exit)
+    if problem:
+        print(problem, file=sys.stderr)
         return 2
     report.malformed = errors
     print("\n".join(render(report)))
