@@ -105,7 +105,7 @@ fi
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 
 # #67: a vendor directory beside a go.mod, or a target directory beside a Cargo.toml, anywhere above the file, is not audited.
-# Done in bash, not with find -execdir: GNU find refuses -execdir when PATH has an empty entry, and the audit must not depend on it.
+# #67: Done in bash, not with find -execdir: GNU find refuses -execdir when PATH has an empty entry, and the audit must not depend on it.
 in_skipped_dir() { # #67: $1 is the directory of a lockfile
   local d="$1"
   while [ "$d" != "$root" ] && [ "$d" != "/" ] && [ -n "$d" ]; do
@@ -119,7 +119,7 @@ in_skipped_dir() { # #67: $1 is the directory of a lockfile
 }
 
 # #67: lockfiles, relative to the root. A go.sum stands for the go.mod beside it.
-# The listing goes to a file first, so a failing find or sort is an error (exit 2), never an empty list that passes.
+# #67: The listing goes to a file first, so a failing find or sort is an error (exit 2), never an empty list that passes.
 find "$root" \( -name node_modules -o -name .venv -o -name .git -o -name .dependency-audit \) -prune \
   -o -type f \( -name uv.lock -o -name pnpm-lock.yaml -o -name package-lock.json -o -name Cargo.lock -o -name go.sum \) -print \
   | sort > "$work/lockfiles" || die "nao consegui listar os lockfiles em $root"

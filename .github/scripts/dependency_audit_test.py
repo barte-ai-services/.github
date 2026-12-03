@@ -218,6 +218,36 @@ class Exceptions(unittest.TestCase):
             code = dependency_audit.main(["--results", str(res)])
         self.assertEqual(code, 2)
 
+    def test_tool_error_log_names_the_error_type_and_the_input_never_its_text(self) -> None:
+        secret = "/srv/private-dir/osv-secret-fragment.json"
+        for argv, expected_input in (
+            (["--results", secret], "scanner"),
+            (["--results", "{RES}", "--exceptions", secret], "exceptions"),
+        ):
+            with self.subTest(failing=expected_input), tempfile.TemporaryDirectory() as tmp:
+                res = Path(tmp) / "osv.json"
+                res.write_text("{}", encoding="utf-8")
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    code = dependency_audit.main([str(res) if a == "{RES}" else a for a in argv])
+                logged = err.getvalue()
+                self.assertEqual(code, 2)
+                self.assertNotIn("osv-secret-fragment", logged)
+                self.assertNotIn("private-dir", logged)
+                self.assertIn("FileNotFoundError", logged)
+                self.assertIn(expected_input, logged)
+
+    def test_invalid_json_log_does_not_echo_the_fragment(self) -> None:
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(err):
+            res = Path(tmp) / "osv.json"
+            res.write_text("{ghp-fragment-in-json", encoding="utf-8")
+            code = dependency_audit.main(["--results", str(res)])
+        self.assertEqual(code, 2)
+        self.assertNotIn("ghp-fragment", err.getvalue())
+        self.assertIn("JSONDecodeError", err.getvalue())
+        self.assertIn("scanner", err.getvalue())
+
 
 class FixedClock(datetime):
     """A datetime whose now() is 23:30 UTC on 2020-01-01, the last hour of that day in UTC."""

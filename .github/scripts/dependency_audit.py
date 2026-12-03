@@ -234,13 +234,17 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(argv)
     except SystemExit as exit_:
         return 2 if exit_.code else 0
+    failing = "today"  # #67: which input was being read, for the log; never the error's text
     try:
         today = date.fromisoformat(args.today) if args.today else datetime.now(timezone.utc).date()
+        failing = "scanner"
         raw = Path(args.results).read_text(encoding="utf-8") if args.results else sys.stdin.read()
         osv = json.loads(raw)
+        failing = "exceptions"
         text = Path(args.exceptions).read_text(encoding="utf-8") if args.exceptions else ""
     except (OSError, ValueError) as error:
-        print(f"dependency-audit: erro: {type(error).__name__}: {error}", file=sys.stderr)
+        # #67: named fields only; the exception's text can carry a path or a fragment of the input.
+        print(f"dependency-audit: erro: tipo={type(error).__name__} entrada={failing}", file=sys.stderr)
         return 2
     if not isinstance(osv, dict):
         print("dependency-audit: erro: o JSON do osv-scanner nao e um objeto", file=sys.stderr)

@@ -25,6 +25,8 @@ listadas e não falham. Uma vulnerabilidade **sem severidade publicada** também
 auditoria falha fechada, e a saída é uma exceção. Isso vale em especial para as entradas `GO-*` do banco de Go, que muitas
 vezes não trazem nota.
 
+Uma entrada `GO-*` sem severidade publicada continua falhando fechada: ela bloqueia, e a regra não é afrouxada no código. O repositório Go registra a exceção datada no arquivo de exceções (`.github/dependency-audit-exceptions.txt`, formato `ID | motivo | AAAA-MM-DD`).
+
 ## Exceções
 
 Um arquivo versionado no repositório do componente, por padrão `.github/dependency-audit-exceptions.txt`. Uma por linha:
