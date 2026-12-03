@@ -387,6 +387,25 @@ class ScriptPins(unittest.TestCase):
         self.assertTrue(".dependency-audit" in DOC and "aninhado" in DOC, "doc sem a exclusao do checkout")
 
 
+ADR = read_text(REPO / "docs" / "architecture" / "decisions" / "0001-auditoria-envia-ao-osv-so-pacotes-publicos.md")
+
+
+class DecisionRecord(unittest.TestCase):
+    def test_the_adr_0001_exists_with_context_decision_and_consequences(self) -> None:
+        self.assertTrue(ADR, "ADR 0001 ausente")
+        for heading in ("## Contexto", "## Decisão", "## Consequências"):
+            with self.subTest(heading=heading):
+                self.assertIn(heading, ADR)
+
+    def test_the_adr_says_what_is_sent_and_what_is_filtered(self) -> None:
+        for term in ("api.osv.dev", "nomes e versões", "pacotes privados", "antes da consulta"):
+            with self.subTest(term=term):
+                self.assertIn(term, ADR)
+
+    def test_the_doc_cites_the_adr(self) -> None:
+        self.assertIn("architecture/decisions/0001-auditoria-envia-ao-osv-so-pacotes-publicos.md", DOC)
+
+
 class WorkflowContract(unittest.TestCase):
     def test_workflow_exists(self) -> None:
         self.assertTrue(WORKFLOW, "dependency-audit.yml missing")

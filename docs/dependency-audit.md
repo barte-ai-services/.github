@@ -16,7 +16,8 @@ Ficam de fora `node_modules`, `.venv` e `.git`, o checkout do próprio workflow 
 A ferramenta é o [osv-scanner](https://github.com/google/osv-scanner) na versão fixada em `dependency-audit.sh`
 (`OSV_SCANNER_VERSION`), com o SHA256 do binário de cada plataforma no próprio script. O binário é baixado da release,
 conferido a cada uso (inclusive o binário indicado por `--osv-scanner` ou `OSV_SCANNER_BIN`) e guardado em `${XDG_CACHE_HOME:-$HOME/.cache}/barte-dependency-audit/<versão>/`. A varredura envia
-a lista de pacotes e versões dos lockfiles para `api.osv.dev`; não usa token.
+a lista de pacotes e versões dos lockfiles para `api.osv.dev`; não usa token. O que sai e o que é filtrado antes da
+consulta está decidido em [`architecture/decisions/0001-auditoria-envia-ao-osv-so-pacotes-publicos.md`](architecture/decisions/0001-auditoria-envia-ao-osv-so-pacotes-publicos.md).
 
 ## Severidade
 
