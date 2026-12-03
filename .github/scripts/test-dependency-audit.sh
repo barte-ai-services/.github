@@ -101,6 +101,11 @@ check exception-dated-today-passes 0 'passou' "$r" --exceptions "$work/alias.txt
 sed "s/| $today\$/| 2020-01-01/" "$work/alias.txt" > "$work/expired.txt"
 check expired-exception-fails 1 'excecao vencida: ' "$r" --exceptions "$work/expired.txt"
 printf 'isto nao e uma excecao\n' > "$work/bad.txt"
+# #67: a review date has a ceiling of 90 days from today (UTC); the message names the ID and the maximum date
+printf 'CVE-2020-8203 | motivo | %s\n' "$(utc_date 91)" > "$work/too-far.txt"
+check exception-beyond-the-90-day-ceiling-fails-naming-id-and-maximum 1 "CVE-2020-8203.*$(utc_date 90)" "$r" --exceptions "$work/too-far.txt"
+printf '%s | motivo | %s\n' "$first_id" "$(utc_date 90)" > "$work/at-ceiling.txt"
+check exception-exactly-at-the-90-day-ceiling-is-valid 1 'excecao ate' "$r" --exceptions "$work/at-ceiling.txt"
 check malformed-exception-fails 1 'linha 1' "$r" --exceptions "$work/bad.txt"
 check explicit-missing-exceptions-file-is-an-error 2 '' "$r" --exceptions "$work/nao-existe.txt"
 mkdir -p "$r/.github"; cp "$work/alias.txt" "$r/.github/dependency-audit-exceptions.txt"

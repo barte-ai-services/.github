@@ -40,6 +40,7 @@ CVE-2024-3651 | atualização depende do upstream, acompanhada na issue #123 | 2
 
 - O ID é o da vulnerabilidade ou qualquer alias dela (CVE, GHSA, PYSEC, GO).
 - A data é a da revisão. A exceção vale até o fim desse dia em UTC (a data de hoje é a de UTC, a mesma no CI e no seu laptop); **vencida, ela falha** e o relatório diz qual.
+- A data tem teto: no máximo **90 dias a partir de hoje** (UTC). Uma exceção com revisão além disso falha com a mensagem `excecao com revisao alem do limite`, que diz o ID e a data máxima permitida, e não libera o achado dela. Hoje + 90 dias ainda vale; hoje + 91, não. Exceção sem prazo curto é dívida escondida: renove a revisão quando o prazo chegar.
 - Linha malformada falha e o relatório diz a linha. Exceção que não casa com nada vira só um aviso.
 - Um `osv-scanner.toml` do componente não pula nada disso: o script entrega ao `osv-scanner` a própria configuração.
 
@@ -99,7 +100,7 @@ O script precisa de `bash`, `curl`, `python3` (3.10 ou mais novo) e de `sha256su
 ## Saída e códigos
 
 Uma linha por achado: severidade, ID e aliases, pacote, versão, ecossistema, lockfile, a versão que corrige (quando o OSV
-informa) e se há exceção. Saída `0` passa, `1` achado bloqueante ou exceção vencida ou malformada, `2` erro de uso ou da
+informa) e se há exceção. Saída `0` passa, `1` achado bloqueante ou exceção vencida, além do teto de 90 dias ou malformada, `2` erro de uso ou da
 ferramenta (a auditoria nunca passa quando o `osv-scanner` não conseguiu ler).
 
 ## Testes

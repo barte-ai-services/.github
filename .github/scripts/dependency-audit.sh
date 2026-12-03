@@ -6,14 +6,15 @@ usage() {
   cat <<'USAGE'
 Usage: dependency-audit.sh [--root DIR] [--exceptions FILE] [--private NAMES] [--osv-scanner PATH] [--summary FILE]
   --root DIR          the repository to audit (default .)
-  --exceptions FILE   exceptions, one `ID | motivo | AAAA-MM-DD` per line (default DIR/.github/dependency-audit-exceptions.txt;
+  --exceptions FILE   exceptions, one `ID | motivo | AAAA-MM-DD` per line; the date is at most 90 days from today (UTC),
+                      later fails naming the ID and the maximum date (default DIR/.github/dependency-audit-exceptions.txt;
                       absent default = no exceptions; a file given here and missing is an error)
   --private NAMES     names of the internal packages, separated by space or comma; they are dropped from the scan
                       before the query to api.osv.dev, so their names never leave the machine, and never fail it
   --osv-scanner PATH  a preinstalled osv-scanner, accepted only when it is the pinned version and has the pinned SHA256
                       of this platform (also OSV_SCANNER_BIN)
   --summary FILE      appends the result as markdown to FILE (the workflow gives $GITHUB_STEP_SUMMARY)
-Exit: 0 pass, 1 a HIGH or CRITICAL vulnerability without a valid exception or an expired or malformed exception,
+Exit: 0 pass, 1 a HIGH or CRITICAL vulnerability without a valid exception or an expired, too-distant or malformed exception,
 2 usage or tool error (the audit fails closed: an osv-scanner that could not read a lockfile is not a pass).
 Lockfiles: uv.lock, pnpm-lock.yaml, package-lock.json, Cargo.lock, and go.sum. osv-scanner has no go.sum reader, so
 for a go.sum the go.mod beside it is scanned (the same module graph, with the versions). Excluded: node_modules, .venv,

@@ -323,6 +323,43 @@ class Exceptions(unittest.TestCase):
         self.assertIn("scanner", err.getvalue())
 
 
+class ReviewDateCeiling(unittest.TestCase):
+    """#67: a review date is at most 90 days from today (UTC); 2026-12-03 + 90 days is 2027-03-03."""
+
+    def test_an_exception_reviewed_exactly_90_days_ahead_is_valid(self) -> None:
+        code, _ = audit(HIGH, "CVE-2020-8203 | motivo | 2027-03-03\n")
+        self.assertEqual(code, 0)
+
+    def test_an_exception_reviewed_91_days_ahead_fails_naming_the_id_and_the_maximum_date(self) -> None:
+        code, out = audit(HIGH, "CVE-2020-8203 | motivo | 2027-03-04\n")
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"CVE-2020-8203.*2027-03-04")
+        self.assertIn("2027-03-03", out)
+        self.assertIn("90 dias", out)
+
+    def test_an_exception_beyond_the_ceiling_does_not_excuse_its_finding(self) -> None:
+        _, out = audit(HIGH, "CVE-2020-8203 | motivo | 2099-01-01\n")
+        self.assertRegex(out, r"BLOQUEIA: HIGH.*GHSA-p6mc-m468-83gw")
+        self.assertNotIn("excecao ate", out)
+
+    def test_an_exception_beyond_the_ceiling_that_matches_nothing_still_fails(self) -> None:
+        code, out = audit(results(), "CVE-9999-0001 | motivo | 2099-01-01\n")
+        self.assertEqual(code, 1)
+        self.assertIn("CVE-9999-0001", out)
+
+    def test_the_ceiling_moves_with_today(self) -> None:
+        code, _ = audit(HIGH, "CVE-2020-8203 | motivo | 2027-03-04\n", today="2026-12-04")
+        self.assertEqual(code, 0)
+
+    def test_the_doc_and_the_help_document_the_ceiling(self) -> None:
+        self.assertTrue("90 dias" in DOC and "alem do limite" in DOC, "doc sem o teto de 90 dias")
+        self.assertIn("90 days", SCRIPT)
+
+    def test_the_summary_line_counts_the_exceptions_beyond_the_ceiling(self) -> None:
+        _, out = audit(HIGH, "CVE-2020-8203 | motivo | 2099-01-01\n")
+        self.assertIn("1 excecao(oes) alem do limite", out)
+
+
 class FixedClock(datetime):
     """A datetime whose now() is 23:30 UTC on 2020-01-01, the last hour of that day in UTC."""
 

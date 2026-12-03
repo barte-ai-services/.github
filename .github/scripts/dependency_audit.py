@@ -11,10 +11,11 @@ MODERATE, MEDIUM and LOW are reported and do not fail.
 
 Exceptions file, one per line: `ID | motivo | AAAA-MM-DD`. `#` comments and blank lines are ignored. The ID is the
 vulnerability's id or any alias (CVE, GHSA, PYSEC, GO). The date is the review date: it is valid through that day and
-the exception is expired from the next. A malformed line and an expired exception fail the audit; an exception that
-matches nothing is a notice.
+the exception is expired from the next. The date has a ceiling of 90 days from today (UTC): an exception reviewed
+later fails, naming its ID and the maximum date, and does not excuse its finding. A malformed line, an expired
+exception and one beyond the ceiling fail the audit; an exception that matches nothing is a notice.
 
-Exit codes: 0 pass, 1 a blocking finding or an expired or malformed exception, 2 usage or unreadable input, a report
+Exit codes: 0 pass, 1 a blocking finding or an expired, too-distant or malformed exception, 2 usage or unreadable input, a report
 without a results list, or an osv-scanner exit 1 (--scanner-exit) with no finding found.
 """
 
@@ -25,7 +26,7 @@ import json
 import re
 import sys
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ BLOCKING_SCORE = 7.0
 BLOCKING_LABELS = {"HIGH", "CRITICAL"}
 REPORT_LABELS = {"MODERATE", "MEDIUM", "LOW"}
 NO_SEVERITY = "sem severidade publicada"
+MAX_REVIEW_DAYS = 90  # #67: the ceiling of a review date, counted from today in UTC
 LINE_FORMAT = "ID | motivo | AAAA-MM-DD"
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -67,13 +69,15 @@ class Finding:
 class Report:
     findings: list[Finding] = field(default_factory=list)
     expired: list[ExceptionEntry] = field(default_factory=list)
+    beyond: list[ExceptionEntry] = field(default_factory=list)
+    ceiling: date | None = None
     unused: list[ExceptionEntry] = field(default_factory=list)
     malformed: list[str] = field(default_factory=list)
 
     @property
     def failed(self) -> bool:
         blocking = any(f.blocking and f.excepted_by is None for f in self.findings)
-        return blocking or bool(self.expired) or bool(self.malformed)
+        return blocking or bool(self.expired) or bool(self.beyond) or bool(self.malformed)
 
 
 def parse_exceptions(text: str) -> tuple[list[ExceptionEntry], list[str]]:
@@ -200,8 +204,10 @@ def _findings(osv: Json, root: str | None) -> list[tuple[Finding, set[str]]]:
 
 def evaluate(osv: Json, exceptions: list[ExceptionEntry], today: date, root: str | None = None) -> Report:
     report = Report()
+    report.ceiling = today + timedelta(days=MAX_REVIEW_DAYS)
     report.expired = [e for e in exceptions if e.review < today]
-    live = {e.vuln_id: e for e in exceptions if e.review >= today}
+    report.beyond = [e for e in exceptions if e.review > report.ceiling]
+    live = {e.vuln_id: e for e in exceptions if today <= e.review <= report.ceiling}
     used: set[str] = set()
     for finding, names in _findings(osv, root):
         match = next((live[n] for n in sorted(names) if n in live), None)
@@ -228,6 +234,12 @@ def render(report: Report) -> list[str]:
         lines.append(
             f"BLOQUEIA: excecao vencida: {e.vuln_id} (revisao {e.review.isoformat()}, linha {e.line}): {e.reason}"
         )
+    for e in report.beyond:
+        lines.append(
+            f"BLOQUEIA: excecao com revisao alem do limite: {e.vuln_id} (revisao {e.review.isoformat()}, linha {e.line}): "
+            f"a data maxima permitida e {report.ceiling.isoformat() if report.ceiling else '?'} "
+            f"(hoje + {MAX_REVIEW_DAYS} dias, UTC)"
+        )
     for message in report.malformed:
         lines.append(f"BLOQUEIA: excecao malformada: {message}")
     for e in report.unused:
@@ -235,7 +247,7 @@ def render(report: Report) -> list[str]:
     blocking = sum(1 for f in report.findings if f.blocking and not f.excepted_by)
     lines.append(
         f"dependency-audit: {'FALHOU' if report.failed else 'passou'}: {blocking} achado(s) bloqueante(s), "
-        f"{len(report.expired)} excecao(oes) vencida(s), {len(report.malformed)} linha(s) malformada(s), "
+        f"{len(report.expired)} excecao(oes) vencida(s), {len(report.beyond)} excecao(oes) alem do limite, {len(report.malformed)} linha(s) malformada(s), "
         f"{len(report.findings)} achado(s) no total"
     )
     return lines
