@@ -9,6 +9,7 @@ Todo repositório da `barte-ai-services` segue o [Barte AI Services Handbook](ht
 - **O `ci` é obrigatório, e o `argos/verdict` passa a ser, em rollout**: ligue o auto-merge ao abrir o PR; a review é automática. Até o repositório exigir o `argos/verdict`, ponha `argos:hold` antes do `gh pr ready`.
 - **A documentação vai no PR.**
 - **Bastidores em inglês, pt-BR na tela.**
+- **Auditoria de dependências** igual em todo componente: o workflow `dependency-audit.yml` e o `make check` rodam o mesmo script; veja [docs/dependency-audit.md](docs/dependency-audit.md).
 - **Labels** vêm de `.github/labels.yml`; não crie label solta.
 
 O guia completo: [contribuindo](https://bookish-adventure-9ek13w4.pages.github.io/community/contributing/). A conduta: [Código de Conduta](https://bookish-adventure-9ek13w4.pages.github.io/community/code-of-conduct/).
