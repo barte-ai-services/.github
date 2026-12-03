@@ -170,6 +170,25 @@ grep -q '"name": "lodash"' "$work/queried.json" || { echo "FAIL queried: lodash 
 grep -q '"name": "@barteish/sibling"' "$work/queried.json" || { echo "FAIL queried: o irmao fora do escopo devia estar na consulta"; fail=1; }
 ! grep -q '@barte/' "$work/queried.json" || { echo "FAIL queried: um nome privado esta na consulta ao api.osv.dev"; fail=1; }
 
+# #67: a component's own osv-scanner.toml that ignores a private package must not hide it from the offline inventory
+# #67: (else the prefix does not expand to it and it reaches the query unfiltered)
+r="$work/scoped-ignored"; scoped_npm "$r"
+printf '[[PackageOverrides]]\nname = "@barte/internal-lib"\nignore = true\nreason = "x"\n' > "$r/osv-scanner.toml"
+check components-config-ignoring-a-private-package-does-not-hide-it-from-the-expansion 1 'GHSA-p6mc-m468-83gw' "$r" --private '@barte/*' --keep-config "$work/kept-ignored.toml"
+grep -qxF 'name = "@barte/internal-lib"' "$work/kept-ignored.toml" || { echo "FAIL kept-config-ignored: sem o override de @barte/internal-lib"; fail=1; }
+grep -qxF 'name = "@barte/other-lib"' "$work/kept-ignored.toml" || { echo "FAIL kept-config-ignored: sem o override de @barte/other-lib"; fail=1; }
+"$osv_cached" scan source --format json --all-packages --all-vulns --no-resolve --config "$work/kept-ignored.toml" \
+  -L "$r/package-lock.json" > "$work/queried-ignored.json" 2> /dev/null || true
+grep -q '"name": "lodash"' "$work/queried-ignored.json" || { echo "FAIL queried-ignored: lodash devia estar na consulta"; fail=1; }
+! grep -q '@barte/' "$work/queried-ignored.json" || { echo "FAIL queried-ignored: um nome privado esta na consulta ao api.osv.dev"; fail=1; }
+
+# #67: when the expansion fails, the reason (named fields) reaches stderr, and no package name does
+r="$work/expand-fails"; mkdir -p "$r"; printf '{"lockfileVersion"' > "$r/package-lock.json"
+check a-failed-expansion-says-why-on-stderr 2 'prefixos privados' "$r" --private '@barte/*'
+has 'entrada=inventory' a-failed-expansion-says-why-on-stderr
+hasnt 'internal-lib' a-failed-expansion-says-why-on-stderr
+hasnt 'could not extract' a-failed-expansion-says-why-on-stderr
+
 # #67: only a trailing * and the safe characters are accepted: nothing that could break out of the generated TOML
 r="$work/scoped"
 for bad in 'a"b' 'a"b*' '@barte/*"' 'a\b' 'a*b' '*' '**' '@barte/**' 'a]b' "a'b"; do

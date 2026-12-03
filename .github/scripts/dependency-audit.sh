@@ -156,12 +156,17 @@ set +f
 if [ ${#private_prefixes[@]} -gt 0 ] && [ ${#lockfiles[@]} -gt 0 ]; then
   # #67: an offline read of the same lockfiles lists their packages; it makes no request. The scanner's exit is ignored
   # #67: (offline it cannot match the database), the inventory is what counts: without a valid one nothing is queried.
-  inventory_args=(scan source --offline --format json --all-packages --no-resolve --no-call-analysis go --no-call-analysis rust)
+  # #67: the read gets an empty config the script owns: the component's own osv-scanner.toml, beside its lockfile, could ignore
+  # #67: a private package, which would then vanish from the inventory and reach the query unfiltered
+  : > "$work/inventory.toml"
+  inventory_args=(scan source --offline --format json --all-packages --no-resolve --no-call-analysis go --no-call-analysis rust
+    --config "$work/inventory.toml")
   for lock in "${lockfiles[@]}"; do inventory_args+=(-L "$lock"); done
   "$osv_bin" "${inventory_args[@]}" > "$work/inventory.json" 2> /dev/null || true
   expand_args=(--results "$work/inventory.json")
   for prefix in "${private_prefixes[@]}"; do expand_args+=(--expand-private "$prefix"); done
-  python3 -I "$here/dependency_audit.py" "${expand_args[@]}" > "$work/expanded-names" 2> /dev/null \
+  # #67: its stderr is kept: its messages are named fields, never a package name (the scanner's, above, is discarded)
+  python3 -I "$here/dependency_audit.py" "${expand_args[@]}" > "$work/expanded-names" \
     || die "nao consegui expandir os prefixos privados; nada foi consultado"
   while IFS= read -r name; do
     [[ "$name" =~ $private_re ]] && [[ "$name" != *\* ]] || die "um pacote privado tem caracteres que nao posso gravar no config; nada foi consultado"

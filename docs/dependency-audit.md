@@ -54,8 +54,9 @@ cobre `@barteish/a`.
 O `osv-scanner` os tira do inventário antes de consultar o OSV (o filtro roda antes do casamento com o banco), então
 eles não falham a auditoria e o nome deles não sai da máquina. O `osv-scanner` só filtra por nome exato, então o script
 expande cada prefixo para os nomes exatos que aparecem nos lockfiles, com uma leitura offline (`--offline`, nenhuma
-requisição), e entrega esses nomes ao filtro. Se a leitura offline falha, a auditoria termina com erro (saída `2`) sem
-consultar o OSV. A saída mostra uma linha `has been filtered out` por pacote filtrado.
+requisição, com um config vazio do próprio script, para que o `osv-scanner.toml` do componente não esconda um pacote
+privado do inventário), e entrega esses nomes ao filtro. Se a leitura offline falha, a auditoria termina com erro
+(saída `2`) sem consultar o OSV, e diz o motivo no stderr em campos nomeados, sem nome de pacote. A saída mostra uma linha `has been filtered out` por pacote filtrado.
 
 Só entram `A-Z a-z 0-9 @ _ . / + -` e um `*` final; aspas, barra invertida, `*` no meio e qualquer outro caractere
 são recusados (saída `2`), porque o nome vira uma linha de um TOML gerado. O que sai e o que não sai está no
