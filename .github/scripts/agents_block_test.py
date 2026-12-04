@@ -8,6 +8,7 @@ Offline and stdlib only.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import re
 import sys
@@ -109,6 +110,38 @@ class CheckOntology(Fixture):
         self.assertIn("source", out)
 
 
+class ErrorExit(Fixture):
+    def test_AC1_a_marker_in_an_error_message_is_not_mangled(self) -> None:
+        """#77/AC-1: the message data escapes only what a workflow command needs, so the marker stays readable."""
+        self.source.write_text("<!-- barte:ontology:start -->\nsem fim\n", encoding="utf-8")
+        code, out = self.check()
+        self.assertEqual(code, 2)
+        self.assertIn("`<!-- barte:ontology:end -->`", out)
+        self.assertNotIn("%3A", out)
+
+    def test_AC1_a_message_cannot_start_another_workflow_command(self) -> None:
+        """#77/AC-1: a newline in a message is escaped, so no line of the log starts with `::`."""
+        self.assertEqual(agents_block.escape_message("a\r\nb::c%"), "a%0D%0Ab::c%25")
+
+    def test_the_error_carries_a_reason_the_script_wrote(self) -> None:
+        error = agents_block.BlockError("the source x has no ontology block")
+        self.assertEqual(error.reason, "the source x has no ontology block")
+
+    def test_an_unreadable_source_shows_the_errno_name_and_not_the_system_text(self) -> None:
+        for source in (self.dir / "missing.md", self.dir):
+            with self.subTest(source=source.name):
+                code, out = run("check", "--block", "ontology", "--file", str(self.file), "--source", str(source))
+                self.assertEqual(code, 2)
+                self.assertNotIn("No such file", out)
+                self.assertNotIn("Is a directory", out)
+                self.assertRegex(out, r"E[A-Z]+")
+
+    def test_a_bad_name_message_does_not_echo_text_that_can_start_a_command(self) -> None:
+        code, out = run("check", "--block", "x\n::error::pwn", "--file", "AGENTS.md", "--source", "x")
+        self.assertEqual(code, 2)
+        self.assertTrue(all(not line.startswith("::error::pwn") for line in out.splitlines()))
+
+
 class SyncBlocks(Fixture):
     def test_AC2_a_stale_block_is_rewritten_equal_to_the_source_and_the_change_is_reported(self) -> None:
         """#77/AC-2: sync on a stale block rewrites it equal to the source and reports the change."""
@@ -203,12 +236,24 @@ class OntologyBlockText(unittest.TestCase):
         self.assertTrue(self.BLOCK.exists(), "agents/ontology-block.md missing")
         return self.BLOCK.read_text(encoding="utf-8")
 
+    OUTSIDE_NAMES = frozenset({
+        "e7f6c39a056e50f764f4f79eded4e46e55383b36dfd7cf36432be8861282f851",
+        "c21b962e71f1969d6aea8af9083cc2ec3267ac9c32939d88368ab876f514624d",
+        "dfb316701857783dac69a14d1fe3fd60cff21d56e830baf7f0e3871bd73eee39",
+        "7d3194f79e645c42e4396dda38be04766810ec6a00d00aced3ffc2a0a1f1a9ef",
+        "bbdefa2950f49882f295b1285d4fa9dec45fc4144bfb07ee6acc68762d12c2e3",
+        "9fbf261b62c1d7c00db73afb81dd97fdf20b3442e36e338cb9359b856a03bdc8",
+        "cbc62794911ff31b2864ecd3dbbbee7ebcb7ea41c5a42e2cba377f3cfdb42811",
+        "7d1507284a5757cac6b62708a4ef00bfc5d695256489cb704f12b4b9e6255df2",
+        "3ccbd9105a45d8fcd4a0101c6532c599f6f59cfa4d4ce378792f547a869a4bea",
+        "7a9c94a8c201bcc22857e49fae92628458cbe2648ab0d3d747d7ed656ca20eb2",
+    })  # sha256 of lowercase word tokens, so this file does not carry the names it forbids
+
     def test_AC3_the_block_cites_no_person_or_company_outside_barte(self) -> None:
         """#77/AC-3: the block names no person or company outside Barte."""
-        text = self.text().lower()
-        for name in ("guardia", "palantir", "foundry", "openai", "google", "microsoft", "amazon", "aws", "salesforce", "sap "):
-            with self.subTest(name=name):
-                self.assertNotIn(name, text)
+        for word in sorted(set(re.findall(r"[a-z0-9]+", self.text().lower()))):
+            with self.subTest(word_hash=hashlib.sha256(word.encode()).hexdigest()[:8]):
+                self.assertNotIn(hashlib.sha256(word.encode()).hexdigest(), self.OUTSIDE_NAMES)
 
     def test_AC3_the_only_organisation_named_is_the_barte_one(self) -> None:
         """#77/AC-3: every repository and image the block names is under barte-ai-services."""
@@ -286,13 +331,18 @@ class CheckWorkflowContract(unittest.TestCase):
 
     def test_the_block_name_is_validated_before_it_is_used(self) -> None:
         self.assertIn("^[a-z0-9-]+$", CHECK_TEXT)
-        self.assertLess(CHECK_TEXT.index("^[a-z0-9-]+$"), CHECK_TEXT.index("python3 .agents-blocks"))
+        self.assertLess(CHECK_TEXT.index("^[a-z0-9-]+$"), CHECK_TEXT.index("python3 .agents-script"))
 
-    def test_it_runs_the_check_of_this_repository_against_main(self) -> None:
+    def test_the_script_comes_at_the_sha_of_the_running_workflow_and_the_blocks_from_main(self) -> None:
         self.assertIn("barte-ai-services/.github", CHECK_TEXT)
-        self.assertIn("ref: main", CHECK_TEXT)
-        self.assertIn("agents_block.py", CHECK_TEXT)
+        self.assertRegex(CHECK_TEXT, r"repository: \$\{\{ job\.workflow_repository \}\}\n\s+ref: \$\{\{ job\.workflow_sha \}\}")
+        self.assertRegex(CHECK_TEXT, r"(?s)ref: main\n\s+path: \.agents-blocks\n\s+sparse-checkout: agents\n")
         self.assertRegex(CHECK_TEXT, r"agents_block\.py check\s+\\\s+--block")
+        self.assertNotRegex(CHECK_TEXT, r"(?s)ref: main.{0,200}agents_block\.py\n\s+persist")
+
+    def test_the_activation_comment_pins_the_uses_by_sha(self) -> None:
+        self.assertRegex(CHECK_TEXT, r"agents-block-check\.yml@<sha> # <")
+        self.assertNotIn("agents-block-check.yml@main", CHECK_TEXT)
 
     def test_it_has_a_job_timeout_and_the_activation_comment(self) -> None:
         self.assertIn("timeout-minutes:", CHECK_TEXT)
@@ -342,8 +392,16 @@ class SyncWorkflowContract(unittest.TestCase):
     def test_a_pull_request_opens_only_when_something_changed(self) -> None:
         self.assertRegex(SYNC_TEXT, r"agents_block\.py sync\s+\\\s+--blocks-dir")
         self.assertRegex(SYNC_TEXT, r"(?s)create-pull-request@.*?\n")
-        # create-pull-request itself opens nothing when the tree is clean; the sync writes nothing when equal
         self.assertIn("agents_block.py", SYNC_TEXT)
+
+    def test_the_script_comes_at_the_sha_of_the_running_workflow_and_the_blocks_from_main(self) -> None:
+        self.assertRegex(SYNC_TEXT, r"repository: \$\{\{ job\.workflow_repository \}\}\n\s+ref: \$\{\{ job\.workflow_sha \}\}")
+        self.assertRegex(SYNC_TEXT, r"(?s)ref: main\n\s+path: \.agents-blocks\n\s+sparse-checkout: agents\n")
+        self.assertNotRegex(SYNC_TEXT, r"(?s)ref: main.{0,200}agents_block\.py\n\s+persist")
+
+    def test_the_activation_comment_pins_the_uses_by_sha(self) -> None:
+        self.assertRegex(SYNC_TEXT, r"agents-sync\.yml@<sha> # <")
+        self.assertNotIn("agents-sync.yml@main", SYNC_TEXT)
 
     def test_the_token_falls_back_to_the_job_token(self) -> None:
         self.assertIn("secrets.ORG_TOKEN || github.token", SYNC_TEXT)

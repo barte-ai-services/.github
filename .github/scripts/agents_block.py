@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import errno
 import re
 import sys
 from collections.abc import Sequence
@@ -29,7 +30,14 @@ SOURCE_SUFFIX = "-block.md"
 
 
 class BlockError(Exception):
-    """An input that cannot be used (exit 2), as opposed to a check that fails (exit 1)."""
+    """An input that cannot be used (exit 2), as opposed to a check that fails (exit 1).
+
+    `reason` is the one field that reaches the log: a sentence this script wrote, never a caught error's text.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def validate_name(name: str) -> str:
@@ -41,6 +49,11 @@ def validate_name(name: str) -> str:
 def escape_property(value: str) -> str:
     """Keeps a path from ending the `file=` property of a workflow command or starting another command."""
     return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(":", "%3A").replace(",", "%2C")
+
+
+def escape_message(value: str) -> str:
+    """Message data of a workflow command: only `%`, CR and LF need escaping, so a marker stays readable."""
+    return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def _markers(name: str) -> tuple[str, str]:
@@ -84,7 +97,8 @@ def read_source(path: Path, name: str) -> str:
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as error:
-        raise BlockError(f"the source {path} cannot be read ({error.strerror})") from error
+        code = errno.errorcode.get(error.errno or 0, "unknown")
+        raise BlockError(f"the source {path} cannot be read (errno {code})") from error
     block = extract_block(text, name)
     if block is None:
         raise BlockError(f"the source {path} has no {name} block")
@@ -127,7 +141,7 @@ def sync(blocks_dir: Path, file: Path) -> int:
         try:
             validate_name(name)
         except ValueError as error:
-            raise BlockError(str(error)) from error
+            raise BlockError(f"block name {name!r} does not match ^[a-z0-9-]+$") from error
         before = text
         text = replace_block(text, name, read_source(source, name))
         if text != before:
@@ -161,8 +175,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             validate_name(args.block)
             return check(args.block, args.file, args.source)
         return sync(args.blocks_dir, args.file)
-    except (ValueError, BlockError) as error:
-        print(f"::error::{escape_property(str(error))}")
+    except BlockError as error:
+        print(f"::error::{escape_message(error.reason)}")
+        return 2
+    except ValueError:
+        print(f"::error::{escape_message(f'block name {args.block!r} does not match ^[a-z0-9-]+$')}")
         return 2
 
 
