@@ -10,6 +10,8 @@ name: ontology-conformance
 #   - a line it adds to a derived surface has no `x-ontology: <layer>.<object>` within 5 lines, or names an object the
 #     index does not have;
 #   - the pinned version is more than `max_lag` minor versions behind the latest tag of the image, or on another major.
+# On a pull request the rules run on the surfaces.yml of the base sha, so a PR cannot loosen the frozen surface in the
+# same change that breaks it; only when the base has none (the PR that installs the contract) is the head's file used.
 # Each refusal goes to the job summary with file, line, surface, the `instead` and the `why`.
 #
 # The image is read from version.yml and is refused before the login if it has no digest (`...:<version>@sha256:<64 hex>`).
@@ -111,17 +113,22 @@ jobs:
           CONTRACT_PATH: ${{ inputs.path }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
+          EVENT_NAME: ${{ github.event_name }}
           REGISTRY_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           script="$GITHUB_WORKSPACE/.ontology-conformance/.github/scripts/ontology_conformance.py"
+          from_base=()
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            from_base=(--surfaces-from-base)
+          fi
           if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
             echo "::error::this workflow needs a pull_request or a push event, which give the base and the head"
             exit 1
           fi
           status=0
           python3 "$script" diff --root "$GITHUB_WORKSPACE" --dir "$CONTRACT_PATH" \
-            --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --base "$BASE_SHA" --head "$HEAD_SHA" "${from_base[@]}" \
             --generated-index "$RUNNER_TEMP/generated-index.json" --summary "$GITHUB_STEP_SUMMARY" || status=$?
           python3 "$script" lag --version-file "$CONTRACT_PATH/version.yml" --summary "$GITHUB_STEP_SUMMARY" || status=$?
           exit "$status"

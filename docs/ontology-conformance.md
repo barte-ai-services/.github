@@ -67,6 +67,8 @@ surfaces:
 4. **atraso.** A versão fixada não pode estar mais de `max_lag` versões minor atrás da última tag semver da imagem, nem numa major diferente.
 5. **instalação.** Um repositório sem `.ontology/surfaces.yml` falha com a mensagem de como instalar.
 
+Num pull request, as regras 1 e 2 rodam sobre o `surfaces.yml` do commit base (`--surfaces-from-base`), e não sobre o do head. Assim o PR não afrouxa a superfície congelada na mesma mudança que a quebra. Só quando a base não tem `surfaces.yml` (o PR que instala o contrato) vale o do head. Num push, vale o do head.
+
 As regras 1 e 2 olham só as linhas que o PR adiciona (do merge base até o head, ou `before..after` num push). Linha antiga não é recusada.
 
 ## O que o workflow faz
@@ -75,10 +77,10 @@ As regras 1 e 2 olham só as linhas que o PR adiciona (do merge base até o head
 2. Se `.ontology/surfaces.yml` não existe, escreve a mensagem de instalação e falha.
 3. Lê a imagem do `version.yml` e recusa a que não termina em `@sha256:<64 hexadecimais minúsculos>`, antes do login.
 4. Entra no `ghcr.io` com o `github.token` do job, entregue ao `docker login` por stdin, copia `/ontology` da imagem (removendo o container mesmo se a cópia falhar) e gera o índice.
-5. Roda `diff` (regras 1, 2 e 3) e `lag` (regra 4). Um não esconde o outro: o job falha no fim.
+5. Roda `diff` (regras 1, 2 e 3) e `lag` (regra 4). Um não esconde o outro, e o job falha no fim.
 6. Escreve no resumo do job cada recusa, com o arquivo, a linha, a superfície, o `instead` e o `why`.
 
-O token do registro chega ao script pela variável `REGISTRY_TOKEN`, nunca por argumento, e só é enviado ao `ghcr.io`. Um erro do registro não leva o texto dele para o log.
+A imagem fica fixada em `ghcr.io/barte-ai-services/platform-ontology`, e o script recusa qualquer outro repositório, para o `version.yml` de um PR não apontar o token para outra imagem. Um erro do registro mostra o código HTTP (ou a classe da exceção) e nunca o corpo. O token do registro chega ao script pela variável `REGISTRY_TOKEN`, nunca por argumento, e só é enviado ao `ghcr.io`. Um erro do registro não leva o texto dele para o log.
 
 ## Ativação no repositório chamador
 
@@ -98,7 +100,7 @@ jobs:
       path: .ontology   # opcional, a pasta do contrato (o padrão)
 ```
 
-Fixe o `uses:` por SHA, como toda action. A versão da ontologia se troca num lugar só, o `version.yml`: ao subir a versão, troque a tag e o digest e gere o `index.json` de novo, no mesmo PR.
+Fixe o `uses:` por SHA, como toda action. A versão da ontologia se troca num lugar só, o `version.yml`. Ao subir a versão, troque a tag e o digest e gere o `index.json` de novo, no mesmo PR.
 
 ## Entradas
 

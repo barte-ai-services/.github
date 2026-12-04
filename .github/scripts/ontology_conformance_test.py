@@ -12,9 +12,11 @@ import contextlib
 import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -419,9 +421,80 @@ class DiffCommand(unittest.TestCase):
         self.assertEqual(calls[0][:3], ["diff", "--unified=0", "--no-color"])
         self.assertEqual(calls[0][-1], f"{'b' * 40}...{'c' * 40}")
 
+    def test_a_failure_of_git_says_the_first_line_of_its_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as empty:
+            with self.assertRaises(oc.InputError) as caught:
+                oc.default_git(["diff", "--unified=0", "HEAD"], Path(empty))
+        self.assertIn("Not a git repository", caught.exception.annotation())
+        self.assertNotIn("\\n", caught.exception.annotation())
+
     def test_a_base_that_is_not_a_sha_is_refused(self) -> None:
         with self.assertRaises(oc.InputError):
             oc.git_diff("--output=x", "c" * 40, Path("."), lambda args, cwd: "")
+
+
+LOOSE_SURFACES = SURFACES.replace("'type:\\s*z\\.literal\\('", "'never-matches-anything'")
+
+
+class SurfacesFromTheBase(unittest.TestCase):
+    """#79/AC-1: a PR cannot loosen the frozen surface in the same change that breaks it."""
+
+    def git(self, root: Path, *args: str) -> str:
+        done = subprocess.run(
+            ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *args],
+            capture_output=True, text=True, check=True,
+        )  # noqa: S603, S607
+        return done.stdout.strip()
+
+    def repository(self, root: Path, base_surfaces: str | None) -> tuple[str, str]:
+        self.git(root, "init", "-q", "-b", "main")
+        (root / ".ontology").mkdir()
+        (root / "packages/config/src").mkdir(parents=True)
+        (root / ".ontology/index.json").write_text(oc.dump_index(INDEX), encoding="utf-8")
+        (root / "packages/config/src/schema.ts").write_text("ctx\n", encoding="utf-8")
+        if base_surfaces is not None:
+            (root / ".ontology/surfaces.yml").write_text(base_surfaces, encoding="utf-8")
+        self.git(root, "add", "-A")
+        self.git(root, "commit", "-q", "-m", "base")
+        base = self.git(root, "rev-parse", "HEAD")
+        (root / ".ontology/surfaces.yml").write_text(LOOSE_SURFACES, encoding="utf-8")
+        (root / "packages/config/src/schema.ts").write_text("ctx\n  type: z.literal('oauth_device'),\n", encoding="utf-8")
+        self.git(root, "add", "-A")
+        self.git(root, "commit", "-q", "-m", "head")
+        return base, self.git(root, "rev-parse", "HEAD")
+
+    def run_diff(self, root: Path, base: str, head: str, *extra: str) -> int:
+        (root / "generated.json").write_text(oc.dump_index(INDEX), encoding="utf-8")
+        code, _, _ = run(["diff", "--root", str(root), "--base", base, "--head", head, "--generated-index", str(root / "generated.json"), *extra])
+        return code
+
+    def test_the_surfaces_of_the_base_judge_the_change_that_loosens_them(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            base, head = self.repository(root, SURFACES)
+            from_base = self.run_diff(root, base, head, "--surfaces-from-base")
+            from_head = self.run_diff(root, base, head)
+        self.assertEqual(from_base, 1)
+        self.assertEqual(from_head, 0)
+
+    def test_a_base_that_is_not_a_sha_never_reaches_git_from_the_surfaces_reader(self) -> None:
+        calls: list[list[str]] = []
+        args = oc.parser().parse_args(["diff", "--base", "--output=x", "--head", "c" * 40, "--surfaces-from-base"])
+        with self.assertRaises(oc.InputError):
+            oc.contract_surfaces(args, ".ontology", lambda argv, cwd: calls.append(argv) or "")
+        self.assertEqual(calls, [])
+
+    def test_a_base_without_surfaces_falls_back_to_the_head_of_the_installing_pr(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            base, head = self.repository(root, None)
+            code = self.run_diff(root, base, head, "--surfaces-from-base")
+        self.assertEqual(code, 0)
+
+    def test_the_workflow_reads_the_surfaces_from_the_base_on_a_pull_request(self) -> None:
+        self.assertIn("--surfaces-from-base", WORKFLOW)
+        self.assertRegex(WORKFLOW, r"EVENT_NAME: \$\{\{ github\.event_name \}\}")
+        self.assertIn("surfaces-from-base", DOC)
 
 
 class Lag(unittest.TestCase):
@@ -518,6 +591,49 @@ class Registry(unittest.TestCase):
     def test_a_registry_other_than_ghcr_never_gets_the_token(self) -> None:
         with self.assertRaises(oc.InputError):
             oc.parse_image(f"evil.example/barte-ai-services/platform-ontology:0.4.0@sha256:{DIGEST}")
+
+    def test_the_authorization_header_is_never_copied_to_a_redirect_target(self) -> None:
+        # #79/AC-4: urllib copies `headers` to a redirect on any host; `unredirected_hdrs` it does not
+        requests: list[Any] = []
+
+        # reason: a fake of urllib's opener, called with a Request
+        def opener(request: Any) -> FakeResponse:
+            requests.append(request)
+            return FakeResponse({"token": "bearer-xyz", "tags": []})
+
+        oc.fetch_tags(oc.parse_image(IMAGE), "job-token", "octocat", opener)
+        self.assertEqual(len(requests), 2)
+        for request in requests:
+            with self.subTest(url=request.full_url):
+                self.assertIn("Authorization", request.unredirected_hdrs)
+                self.assertNotIn("Authorization", request.headers)
+
+    def test_an_image_of_another_repository_of_ghcr_never_gets_the_token(self) -> None:
+        # #79/AC-4: the repository is pinned, so a PR cannot point the token at another image
+        for repository in ("evil-org/platform-ontology", "barte-ai-services/other-image"):
+            with self.subTest(repository=repository):
+                with self.assertRaises(oc.InputError):
+                    oc.parse_image(f"ghcr.io/{repository}:0.4.0@sha256:{DIGEST}")
+
+    def test_a_failure_of_the_registry_says_the_status_code_and_not_the_body(self) -> None:
+        # reason: a fake of urllib's opener, called with a Request
+        def opener(request: Any) -> FakeResponse:
+            raise urllib.error.HTTPError(request.full_url, 403, "secret-reason", None, io.BytesIO(b"secret-body"))  # type: ignore[arg-type]
+
+        with self.assertRaises(oc.InputError) as caught:
+            oc.fetch_tags(oc.parse_image(IMAGE), "job-token", "octocat", opener)
+        self.assertIn("403", caught.exception.annotation())
+        self.assertNotIn("secret", caught.exception.annotation())
+
+    def test_a_network_failure_of_the_registry_says_the_exception_class(self) -> None:
+        # reason: a fake of urllib's opener, called with a Request
+        def opener(request: Any) -> FakeResponse:
+            raise TimeoutError("secret-detail-from-registry")
+
+        with self.assertRaises(oc.InputError) as caught:
+            oc.fetch_tags(oc.parse_image(IMAGE), "job-token", "octocat", opener)
+        self.assertIn("TimeoutError", caught.exception.annotation())
+        self.assertNotIn("secret", caught.exception.annotation())
 
     def test_a_failure_of_the_registry_does_not_echo_its_text(self) -> None:
         # reason: a fake of urllib's opener, called with a Request
@@ -663,7 +779,6 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("github.event.after", WORKFLOW)
 
     def test_the_failures_of_the_steps_are_all_reported_before_the_job_fails(self) -> None:
-        # diff and lag are independent: one failing does not hide the other
         self.assertRegex(WORKFLOW, r"status=0")
         self.assertRegex(WORKFLOW, r"exit \"\$status\"")
 

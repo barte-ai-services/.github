@@ -6,7 +6,7 @@ Stdlib only: ontology-conformance.yml runs this script, and the barte-forge hook
     ontology_conformance.py image --version-file F     print the image of version.yml; it must end in @sha256:<64 hex>
     ontology_conformance.py index --ontology DIR --image IMAGE [--output FILE]
                                                        the index of the /ontology folder of the pinned image
-    ontology_conformance.py diff (--diff FILE | --base SHA --head SHA | --case DIR)
+    ontology_conformance.py diff (--diff FILE | --base SHA --head SHA [--surfaces-from-base] | --case DIR)
                                  [--root DIR] [--dir .ontology] [--generated-index FILE] [--summary FILE]
                                                        the frozen and derived rules on the added lines, and the index
     ontology_conformance.py lag --version-file F (--tags-file FILE | REGISTRY_TOKEN in the environment) [--summary FILE]
@@ -29,6 +29,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -50,6 +51,7 @@ INTEGER_PATTERN = re.compile(r"-?\d+")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 WINDOW = 5
 REGISTRY = "ghcr.io"
+REPOSITORY = "barte-ai-services/platform-ontology"
 INSTALL_MESSAGE = (
     "Este repositório não tem {dir}/surfaces.yml. Instale o contrato {dir}/: crie {dir}/version.yml "
     "(a imagem do platform-ontology fixada por digest e o max_lag), {dir}/index.json (o índice gerado dessa imagem) "
@@ -111,9 +113,6 @@ class ImageRef:
     repository: str
     tag: str
     digest: str
-
-
-# --- the minimal YAML of the contract: map, list of maps, flow list, quoted scalars, comments -------------------------
 
 
 def strip_comment(line: str) -> str:
@@ -245,9 +244,6 @@ def parse_yaml(text: str) -> Any:  # reason: the document is any JSON-like value
     return value
 
 
-# --- the contract ---------------------------------------------------------------------------------------------------
-
-
 def read_version(text: str) -> Pin:
     data = parse_yaml(text)
     image = data.get("image") if isinstance(data, dict) else None
@@ -265,6 +261,8 @@ def parse_image(image: str) -> ImageRef:
         raise InputError("a imagem deve ser ghcr.io/<org>/<nome>:<versão>@sha256:<64 hexadecimais>, com o digest", image)
     if match.group(1) != REGISTRY:
         raise InputError(f"a imagem deve estar no {REGISTRY}, o único registro que recebe o token", image)
+    if f"{match.group(1)}/{match.group(2)}" != f"{REGISTRY}/{REPOSITORY}":
+        raise InputError(f"a imagem deve ser {REGISTRY}/{REPOSITORY}, a única que recebe o token", image)
     return ImageRef(match.group(1), match.group(2), match.group(3), match.group(4))
 
 
@@ -294,9 +292,6 @@ def read_surfaces(text: str) -> list[Surface]:
     if not isinstance(entries, list):
         raise InputError("surfaces.yml precisa de `surfaces:` com uma lista", entries)
     return [read_surface(entry) for entry in entries]
-
-
-# --- the index of the image ----------------------------------------------------------------------------------------
 
 
 def object_names(text: str) -> list[str]:
@@ -369,9 +364,6 @@ def index_refusal(directory: str, text: str | None, generated: Json) -> Refusal 
     return Refusal(file, 0, "index", "gerar o índice de novo da imagem fixada", "o índice precisa ser o da imagem fixada", message)
 
 
-# --- the added lines of a diff -------------------------------------------------------------------------------------
-
-
 class DiffWalk:
     """Where a unified diff is: the file, and what is left of the hunk, in the old and in the new file."""
 
@@ -435,7 +427,8 @@ def case_diff(case: Path) -> str:
 def default_git(args: list[str], cwd: Path) -> str:
     done = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False)  # noqa: S603, S607
     if done.returncode != 0:
-        raise InputError("o git diff falhou", done.returncode)
+        first_line = (done.stderr.strip().splitlines() or [""])[0]
+        raise InputError("o git falhou", f"{done.returncode}: {first_line}")
     return done.stdout
 
 
@@ -447,9 +440,6 @@ def git_diff(base: str, head: str, cwd: Path, runner: Callable[[list[str], Path]
     zero = set(base) == {"0"}
     span = f"{EMPTY_TREE}..{head}" if zero else f"{base}...{head}"
     return runner(["diff", "--unified=0", "--no-color", "--no-ext-diff", span], cwd)
-
-
-# --- the rules ------------------------------------------------------------------------------------------------------
 
 
 def frozen_refusal(surface: Surface, file: str, line: int) -> Refusal:
@@ -525,9 +515,6 @@ def check_case(case: Path) -> list[Refusal]:
     return check_diff(surfaces, case_diff(case), index, case / "after")
 
 
-# --- the lag --------------------------------------------------------------------------------------------------------
-
-
 def semver(tag: str) -> tuple[int, int, int] | None:
     match = SEMVER_PATTERN.fullmatch(tag)
     return None if match is None else (int(match.group(1)), int(match.group(2)), int(match.group(3)))
@@ -562,33 +549,38 @@ def next_link(link: str) -> str | None:
     return f"https://{REGISTRY}{match.group(1)}" if match else None
 
 
+def authorized(url: str, credential: str) -> urllib.request.Request:
+    """A request whose Authorization header urllib's redirect handler does not copy to another host."""
+    request = urllib.request.Request(url)
+    request.add_unredirected_header("Authorization", credential)
+    return request
+
+
 # reason: the opener is urllib's `urlopen` or a test fake; both are called with a Request and return a context manager
 def fetch_tags(ref: ImageRef, token: str, user: str, opener: Callable[[Any], Any]) -> list[str]:
     """The tags of the image in ghcr.io: the job token is exchanged for a bearer token, by Basic auth, never in a URL."""
     scope = urllib.parse.quote(f"repository:{ref.repository}:pull", safe=":/")
     basic = base64.b64encode(f"{user}:{token}".encode()).decode()
     try:
-        with opener(urllib.request.Request(f"https://{REGISTRY}/token?service={REGISTRY}&scope={scope}", headers={"Authorization": f"Basic {basic}"})) as response:
+        with opener(authorized(f"https://{REGISTRY}/token?service={REGISTRY}&scope={scope}", f"Basic {basic}")) as response:
             bearer = json.loads(response.read())["token"]
         tags: list[str] = []
         url: str | None = f"https://{REGISTRY}/v2/{ref.repository}/tags/list?n=1000"
         for _ in range(20):
             if url is None:
                 break
-            with opener(urllib.request.Request(url, headers={"Authorization": f"Bearer {bearer}"})) as response:
+            with opener(authorized(url, f"Bearer {bearer}")) as response:
                 tags += json.loads(response.read()).get("tags") or []
                 url = next_link(response.headers.get("Link", ""))
         return tags
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        raise InputError("não consegui listar as tags da imagem no ghcr.io", ref.repository) from None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        cause = error.code if isinstance(error, urllib.error.HTTPError) else type(error).__name__
+        raise InputError("não consegui listar as tags da imagem no ghcr.io", f"{ref.repository} ({cause})") from None
 
 
 # reason: same seam as `fetch_tags`'s opener
 def registry_opener(request: Any) -> Any:
     return urllib.request.urlopen(request, timeout=30)  # noqa: S310  (https to ghcr.io only)
-
-
-# --- the output -----------------------------------------------------------------------------------------------------
 
 
 def escape(text: object) -> str:
@@ -640,9 +632,6 @@ def read_text(path: Path) -> str:
         raise InputError("não consegui ler o arquivo", str(path)) from None
 
 
-# --- the subcommands ------------------------------------------------------------------------------------------------
-
-
 def command_image(args: argparse.Namespace) -> int:
     pin = read_version(read_text(args.version_file))
     parse_image(pin.image)
@@ -659,6 +648,21 @@ def command_index(args: argparse.Namespace) -> int:
     return 0
 
 
+def contract_surfaces(args: argparse.Namespace, directory: str, runner: Callable[[list[str], Path], str] = default_git) -> str | None:
+    """The surfaces.yml the rules run on. On a pull request it is the base's, so the PR cannot loosen what it breaks (#80).
+
+    Only when the base has none (the PR that installs the contract) is the head's file used.
+    """
+    path = f"{directory}/surfaces.yml"
+    if args.surfaces_from_base and args.base is not None and set(args.base) != {"0"}:
+        if not SHA_PATTERN.fullmatch(args.base):
+            raise InputError("base e head devem ser SHAs de commit", args.base)
+        if runner(["ls-tree", "--name-only", args.base, "--", path], args.root).strip():
+            return runner(["show", f"{args.base}:{path}"], args.root)
+    surfaces_file = args.root / path
+    return read_text(surfaces_file) if surfaces_file.is_file() else None
+
+
 def diff_text(args: argparse.Namespace) -> str:
     if args.diff is not None:
         return read_text(args.diff)
@@ -670,8 +674,8 @@ def command_diff(args: argparse.Namespace) -> int:
     if args.case is not None:
         return report(title, check_case(args.case), "Nenhuma recusa: o caso respeita as superfícies da ontologia.", args.summary)
     directory = args.dir
-    surfaces_file = args.root / directory / "surfaces.yml"
-    if not surfaces_file.is_file():
+    surfaces_text = contract_surfaces(args, directory)
+    if surfaces_text is None:
         install = Refusal(f"{directory}/surfaces.yml", 0, "-", "instalar o contrato", "sem surfaces.yml", INSTALL_MESSAGE.format(dir=directory))
         return report(title, [install], "", args.summary)
     index_file = args.root / directory / "index.json"
@@ -685,7 +689,7 @@ def command_diff(args: argparse.Namespace) -> int:
         stale = index_refusal(directory, committed, generated)
         refusals += [stale] if stale else []
         index = generated
-    refusals += check_diff(read_surfaces(read_text(surfaces_file)), diff_text(args), index, args.root)
+    refusals += check_diff(read_surfaces(surfaces_text), diff_text(args), index, args.root)
     return report(title, refusals, "Nenhuma recusa: as linhas adicionadas respeitam as superfícies da ontologia.", args.summary)
 
 
@@ -722,6 +726,7 @@ def parser() -> argparse.ArgumentParser:
     source.add_argument("--base")
     source.add_argument("--case", type=Path)
     diff.add_argument("--head")
+    diff.add_argument("--surfaces-from-base", action="store_true")
     diff.add_argument("--root", type=Path, default=Path("."))
     diff.add_argument("--dir", default=".ontology")
     diff.add_argument("--generated-index", type=Path)
