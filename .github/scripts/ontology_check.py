@@ -57,12 +57,12 @@ class InputError(Exception):
 class Result:
     project: str
     problems: list[Json] = field(default_factory=list)
-    error: str = ""
+    failure: str = ""
     budget: Json | None = None
 
     @property
     def passed(self) -> bool:
-        return not self.problems and not self.error
+        return not self.problems and not self.failure
 
 
 def valid_image(image: str) -> bool:
@@ -114,11 +114,11 @@ def check_project(reader: str, ontology: str, folder: Path, root: Path) -> Resul
     done = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, stderr=None, text=True, check=False)
     problems = parse_list(done.stdout)
     if done.returncode not in (0, 1):
-        result.error = f"o leitor saiu com código {done.returncode}"
+        result.failure = f"o leitor saiu com código {done.returncode}"
     elif problems is None:
-        result.error = "a saída do leitor é ilegível (não é uma lista JSON de problemas)"
+        result.failure = "a saída do leitor é ilegível (não é uma lista JSON de problemas)"
     elif done.returncode == 1 and not problems:
-        result.error = "o leitor saiu com código 1 sem listar problemas"
+        result.failure = "o leitor saiu com código 1 sem listar problemas"
     else:
         result.problems = problems
     return result
@@ -160,8 +160,8 @@ def problem_rows(problems: Sequence[Json]) -> list[str]:
 def project_section(result: Result) -> list[str]:
     status = "aprovado" if result.passed else "reprovado"
     lines = [f"### {escape(result.project)}: {status}", ""]
-    if result.error:
-        lines += [escape(result.error), ""]
+    if result.failure:
+        lines += [escape(result.failure), ""]
     if result.problems:
         lines += ["| Regra | Arquivo | Caminho | Mensagem |", "|---|---|---|---|", *problem_rows(result.problems), ""]
     if result.budget is not None:
@@ -189,9 +189,9 @@ def run(reader: str, ontology: str, projects: str, summary: Path | None, root: P
     for folder in folders:
         result = check_project(reader, ontology, folder, root)
         if result.passed and budget_available:
-            result.budget, result.error = read_budget(reader, ontology, folder, root)
+            result.budget, result.failure = read_budget(reader, ontology, folder, root)
         print(f"{json.dumps(result.project, ensure_ascii=False)}: {'aprovado' if result.passed else 'reprovado'}"
-              f" ({len(result.problems)} problema(s){'; ' + result.error if result.error else ''})")
+              f" ({len(result.problems)} problema(s){'; ' + result.failure if result.failure else ''})")
         results.append(result)
     if summary is not None:
         with summary.open("a", encoding="utf-8") as handle:
