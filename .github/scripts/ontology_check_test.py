@@ -165,6 +165,21 @@ class FailingProject(Base):
         self.assertEqual(code, 1)
         self.assertIn("código 2", self.summary_text())
 
+    def test_exit_1_without_listed_problems_fails_the_project(self) -> None:
+        (self.root / "projects" / "b" / "fake.json").write_text(json.dumps({"check": {"exit": 1, "stdout": []}}), encoding="utf-8")
+        code, _, _ = self.run_script()
+        self.assertEqual(code, 1)
+        self.assertIn("sem listar problemas", self.summary_text())
+
+    def test_a_budget_that_fails_in_the_reader_fails_the_project(self) -> None:
+        fixture = {"check": {"exit": 0, "stdout": []}, "budget": {"exit": 1, "stdout": "x"}}
+        (self.root / "projects" / "b" / "fake.json").write_text(json.dumps(fixture), encoding="utf-8")
+        code, _, _ = self.run_script()
+        self.assertEqual(code, 1)
+        text = self.summary_text()
+        self.assertRegex(text, r"(?m)^### b: reprovado")
+        self.assertIn("o `budget` do leitor falhou", text)
+
     def test_unparseable_output_fails_the_project(self) -> None:
         (self.root / "projects" / "b" / "fake.json").write_text(json.dumps({"check": {"exit": 0, "stdout": "not json"}}), encoding="utf-8")
         code, _, _ = self.run_script()

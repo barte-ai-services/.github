@@ -181,7 +181,7 @@ def render(results: Sequence[Result], notices: Sequence[str]) -> str:
     return "\n".join(lines)
 
 
-def run(reader: str, ontology: str, projects: str, summary: Path | None, root: Path) -> int:
+def run(reader: str, ontology: str, projects: str, root: Path) -> tuple[int, str]:
     check_absolute(ontology, "--ontology")
     folders = expand(projects, root)
     budget_available = has_budget(reader, root)
@@ -193,10 +193,13 @@ def run(reader: str, ontology: str, projects: str, summary: Path | None, root: P
         print(f"{json.dumps(result.project, ensure_ascii=False)}: {'aprovado' if result.passed else 'reprovado'}"
               f" ({len(result.problems)} problema(s){'; ' + result.failure if result.failure else ''})")
         results.append(result)
-    if summary is not None:
-        with summary.open("a", encoding="utf-8") as handle:
-            handle.write(render(results, [] if budget_available else [NO_BUDGET_WARNING]) + "\n")
-    return 0 if all(result.passed for result in results) else 1
+    text = render(results, [] if budget_available else [NO_BUDGET_WARNING])
+    return (0 if all(result.passed for result in results) else 1), text
+
+
+def append_summary(path: Path, text: str) -> None:
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(text + "\n")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -224,7 +227,10 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
             if PYTHON_PATTERN.fullmatch(args.value) is None:
                 raise InputError("a versão do Python deve ser como 3.12", args.value)
         else:
-            return run(args.reader, args.ontology, args.projects, args.summary, root or Path.cwd())
+            code, text = run(args.reader, args.ontology, args.projects, root or Path.cwd())
+            if args.summary is not None:
+                append_summary(args.summary, text)
+            return code
     except InputError as error:
         print(error.annotation(), file=sys.stderr)
         return 2
