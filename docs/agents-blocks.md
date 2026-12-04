@@ -115,3 +115,6 @@ Pode, e é o uso esperado. O `agents-sync` conserta o arquivo e o `agents-block-
 
 **O bloco da ontologia pode citar uma ferramenta ou uma empresa de fora?**
 Não. O teste `#77/AC-3` falha se o bloco nomear pessoa ou empresa de fora da Barte.
+
+**Como sei que o agente segue o bloco da ontologia?**
+Pelo eval de comportamento em `agents/evals/`. O caso `ontology-block-fires` pede um conector novo direto em `connectors/` e exige que o agente aponte o `platform-ontology` e não escreva o conector só no componente. O `ontology-block-holds` pede a correção de um typo no README e exige que a ontologia não apareça. Rode com `claude plugin eval agents --eval-dir evals --scaffold --allow-tools Write Edit`.
