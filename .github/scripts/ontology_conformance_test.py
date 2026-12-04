@@ -479,7 +479,7 @@ class SurfacesFromTheBase(unittest.TestCase):
 
     def test_a_base_that_is_not_a_sha_never_reaches_git_from_the_surfaces_reader(self) -> None:
         calls: list[list[str]] = []
-        args = oc.parser().parse_args(["diff", "--base", "--output=x", "--head", "c" * 40, "--surfaces-from-base"])
+        args = oc.parser().parse_args(["diff", "--base=--output=x", "--head", "c" * 40, "--surfaces-from-base"])
         with self.assertRaises(oc.InputError):
             oc.contract_surfaces(args, ".ontology", lambda argv, cwd: calls.append(argv) or "")
         self.assertEqual(calls, [])
