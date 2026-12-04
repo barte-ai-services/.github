@@ -1,0 +1,127 @@
+name: ontology-conformance
+
+# Reusable: the check that a component builds from the platform-ontology (barte-ai-services/.github#79, plan #80).
+# The component keeps a `.ontology/` folder with three files: version.yml (the image of the platform-ontology, pinned by
+# digest, and the accepted lag), index.json (the index generated from that image) and surfaces.yml (the surfaces of the
+# component that derive from the ontology). The job fails when:
+#   - the repository has no `.ontology/surfaces.yml` (the message says how to install it);
+#   - index.json differs from the index generated from the pinned image;
+#   - a line the pull request adds to a frozen surface matches its concept (the message says where to do it instead);
+#   - a line it adds to a derived surface has no `x-ontology: <layer>.<object>` within 5 lines, or names an object the
+#     index does not have;
+#   - the pinned version is more than `max_lag` minor versions behind the latest tag of the image, or on another major.
+# Each refusal goes to the job summary with file, line, surface, the `instead` and the `why`.
+#
+# The image is read from version.yml and is refused before the login if it has no digest (`...:<version>@sha256:<64 hex>`).
+# The workflow copies /ontology out of the image, as ontology-check.yml does, and the script generates the index from it.
+# The range is the pull request's merge base to head, and before..after on a push. The caller is checked out with the
+# whole history for that.
+#
+# The logic is this repository's own script, at the commit the caller pinned: the `job` context gives the repository
+# and the sha of this workflow file (`job.workflow_repository`, `job.workflow_sha`), and a second checkout brings
+# .github/scripts into .ontology-conformance/. The registry token is the job's own `github.token`, read-only for
+# packages: it goes to `docker login` by stdin and to the script by the environment, never by argv.
+#
+# Activation in the calling repository (.github/workflows/ci.yml, as a job; pinned by SHA, as every action):
+#   on:
+#     pull_request:
+#     push:
+#       branches: [main]
+#   jobs:
+#     ontology-conformance:
+#       permissions:
+#         contents: read
+#         packages: read
+#       uses: barte-ai-services/.github/.github/workflows/ontology-conformance.yml@<sha> # <date or tag>
+#       with:
+#         path: .ontology   # optional, the folder of the contract (the default)
+
+on:
+  workflow_call:
+    inputs:
+      path:
+        description: "The folder of the contract in the calling repository (relative, no `..`)."
+        type: string
+        default: ".ontology"
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  ontology-conformance:
+    name: ontology-conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout the caller with its history
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout this workflow's scripts at its own commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ontology-conformance
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Refuse a repository without the contract
+        env:
+          CONTRACT_PATH: ${{ inputs.path }}
+        run: |
+          set -euo pipefail
+          script="$GITHUB_WORKSPACE/.ontology-conformance/.github/scripts/ontology_conformance.py"
+          case "$CONTRACT_PATH" in
+            /* | *..*) echo "::error::path must be relative and without .."; exit 1 ;;
+          esac
+          if [ ! -f "$CONTRACT_PATH/surfaces.yml" ]; then
+            python3 "$script" diff --root "$GITHUB_WORKSPACE" --dir "$CONTRACT_PATH" --diff /dev/null --summary "$GITHUB_STEP_SUMMARY" || exit 1
+          fi
+      - name: Read the pinned image and refuse one without a digest
+        id: pin
+        env:
+          CONTRACT_PATH: ${{ inputs.path }}
+        run: |
+          set -euo pipefail
+          script="$GITHUB_WORKSPACE/.ontology-conformance/.github/scripts/ontology_conformance.py"
+          image=$(python3 "$script" image --version-file "$CONTRACT_PATH/version.yml")
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - name: Log in to ghcr
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Generate the index from the pinned image
+        env:
+          IMAGE: ${{ steps.pin.outputs.image }}
+        run: |
+          set -euo pipefail
+          script="$GITHUB_WORKSPACE/.ontology-conformance/.github/scripts/ontology_conformance.py"
+          container=$(docker create "$IMAGE" x)
+          trap 'docker rm "$container" > /dev/null' EXIT
+          docker cp "$container:/ontology" "$RUNNER_TEMP/ontology"
+          python3 "$script" index --ontology "$RUNNER_TEMP/ontology" --image "$IMAGE" --output "$RUNNER_TEMP/generated-index.json"
+      - name: Check the index, the added lines and the lag
+        env:
+          CONTRACT_PATH: ${{ inputs.path }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          script="$GITHUB_WORKSPACE/.ontology-conformance/.github/scripts/ontology_conformance.py"
+          if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+            echo "::error::this workflow needs a pull_request or a push event, which give the base and the head"
+            exit 1
+          fi
+          status=0
+          python3 "$script" diff --root "$GITHUB_WORKSPACE" --dir "$CONTRACT_PATH" \
+            --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --generated-index "$RUNNER_TEMP/generated-index.json" --summary "$GITHUB_STEP_SUMMARY" || status=$?
+          python3 "$script" lag --version-file "$CONTRACT_PATH/version.yml" --summary "$GITHUB_STEP_SUMMARY" || status=$?
+          exit "$status"

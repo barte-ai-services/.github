@@ -1,0 +1,8 @@
+{
+  "properties": {
+    "type": {
+      "type": "string",
+      "const": "oauth_device"
+    }
+  }
+}
