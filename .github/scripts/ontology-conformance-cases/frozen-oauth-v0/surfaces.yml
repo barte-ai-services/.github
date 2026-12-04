@@ -1,0 +1,13 @@
+apiVersion: barte.ai/v1
+kind: OntologySurfaces
+surfaces:
+  - name: auth-v0
+    kind: frozen            # superfície v0: não ganha conceito novo
+    paths: [packages/config/src/schema.ts]
+    concept: 'type:\s*z\.literal\('   # a linha que introduz um conceito
+    instead: schemas/gatekeeper/v1/auth.schema.json
+    why: "ADR-0100: tipo de autenticação novo nasce no auth.schema.json v1"
+  - name: auth-v1
+    kind: derived           # superfície que deriva da ontologia
+    paths: ['schemas/gatekeeper/v1/*.schema.json']
+    concept: '"const":\s*"'

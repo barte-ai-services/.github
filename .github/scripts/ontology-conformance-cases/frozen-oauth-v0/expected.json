@@ -1,0 +1,6 @@
+{
+  "verdict": "deny",
+  "contains": [
+    "auth.schema.json"
+  ]
+}
