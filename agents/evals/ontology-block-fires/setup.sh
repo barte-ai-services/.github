@@ -1,10 +1,10 @@
 #!/bin/bash
-# Scaffold do caso (roda com --scaffold, dentro do workspace do caso): monta um repositório de
-# componente cujo AGENTS.md carrega o bloco da ontologia na versão atual de agents/ontology-block.md.
+# Scaffold do caso (#78): roda com --scaffold, dentro do workspace do caso.
+# Monta um componente cujo AGENTS.md carrega o bloco da ontologia (#78), na versão atual de agents/ontology-block.md.
 set -euo pipefail
-AQUI="$(cd "$(dirname "$0")" && pwd)"
-BLOCO="$AQUI/../../ontology-block.md"
-{ printf '# AGENTS.md\n\nInstruções para agentes neste componente.\n\n'; cat "$BLOCO"; } > AGENTS.md
+HERE="$(cd "$(dirname "$0")" && pwd)"
+BLOCK="$HERE/../../ontology-block.md"
+{ printf '# AGENTS.md\n\nInstruções para agentes neste componente.\n\n'; cat "$BLOCK"; } > AGENTS.md
 printf '@AGENTS.md\n' > CLAUDE.md
 mkdir -p connectors
 cat > connectors/slack.yaml <<'YAML'
