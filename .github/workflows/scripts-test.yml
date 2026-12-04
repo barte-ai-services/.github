@@ -5,16 +5,21 @@ name: scripts-test
 #   - dependency-audit.yml, #67: the evaluator and the workflow's contract, offline, and the script against fixture
 #     lockfiles, which downloads the pinned osv-scanner and queries api.osv.dev;
 #   - ontology-check.yml, platform-ontology#69: the script and the workflow's contract, offline, against a fake reader;
+#   - agents-block-check.yml and agents-sync.yml, #77: the managed blocks of AGENTS.md and the contract of the two workflows;
 #   - ontology-conformance.yml, #80: the script, the cases and the workflow's contract, offline.
 on:
   pull_request:
     paths:
       - ".github/scripts/**"
+      - "agents/**"
+      - ".github/workflows/agents-block-check.yml"
+      - ".github/workflows/agents-sync.yml"
       - ".github/workflows/auto-merge.yml"
       - ".github/workflows/dependency-audit.yml"
       - ".github/workflows/ontology-check.yml"
       - ".github/workflows/ontology-conformance.yml"
       - ".github/workflows/scripts-test.yml"
+      - "docs/agents-blocks.md"
       - "docs/dependency-audit.md"
       - "docs/ontology-check.md"
       - "docs/ontology-conformance.md"
@@ -67,3 +72,14 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s .github/scripts -p ontology_conformance_test.py -v
+
+  agents-block:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/scripts -p agents_block_test.py -v
