@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-# reason: JSON read from the caller's files and the registry, untyped by design
+# reason: JSON read from the caller's files and the registry, untyped by design (#80)
 Json = dict[str, Any]
 Lines = list[tuple[int, str]]
 
@@ -150,7 +150,7 @@ def split_flow(body: str) -> list[str]:
     return items
 
 
-def parse_scalar(raw: str) -> Any:  # reason: a scalar is a str, int, bool, None or a list of them
+def parse_scalar(raw: str) -> Any:  # reason: a scalar is a str, int, bool, None or a list of them (#80)
     text = raw.strip()
     if not text:
         return None
@@ -193,12 +193,12 @@ class YamlReader:
     def content(self) -> str:
         return self.lines[self.position][1] if self.position < len(self.lines) else ""
 
-    def node(self, indent: int) -> Any:  # reason: the parsed YAML is any JSON-like value
+    def node(self, indent: int) -> Any:  # reason: the parsed YAML is any JSON-like value (#80)
         if self.indent() != indent:
             raise InputError("recuo fora do subconjunto de YAML do contrato", self.content())
         return self.sequence(indent) if is_item(self.content()) else self.mapping(indent)
 
-    def child(self, indent: int) -> Any:  # reason: the parsed YAML is any JSON-like value
+    def child(self, indent: int) -> Any:  # reason: the parsed YAML is any JSON-like value (#80)
         """The value under a `key:` or a bare `-`, or None when nothing is nested under it."""
         deeper = self.indent()
         if deeper is not None and (deeper > indent or (deeper == indent and is_item(self.content()))):
@@ -216,7 +216,7 @@ class YamlReader:
             result[parse_scalar(match.group(1))] = parse_scalar(rest) if rest.strip() else self.child(indent)
         return result
 
-    def sequence(self, indent: int) -> list[Any]:  # reason: the items are any JSON-like value
+    def sequence(self, indent: int) -> list[Any]:  # reason: the items are any JSON-like value (#80)
         result: list[Any] = []
         while self.indent() == indent and is_item(self.content()):
             content = self.content()
@@ -233,7 +233,7 @@ class YamlReader:
         return result
 
 
-def parse_yaml(text: str) -> Any:  # reason: the document is any JSON-like value; the callers narrow it
+def parse_yaml(text: str) -> Any:  # reason: the document is any JSON-like value; the callers narrow it (#80)
     lines = significant_lines(text)
     if not lines:
         return {}
@@ -266,7 +266,7 @@ def parse_image(image: str) -> ImageRef:
     return ImageRef(match.group(1), match.group(2), match.group(3), match.group(4))
 
 
-def read_surface(entry: Any) -> Surface:  # reason: an entry of the caller's YAML, narrowed below
+def read_surface(entry: Any) -> Surface:  # reason: an entry of the caller's YAML, narrowed below (#80)
     if not isinstance(entry, dict):
         raise InputError("cada superfície do surfaces.yml é um mapa", entry)
     name, kind, concept = entry.get("name"), entry.get("kind"), entry.get("concept")
@@ -449,7 +449,7 @@ def case_diff(case: Path) -> str:
 
 
 def default_git(args: list[str], cwd: Path) -> str:
-    done = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False)  # noqa: S603, S607
+    done = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, encoding="utf-8", errors="replace", check=False)  # noqa: S603, S607
     if done.returncode != 0:
         first_line = (done.stderr.strip().splitlines() or [""])[0]
         raise InputError("o git falhou", f"{done.returncode}: {first_line}")
@@ -580,7 +580,7 @@ def authorized(url: str, credential: str) -> urllib.request.Request:
     return request
 
 
-# reason: the opener is urllib's `urlopen` or a test fake; both are called with a Request and return a context manager
+# reason: the opener is urllib's `urlopen` or a test fake; both are called with a Request and return a context manager (#80)
 def fetch_tags(ref: ImageRef, token: str, user: str, opener: Callable[[Any], Any]) -> list[str]:
     """The tags of the image in ghcr.io: the job token is exchanged for a bearer token, by Basic auth, never in a URL."""
     scope = urllib.parse.quote(f"repository:{ref.repository}:pull", safe=":/")
@@ -602,7 +602,7 @@ def fetch_tags(ref: ImageRef, token: str, user: str, opener: Callable[[Any], Any
         raise InputError("não consegui listar as tags da imagem no ghcr.io", f"{ref.repository} ({cause})") from None
 
 
-# reason: same seam as `fetch_tags`'s opener
+# reason: same seam as `fetch_tags`'s opener (#80)
 def registry_opener(request: Any) -> Any:
     return urllib.request.urlopen(request, timeout=30)  # noqa: S310  (https to ghcr.io only)
 
@@ -642,7 +642,7 @@ def report(title: str, refusals: Sequence[Refusal], ok_text: str, summary: Path 
     return 1 if refusals else 0
 
 
-def parse_json(text: str, what: str) -> Any:  # reason: the document is any JSON value; the callers narrow it
+def parse_json(text: str, what: str) -> Any:  # reason: the document is any JSON value; the callers narrow it (#80)
     try:
         return json.loads(text)
     except ValueError:

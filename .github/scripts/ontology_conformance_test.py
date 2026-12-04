@@ -502,6 +502,31 @@ class DiffCommand(unittest.TestCase):
         with self.assertRaises(oc.InputError):
             oc.git_diff("--output=x", "c" * 40, Path("."), lambda args, cwd: "")
 
+    def test_a_latin1_file_in_a_real_git_diff_is_refused_without_a_traceback(self) -> None:
+        # #80: git's output is decoded as utf-8 with replacement, so a latin-1 schema file cannot crash the check
+        def git(root: Path, *args: str) -> str:
+            done = subprocess.run(  # noqa: S603, S607
+                ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                capture_output=True, check=True,
+            )
+            return done.stdout.decode("utf-8").strip()
+
+        with tree({".ontology/surfaces.yml": SURFACES, ".ontology/index.json": oc.dump_index(INDEX), "generated.json": oc.dump_index(INDEX)}) as root:
+            git(root, "init", "-q")
+            git(root, "add", ".ontology")
+            git(root, "commit", "-q", "-m", "base")
+            base = git(root, "rev-parse", "HEAD")
+            schema = root / "schemas/gatekeeper/v1/auth.schema.json"
+            schema.parent.mkdir(parents=True)
+            schema.write_bytes(b'{\n  "const": "caf\xe9"\n}\n')
+            git(root, "add", "schemas")
+            git(root, "commit", "-q", "-m", "head")
+            head = git(root, "rev-parse", "HEAD")
+            code, out, err = run(["diff", "--root", str(root), "--base", base, "--head", head, "--generated-index", str(root / "generated.json")])
+        self.assertEqual(code, 1)
+        self.assertIn("Falta a referência", out)
+        self.assertNotIn("Traceback", out + err)
+
 
 LOOSE_SURFACES = SURFACES.replace("'type:\\s*z\\.literal\\('", "'never-matches-anything'")
 
@@ -666,7 +691,7 @@ class Registry(unittest.TestCase):
         # #79/AC-4
         seen: list[tuple[str, dict[str, str]]] = []
 
-        # reason: a fake of urllib's opener, called with a Request
+        # reason: a fake of urllib's opener, called with a Request (#80)
         def opener(request: Any) -> FakeResponse:
             seen.append((request.full_url, dict(request.header_items())))
             if "/token" in request.full_url:
@@ -683,7 +708,7 @@ class Registry(unittest.TestCase):
     def test_the_job_token_is_never_in_an_url(self) -> None:
         urls: list[str] = []
 
-        # reason: a fake of urllib's opener, called with a Request
+        # reason: a fake of urllib's opener, called with a Request (#80)
         def opener(request: Any) -> FakeResponse:
             urls.append(request.full_url)
             return FakeResponse({"token": "t", "tags": []})
@@ -699,7 +724,7 @@ class Registry(unittest.TestCase):
         # #79/AC-4: urllib copies `headers` to a redirect on any host; `unredirected_hdrs` it does not
         requests: list[Any] = []
 
-        # reason: a fake of urllib's opener, called with a Request
+        # reason: a fake of urllib's opener, called with a Request (#80)
         def opener(request: Any) -> FakeResponse:
             requests.append(request)
             return FakeResponse({"token": "bearer-xyz", "tags": []})
@@ -719,7 +744,7 @@ class Registry(unittest.TestCase):
                     oc.parse_image(f"ghcr.io/{repository}:0.4.0@sha256:{DIGEST}")
 
     def test_a_failure_of_the_registry_says_the_status_code_and_not_the_body(self) -> None:
-        # reason: a fake of urllib's opener, called with a Request
+        # reason: a fake of urllib's opener, called with a Request (#80)
         def opener(request: Any) -> FakeResponse:
             raise urllib.error.HTTPError(request.full_url, 403, "secret-reason", None, io.BytesIO(b"secret-body"))  # type: ignore[arg-type]
 
@@ -729,7 +754,7 @@ class Registry(unittest.TestCase):
         self.assertNotIn("secret", caught.exception.annotation())
 
     def test_a_network_failure_of_the_registry_says_the_exception_class(self) -> None:
-        # reason: a fake of urllib's opener, called with a Request
+        # reason: a fake of urllib's opener, called with a Request (#80)
         def opener(request: Any) -> FakeResponse:
             raise TimeoutError("secret-detail-from-registry")
 
@@ -739,7 +764,7 @@ class Registry(unittest.TestCase):
         self.assertNotIn("secret", caught.exception.annotation())
 
     def test_a_failure_of_the_registry_does_not_echo_its_text(self) -> None:
-        # reason: a fake of urllib's opener, called with a Request
+        # reason: a fake of urllib's opener, called with a Request (#80)
         def opener(request: Any) -> FakeResponse:
             raise OSError("secret-detail-from-registry")
 
