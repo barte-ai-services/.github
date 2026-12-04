@@ -206,6 +206,44 @@ class SyncBlocks(Fixture):
         self.assertTrue(self.file.read_text(encoding="utf-8").startswith(prose))
 
 
+class UnusableFile(Fixture):
+    def test_check_on_a_file_that_is_not_utf8_exits_2_naming_the_file(self) -> None:
+        self.file.write_bytes(b"\xff\xfe")
+        code, out = self.check()
+        self.assertEqual(code, 2)
+        self.assertIn(str(self.file), out)
+        self.assertIn("not UTF-8", out)
+        self.assertNotIn("block name", out)
+
+    def test_sync_on_a_file_that_is_not_utf8_exits_2_naming_the_file(self) -> None:
+        self.file.write_bytes(b"\xff\xfe")
+        code, out = self.sync()
+        self.assertEqual(code, 2)
+        self.assertIn(str(self.file), out)
+        self.assertIn("not UTF-8", out)
+
+    def test_a_source_that_is_not_utf8_exits_2_naming_the_source(self) -> None:
+        self.source.write_bytes(b"\xff\xfe")
+        self.file.write_text(STALE, encoding="utf-8")
+        code, out = self.check()
+        self.assertEqual(code, 2)
+        self.assertIn(str(self.source), out)
+        self.assertNotIn("block name", out)
+
+    def test_a_file_that_is_a_directory_exits_2_without_a_traceback(self) -> None:
+        self.file.mkdir()
+        for code, out in (self.check(), self.sync()):
+            with self.subTest(out=out):
+                self.assertEqual(code, 2)
+                self.assertIn(str(self.file), out)
+
+
+class AgentsBlocksDocText(unittest.TestCase):
+    def test_no_colon_does_a_commas_job_in_the_prose(self) -> None:
+        text = (REPO / "docs" / "agents-blocks.md").read_text(encoding="utf-8")
+        self.assertNotIn("O script é outra coisa:", text)
+
+
 class BlockName(unittest.TestCase):
     def test_a_name_outside_the_pattern_is_refused(self) -> None:
         for name in ("Ontology", "a b", "../x", "x;y", "", "a\nb", "a.b"):

@@ -93,12 +93,19 @@ def replace_block(text: str, name: str, block: str) -> str:
     return text.rstrip("\n") + "\n\n" + block + "\n"
 
 
-def read_source(path: Path, name: str) -> str:
+def read_text(path: Path, role: str) -> str:
+    """The text of a file, or a BlockError whose reason names the path and a reason this script wrote."""
     try:
-        text = path.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise BlockError(f"the {role} {path} is not UTF-8") from error
     except OSError as error:
         code = errno.errorcode.get(error.errno or 0, "unknown")
-        raise BlockError(f"the source {path} cannot be read (errno {code})") from error
+        raise BlockError(f"the {role} {path} cannot be read (errno {code})") from error
+
+
+def read_source(path: Path, name: str) -> str:
+    text = read_text(path, "source")
     block = extract_block(text, name)
     if block is None:
         raise BlockError(f"the source {path} has no {name} block")
@@ -108,11 +115,11 @@ def read_source(path: Path, name: str) -> str:
 def check(name: str, file: Path, source: Path) -> int:
     expected = read_source(source, name)
     where = escape_property(str(file))
-    if not file.is_file():
+    if not file.exists():
         print(f"::error file={where}::{file} does not exist. Run the agents-sync workflow, or copy the {name} block "
               f"from agents/{name}-block.md of barte-ai-services/.github into it.")
         return 1
-    actual = extract_block(file.read_text(encoding="utf-8"), name)
+    actual = extract_block(read_text(file, "file"), name)
     if actual is None:
         print(f"::error file={where}::{file} has no {name} block. Run the agents-sync workflow, or copy the block "
               f"from agents/{name}-block.md of barte-ai-services/.github into it.")
@@ -133,7 +140,7 @@ def sync(blocks_dir: Path, file: Path) -> int:
     sources = sorted(blocks_dir.glob(f"*{SOURCE_SUFFIX}"))
     if not sources:
         raise BlockError(f"{blocks_dir} has no *{SOURCE_SUFFIX} file")
-    original = file.read_text(encoding="utf-8") if file.is_file() else None
+    original = read_text(file, "file") if file.exists() else None
     text = original or ""
     names: list[str] = []
     for source in sources:
@@ -172,14 +179,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "check":
-            validate_name(args.block)
+            try:
+                validate_name(args.block)
+            except ValueError:
+                raise BlockError(f"block name {args.block!r} does not match ^[a-z0-9-]+$") from None
             return check(args.block, args.file, args.source)
         return sync(args.blocks_dir, args.file)
     except BlockError as error:
         print(f"::error::{escape_message(error.reason)}")
-        return 2
-    except ValueError:
-        print(f"::error::{escape_message(f'block name {args.block!r} does not match ^[a-z0-9-]+$')}")
         return 2
 
 

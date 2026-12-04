@@ -108,7 +108,7 @@ O script recusa com código 2 e uma mensagem que nomeia o bloco. Ele não adivin
 Um PR aberto com o token do próprio job não dispara os workflows do repositório, é uma regra do GitHub. Passe o secret `ORG_TOKEN` e os checks rodam. Sem ele, uma pessoa pode rodá-los de novo.
 
 **Por que o `check` olha a `main` deste repositório para o bloco e não o commit fixado no `uses:`?**
-Porque o ponto do check é pegar o bloco velho. Se a fonte ficasse presa ao commit do `uses:`, o bloco novo nunca chegaria ao componente que não atualizou a fixação. O script é outra coisa: ele roda no commit fixado, então quem fixa o `uses:` por SHA não roda código que ninguém fixou.
+Porque o ponto do check é pegar o bloco velho. Se a fonte ficasse presa ao commit do `uses:`, o bloco novo nunca chegaria ao componente que não atualizou a fixação. O script é outra coisa, e roda no commit fixado, então quem fixa o `uses:` por SHA não roda código que ninguém fixou.
 
 **Posso chamar o `agents-sync` e o `agents-block-check` no mesmo repositório?**
 Pode, e é o uso esperado. O `agents-sync` conserta o arquivo e o `agents-block-check` impede que ele volte a ficar defasado.
