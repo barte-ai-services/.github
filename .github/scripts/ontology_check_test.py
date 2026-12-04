@@ -15,6 +15,7 @@ import re
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -92,7 +93,7 @@ class Base(unittest.TestCase):
 
 
 @contextlib.contextmanager
-def mock_env(values: dict[str, str]):  # type: ignore[no-untyped-def]
+def mock_env(values: dict[str, str]) -> Iterator[None]:
     saved = {key: os.environ.get(key) for key in values}
     os.environ.update(values)
     try:
