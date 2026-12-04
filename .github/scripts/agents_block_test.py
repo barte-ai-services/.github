@@ -285,7 +285,7 @@ class OntologyBlockText(unittest.TestCase):
         "7d1507284a5757cac6b62708a4ef00bfc5d695256489cb704f12b4b9e6255df2",
         "3ccbd9105a45d8fcd4a0101c6532c599f6f59cfa4d4ce378792f547a869a4bea",
         "7a9c94a8c201bcc22857e49fae92628458cbe2648ab0d3d747d7ed656ca20eb2",
-    })  # sha256 of lowercase word tokens, so this file does not carry the names it forbids
+    })  # #77/AC-3: sha256 of lowercase word tokens, so this file does not carry the names it forbids
 
     def test_AC3_the_block_cites_no_person_or_company_outside_barte(self) -> None:
         """#77/AC-3: the block names no person or company outside Barte."""
