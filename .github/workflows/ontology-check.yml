@@ -1,0 +1,125 @@
+name: ontology-check
+
+# Reusable: the check of the project layers of a repository, with the reader of the platform-ontology image
+# (platform-ontology#67, #69). A project layer is what projects/<p>/ adds on top of the core and the clades of the
+# image; a layer that removes or widens what the one below declares, breaks the meta-model or leaves the closed
+# grammar of the expressions (ADR-0003 of the platform-ontology) fails the job, with the rule in the summary.
+#
+# The reader: the image is pinned by digest (`...:<version>@sha256:<64 hex>`; one without the digest is refused before
+# anything runs). The workflow copies the wheels and the ontology out of the image, installs the reader in a venv
+# with hashes, and runs `platform-ontology check <ontology> --top <p> --extra projects/<p>` for every project folder.
+# One failing project does not stop the others: the job fails at the end. For each passing project, the job summary
+# shows the expressiveness budget as a table layer x field (`platform-ontology budget`). A reader that has no `budget`
+# yet (an image older than ADR-0003) gets one warning line in the summary and no failure.
+#
+# The logic is this repository's own script, at the commit the caller pinned: the `job` context gives the repository
+# and the sha of this workflow file (`job.workflow_repository`, `job.workflow_sha`), and a second checkout brings
+# .github/scripts into .ontology-check/. The caller has nothing to pass beside the pin of the `uses:`. The registry
+# token is the job's own `github.token`, read-only for packages, and goes to `docker login` by stdin.
+#
+# Activation in the calling repository (.github/workflows/ci.yml, as a job; pinned by SHA, as every action):
+#   on:
+#     pull_request:
+#     push:
+#       branches: [main]
+#   jobs:
+#     ontology-check:
+#       permissions:
+#         contents: read
+#         packages: read
+#       uses: barte-ai-services/.github/.github/workflows/ontology-check.yml@<sha> # <date or tag>
+#       with:
+#         image: ghcr.io/barte-ai-services/platform-ontology:<version>@sha256:<digest>
+#         projects: projects/*   # optional, the folders of the project layers (the default)
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: "The platform-ontology image, pinned by digest: ghcr.io/barte-ai-services/platform-ontology:<version>@sha256:<64 hex>."
+        type: string
+        required: true
+      projects:
+        description: "Glob of the project folders, relative to the repository root; each match is a project, named by its folder."
+        type: string
+        default: "projects/*"
+      ontology:
+        description: "The folder of the ontology inside the image (absolute, no `..`)."
+        type: string
+        default: "/ontology"
+      python:
+        description: "The Python of the reader's venv."
+        type: string
+        default: "3.12"
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  ontology-check:
+    name: ontology-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout the caller
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Checkout this workflow's scripts at its own commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ontology-check
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Refuse an input that is not what it should be
+        env:
+          IMAGE: ${{ inputs.image }}
+          ONTOLOGY: ${{ inputs.ontology }}
+          PYTHON_VERSION: ${{ inputs.python }}
+        run: |
+          set -euo pipefail
+          script="$GITHUB_WORKSPACE/.ontology-check/.github/scripts/ontology_check.py"
+          python3 "$script" image "$IMAGE"
+          python3 "$script" ontology "$ONTOLOGY"
+          python3 "$script" python "$PYTHON_VERSION"
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - name: Log in to ghcr
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Copy the wheels and the ontology out of the image
+        env:
+          IMAGE: ${{ inputs.image }}
+          ONTOLOGY: ${{ inputs.ontology }}
+        run: |
+          set -euo pipefail
+          container=$(docker create "$IMAGE" x)
+          trap 'docker rm "$container" > /dev/null' EXIT
+          docker cp "$container:/wheels" "$RUNNER_TEMP/ontology-wheels"
+          docker cp "$container:$ONTOLOGY" "$RUNNER_TEMP/ontology"
+      - name: Install the reader
+        env:
+          PYTHON_VERSION: ${{ inputs.python }}
+        run: |
+          set -euo pipefail
+          wheels="$RUNNER_TEMP/ontology-wheels"
+          reader="$RUNNER_TEMP/ontology-reader"
+          uv venv --python "$PYTHON_VERSION" "$reader"
+          uv pip install --require-hashes -r "$wheels/requirements.txt" --python "$reader/bin/python"
+          uv pip install --no-deps "$wheels"/*.whl --python "$reader/bin/python"
+      - name: Check the project layers
+        env:
+          PROJECTS: ${{ inputs.projects }}
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/.ontology-check/.github/scripts/ontology_check.py" run \
+            --reader "$RUNNER_TEMP/ontology-reader/bin/platform-ontology" \
+            --ontology "$RUNNER_TEMP/ontology" \
+            --projects "$PROJECTS" \
+            --summary "$GITHUB_STEP_SUMMARY"

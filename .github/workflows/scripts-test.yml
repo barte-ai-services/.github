@@ -3,15 +3,18 @@ name: scripts-test
 # The tests of the scripts of this repository's workflows:
 #   - auto-merge.yml, #56: the Argos verdict and the head that only merges the base;
 #   - dependency-audit.yml, #67: the evaluator and the workflow's contract, offline, and the script against fixture
-#     lockfiles, which downloads the pinned osv-scanner and queries api.osv.dev.
+#     lockfiles, which downloads the pinned osv-scanner and queries api.osv.dev;
+#   - ontology-check.yml, platform-ontology#69: the script and the workflow's contract, offline, against a fake reader.
 on:
   pull_request:
     paths:
       - ".github/scripts/**"
       - ".github/workflows/auto-merge.yml"
       - ".github/workflows/dependency-audit.yml"
+      - ".github/workflows/ontology-check.yml"
       - ".github/workflows/scripts-test.yml"
       - "docs/dependency-audit.md"
+      - "docs/ontology-check.md"
 
 permissions:
   contents: read
@@ -39,3 +42,14 @@ jobs:
       # Only this module: the test_argos_*.py of the folder are not run by this workflow.
       - run: python3 -m unittest discover -s .github/scripts -p dependency_audit_test.py -v
       - run: bash .github/scripts/test-dependency-audit.sh
+
+  ontology-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/scripts -p ontology_check_test.py -v
