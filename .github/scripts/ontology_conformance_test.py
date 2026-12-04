@@ -593,7 +593,7 @@ class SurfacesFromTheBase(unittest.TestCase):
         return out, summary.read_text(encoding="utf-8")
 
     def test_the_installing_pull_request_is_announced_on_the_output_and_the_summary(self) -> None:
-        # #79/AC-5
+        # #79/AC-6
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             base, head = self.repository(root, None)
@@ -602,7 +602,7 @@ class SurfacesFromTheBase(unittest.TestCase):
         self.assertIn("instalação do contrato", summary)
 
     def test_a_base_with_surfaces_is_judged_without_the_installation_notice(self) -> None:
-        # #79/AC-5
+        # #79/AC-6
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             base, head = self.repository(root, SURFACES)
@@ -611,7 +611,7 @@ class SurfacesFromTheBase(unittest.TestCase):
         self.assertNotIn("instalação do contrato", summary)
 
     def test_a_push_without_surfaces_from_base_carries_no_installation_notice(self) -> None:
-        # #79/AC-5
+        # #79/AC-6
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             base, head = self.repository(root, None)
