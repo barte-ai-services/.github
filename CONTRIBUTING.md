@@ -10,6 +10,7 @@ Todo repositório da `barte-ai-services` segue o [Barte AI Services Handbook](ht
 - **A documentação vai no PR.**
 - **Bastidores em inglês, pt-BR na tela.**
 - **Auditoria de dependências** igual em todo componente: o workflow `dependency-audit.yml` e o `make check` rodam o mesmo script; veja [docs/dependency-audit.md](docs/dependency-audit.md).
+- **Conferência da ontologia** nas camadas de projeto: o workflow `ontology-check.yml` roda o `check` de cada projeto com o leitor da imagem fixada por digest e escreve o orçamento por camada no resumo do job; veja [docs/ontology-check.md](docs/ontology-check.md).
 - **Labels** vêm de `.github/labels.yml`; não crie label solta.
 
 O guia completo: [contribuindo](https://bookish-adventure-9ek13w4.pages.github.io/community/contributing/). A conduta: [Código de Conduta](https://bookish-adventure-9ek13w4.pages.github.io/community/code-of-conduct/).
