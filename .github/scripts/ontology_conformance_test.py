@@ -216,6 +216,68 @@ class AddedLines(unittest.TestCase):
         self.assertEqual(added["a.ts"], [(2, "++ y")])
 
 
+class QuotedPaths(unittest.TestCase):
+    """A path with non-ASCII characters must still meet the surface globs."""
+
+    def test_a_c_quoted_header_is_decoded(self) -> None:
+        added = oc.added_lines('+++ "b/schemas/gatekeeper/v1/aut\\303\\252.schema.json"\n@@ -0,0 +1 @@\n+x\n')
+        self.assertEqual(list(added), ["schemas/gatekeeper/v1/autê.schema.json"])
+
+    def test_git_is_asked_not_to_quote_paths(self) -> None:
+        calls: list[list[str]] = []
+        oc.git_diff("b" * 40, "c" * 40, Path("."), lambda args, cwd: calls.append(args) or "")
+        self.assertEqual(calls[0][:2], ["-c", "core.quotePath=false"])
+
+    def test_a_non_ascii_path_under_a_surface_glob_is_refused(self) -> None:
+        # #79/AC-2, through real git
+        path = "schemas/gatekeeper/v1/autê.schema.json"
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            git = lambda *a: subprocess.run(  # noqa: E731
+                ["git", "-C", name, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *a],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            git("init", "-q", "-b", "main")
+            (root / ".ontology").mkdir()
+            (root / ".ontology/surfaces.yml").write_text(SURFACES, encoding="utf-8")
+            (root / ".ontology/index.json").write_text(oc.dump_index(INDEX), encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-q", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            (root / path).parent.mkdir(parents=True)
+            (root / path).write_text('{\n  "const": "oauth_device"\n}\n', encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-q", "-m", "head")
+            head = git("rev-parse", "HEAD")
+            (root / "generated.json").write_text(oc.dump_index(INDEX), encoding="utf-8")
+            code, out, _ = run(["diff", "--root", name, "--base", base, "--head", head, "--generated-index", str(root / "generated.json")])
+        self.assertEqual(code, 1)
+        self.assertIn("autê.schema.json", out)
+
+
+class UndecodableFiles(unittest.TestCase):
+    LATIN1 = b'{\n  "x-ontology": "core.credential",\n  "const": "caf\xe9"\n}\n'
+
+    def test_a_latin1_schema_file_is_still_judged(self) -> None:
+        # #79/AC-2: the concept still matches; the file does not crash the check
+        path = "schemas/gatekeeper/v1/auth.schema.json"
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root / path).parent.mkdir(parents=True)
+            (root / path).write_bytes(self.LATIN1.replace(b"core.credential", b"core.nothing"))
+            diff = f"+++ b/{path}\n@@ -0,0 +3 @@\n+  \"const\": \"caf\"\n"
+            refusals = oc.check_diff(oc.read_surfaces(SURFACES), diff, INDEX, root)
+        self.assertEqual(len(refusals), 1)
+        self.assertIn("core.nothing", refusals[0].message)
+
+    def test_an_index_that_is_not_utf8_exits_2_with_an_annotation(self) -> None:
+        with tree({".ontology/surfaces.yml": SURFACES, "generated.json": oc.dump_index(INDEX), "change.diff": ""}) as root:
+            (root / ".ontology/index.json").write_bytes(b'{"version": "caf\xe9"}')
+            code, _, err = run(["diff", "--root", str(root), "--diff", str(root / "change.diff"), "--generated-index", str(root / "generated.json")])
+        self.assertEqual(code, 2)
+        self.assertIn("::error", err)
+
+
 class Frozen(unittest.TestCase):
     def check(self, diff: str, files: dict[str, str]) -> list[oc.Refusal]:
         with tree(files) as root:
@@ -271,6 +333,14 @@ class Derived(unittest.TestCase):
         self.assertEqual(len(refusals), 1)
         self.assertIn("core.nothing", refusals[0].message)
         self.assertIn("0.4.0", refusals[0].message)
+
+    def test_one_unknown_reference_beside_a_valid_one_is_still_refused_naming_it(self) -> None:
+        # #79/AC-2: a valid reference in the window does not launder an unknown one
+        lines = ['  "x-ontology": "core.credential",', '  "x-ontology": "core.nothing",', '  "const": "oauth_device"']
+        refusals = self.check(lines, 3)
+        self.assertEqual(len(refusals), 1)
+        self.assertIn("core.nothing", refusals[0].message)
+        self.assertNotIn("core.credential", refusals[0].message)
 
     def test_a_reference_to_an_object_of_the_index_passes(self) -> None:
         # #79/AC-2
@@ -418,7 +488,7 @@ class DiffCommand(unittest.TestCase):
 
             diff = oc.git_diff("b" * 40, "c" * 40, Path("."), fake_git)
         self.assertEqual(diff, self.DIFF)
-        self.assertEqual(calls[0][:3], ["diff", "--unified=0", "--no-color"])
+        self.assertEqual(calls[0][2:5], ["diff", "--unified=0", "--no-color"])
         self.assertEqual(calls[0][-1], f"{'b' * 40}...{'c' * 40}")
 
     def test_a_failure_of_git_says_the_first_line_of_its_stderr(self) -> None:

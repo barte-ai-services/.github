@@ -62,7 +62,7 @@ surfaces:
 ## As regras
 
 1. **frozen.** Uma linha adicionada que casa com `concept` é recusada. A mensagem diz o `instead` e o `why`.
-2. **derived.** Uma linha adicionada que casa com `concept` precisa de uma referência `x-ontology: <camada>.<objeto>` (ou `ontology: <camada>.<objeto>`) em até 5 linhas antes ou depois, no conteúdo novo do arquivo. O valor precisa estar em `objects` ou `connectors` do índice. Sem referência, ou com um objeto que a versão fixada não tem, a linha é recusada e a mensagem diz o que faltou.
+2. **derived.** Uma linha adicionada que casa com `concept` precisa de uma referência `x-ontology: <camada>.<objeto>` (ou `ontology: <camada>.<objeto>`) em até 5 linhas antes ou depois, no conteúdo novo do arquivo. O valor precisa estar em `objects` ou `connectors` do índice. Sem referência, ou com qualquer objeto que a versão fixada não tem, a linha é recusada e a mensagem diz o que faltou. Uma referência válida na janela não perdoa uma desconhecida ao lado dela, e a mensagem nomeia todas as desconhecidas.
 3. **índice.** O `index.json` do componente precisa ser igual ao índice gerado da imagem fixada.
 4. **atraso.** A versão fixada não pode estar mais de `max_lag` versões minor atrás da última tag semver da imagem, nem numa major diferente.
 5. **instalação.** Um repositório sem `.ontology/surfaces.yml` falha com a mensagem de como instalar.

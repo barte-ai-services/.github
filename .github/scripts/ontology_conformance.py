@@ -364,6 +364,30 @@ def index_refusal(directory: str, text: str | None, generated: Json) -> Refusal 
     return Refusal(file, 0, "index", "gerar o índice de novo da imagem fixada", "o índice precisa ser o da imagem fixada", message)
 
 
+C_ESCAPES = {"n": 10, "t": 9, "r": 13, "a": 7, "b": 8, "f": 12, "v": 11, '"': 34, "\\": 92}
+OCTAL_PATTERN = re.compile(r"[0-7]{3}")
+
+
+def unquote_path(target: str) -> str:
+    """A header path as git writes it: a C-quoted `"b/..."` (non-ASCII, quote, backslash) is decoded, any other is kept."""
+    if len(target) < 2 or not (target.startswith('"') and target.endswith('"')):
+        return target
+    body, out, i = target[1:-1], bytearray(), 0
+    while i < len(body):
+        char = body[i]
+        if char != "\\":
+            out += char.encode("utf-8")
+            i += 1
+        elif OCTAL_PATTERN.fullmatch(body[i + 1 : i + 4]):
+            out.append(int(body[i + 1 : i + 4], 8) & 0xFF)
+            i += 4
+        else:
+            escaped = body[i + 1 : i + 2]
+            out += bytes([C_ESCAPES[escaped]]) if escaped in C_ESCAPES else (char + escaped).encode("utf-8")
+            i += 2
+    return out.decode("utf-8", errors="replace")
+
+
 class DiffWalk:
     """Where a unified diff is: the file, and what is left of the hunk, in the old and in the new file."""
 
@@ -392,7 +416,7 @@ class DiffWalk:
     def header(self, raw: str) -> None:
         self.old_left = self.new_left = 0
         if raw.startswith("+++ "):
-            target = raw[4:].split("\t")[0]
+            target = unquote_path(raw[4:].split("\t")[0])
             self.path = None if target == "/dev/null" else target.removeprefix("b/")
         elif (hunk := HUNK_PATTERN.match(raw)) is not None:
             self.old_left = int(hunk.group(1) or 1)
@@ -439,7 +463,7 @@ def git_diff(base: str, head: str, cwd: Path, runner: Callable[[list[str], Path]
             raise InputError("base e head devem ser SHAs de commit", sha)
     zero = set(base) == {"0"}
     span = f"{EMPTY_TREE}..{head}" if zero else f"{base}...{head}"
-    return runner(["diff", "--unified=0", "--no-color", "--no-ext-diff", span], cwd)
+    return runner(["-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", span], cwd)
 
 
 def frozen_refusal(surface: Surface, file: str, line: int) -> Refusal:
@@ -460,8 +484,8 @@ def derived_refusal(surface: Surface, site: Site, found: list[str], index: Json)
     if not found:
         message = f"{where}, e o conceito precisa de uma referência `x-ontology: <camada>.<objeto>` (ou `ontology:`) em até {WINDOW} linhas. Falta a referência."
         return Refusal(file, line, surface.name, instead, "falta a referência x-ontology", message)
-    if len(unknown) == len(found):
-        names = ", ".join(unknown)
+    if unknown:
+        names = ", ".join(dict.fromkeys(unknown))
         message = (
             f"{where}, e o objeto {names} não existe no índice da versão {index.get('version')} fixada. "
             "Use um objeto de `objects` ou `connectors` do índice, ou crie o conceito primeiro no "
@@ -475,7 +499,7 @@ def new_content(root: Path, file: str) -> list[str]:
     target = (root / file).resolve()
     if not target.is_relative_to(root.resolve()) or not target.is_file():
         return []
-    return target.read_text(encoding="utf-8").splitlines()
+    return target.read_text(encoding="utf-8", errors="replace").splitlines()
 
 
 def references_near(content: list[str], line: int) -> list[str]:
@@ -679,7 +703,7 @@ def command_diff(args: argparse.Namespace) -> int:
         install = Refusal(f"{directory}/surfaces.yml", 0, "-", "instalar o contrato", "sem surfaces.yml", INSTALL_MESSAGE.format(dir=directory))
         return report(title, [install], "", args.summary)
     index_file = args.root / directory / "index.json"
-    committed = index_file.read_text(encoding="utf-8") if index_file.is_file() else None
+    committed = read_text(index_file) if index_file.is_file() else None
     refusals: list[Refusal] = []
     index: Json = {}
     if committed and committed.lstrip().startswith("{"):
