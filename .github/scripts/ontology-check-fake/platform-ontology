@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""A fake `platform-ontology` reader for ontology_check_test.py (platform-ontology#69).
+
+It lives in the repository, not in a temp dir, because the temp mounts may be noexec. Its behaviour comes from the
+`fake.json` in the folder given by --extra:
+
+    {"check":  {"exit": 0, "stdout": [<problem>, ...], "stderr": "text"},
+     "budget": {"exit": 0, "stdout": {<layer>: {<field>: {"expressions": 0, "constructs": {}}}}}}
+
+`stdout` is dumped as JSON, or printed as is when it is a string. FAKE_NO_BUDGET=1 makes the reader behave like one
+that predates the `budget` subcommand: argparse's "invalid choice" and exit 2. FAKE_ODD_HELP=1 makes `budget --help`
+exit 3. FAKE_LOG, when set, is a file where each call appends a line `<command> <top>`.
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def main(argv: list[str]) -> int:
+    command = argv[0] if argv else ""
+    if command == "budget" and os.environ.get("FAKE_NO_BUDGET"):
+        sys.stderr.write("platform-ontology: error: argument command: invalid choice: 'budget' (choose from 'check', 'resolve', 'schema')\n")
+        return 2
+    if command == "budget" and "--help" in argv and os.environ.get("FAKE_ODD_HELP"):
+        return 3
+    if command == "budget" and "--help" in argv:
+        print("usage: platform-ontology budget folder --top TOP [--extra EXTRA]")
+        return 0
+    if command not in ("check", "budget"):
+        sys.stderr.write(f"invalid choice: {command!r}\n")
+        return 2
+    top = argv[argv.index("--top") + 1]
+    extra = Path(argv[argv.index("--extra") + 1])
+    log = os.environ.get("FAKE_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(f"{command} {top}\n")
+    fixture = extra / "fake.json"
+    if not fixture.is_file():
+        sys.stderr.write("a pasta da ontologia ou um arquivo de --extra não existe ou não pode ser lido\n")
+        return 2
+    spec = json.loads(fixture.read_text(encoding="utf-8"))[command]
+    if spec.get("stderr"):
+        sys.stderr.write(spec["stderr"] + "\n")
+    out = spec.get("stdout", [])
+    print(out if isinstance(out, str) else json.dumps(out, ensure_ascii=False))
+    return int(spec.get("exit", 0))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
