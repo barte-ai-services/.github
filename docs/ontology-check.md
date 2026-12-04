@@ -6,9 +6,9 @@ imagem fixada por digest, e escreve no resumo do job o orçamento de expressivid
 
 ## O que ele faz
 
-1. Recusa a imagem que não termina em `@sha256:<64 hexadecimais minúsculos>`, antes de qualquer outro passo (inclusive o login no registro).
+1. Recusa a imagem que não termina em `@sha256:<64 hexadecimais minúsculos>`, antes do login e de qualquer uso da imagem.
 2. Entra no `ghcr.io` com o token do próprio job, entregue ao `docker login` por stdin, copia da imagem as wheels e a ontologia, e remove o container mesmo se a cópia falhar.
-3. Instala o leitor num venv, com hashes (`--require-hashes`), a partir das wheels da imagem. Nada mais é baixado.
+3. Instala o leitor num venv, com hashes (`--require-hashes`), com a wheel da imagem. As dependências vêm do PyPI, conferidas pelos hashes do `requirements.txt` da imagem. O `setup-uv` baixa o `uv` (versão fixada) e o `uv venv --python` pode baixar um Python gerenciado.
 4. Para cada pasta que o glob `projects` casa, roda `platform-ontology check <ontologia> --top <p> --extra <pasta>`. Um projeto que falha **não interrompe os outros**: o job falha no fim.
 5. No resumo do job, cada projeto aparece como aprovado ou reprovado. Os problemas (regra, arquivo, caminho e mensagem) vão numa tabela, e o texto vindo do YAML é escapado.
 6. Para cada projeto aprovado, o resumo traz o **orçamento** como tabela camada × campo: o número de expressões e os construtos usados (só os que aparecem pelo menos uma vez; `—` quando nenhum).

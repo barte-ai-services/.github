@@ -6,8 +6,9 @@ name: ontology-check
 # grammar of the expressions (ADR-0003 of the platform-ontology) fails the job, with the rule in the summary.
 #
 # The reader: the image is pinned by digest (`...:<version>@sha256:<64 hex>`; one without the digest is refused before
-# anything runs). The workflow copies the wheels and the ontology out of the image, installs the reader in a venv
-# with hashes, and runs `platform-ontology check <ontology> --top <p> --extra projects/<p>` for every project folder.
+# the login and any use of the image). The workflow copies the wheels and the ontology out of the image and installs
+# the reader in a venv; its dependencies come from PyPI, checked by the hashes of the image's requirements.txt.
+# It runs `platform-ontology check <ontology> --top <p> --extra projects/<p>` for every project folder.
 # One failing project does not stop the others: the job fails at the end. For each passing project, the job summary
 # shows the expressiveness budget as a table layer x field (`platform-ontology budget`). A reader that has no `budget`
 # yet (an image older than ADR-0003) gets one warning line in the summary and no failure.
@@ -89,6 +90,8 @@ jobs:
           python3 "$script" ontology "$ONTOLOGY"
           python3 "$script" python "$PYTHON_VERSION"
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.12.17"
       - name: Log in to ghcr
         env:
           REGISTRY_TOKEN: ${{ github.token }}

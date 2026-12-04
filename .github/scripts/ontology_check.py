@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-# #69: the reader's JSON, untyped by design
+# platform-ontology/#69: the reader's JSON, untyped by design
 Json = dict[str, Any]
 
 IMAGE_PATTERN = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
@@ -41,7 +41,16 @@ NO_BUDGET_WARNING = (
 
 
 class InputError(Exception):
-    """A bad input or a reader that answers in a way this script cannot read: exit 2."""
+    """A bad input or a reader that answers in a way this script cannot read: exit 2. `kind` is the condition, `value` the offender."""
+
+    def __init__(self, kind: str, value: object) -> None:
+        super().__init__(kind)
+        self.kind = kind
+        self.value = value
+
+    def annotation(self) -> str:
+        """The workflow command for the log: `!r` escapes line breaks, so the value cannot start another command."""
+        return f"::error::{self.kind}: {self.value!r}"
 
 
 @dataclass
@@ -62,7 +71,7 @@ def valid_image(image: str) -> bool:
 
 def check_absolute(path: str, what: str) -> None:
     if not path.startswith("/") or ".." in PurePosixPath(path).parts:
-        raise InputError(f"{what} deve ser um caminho absoluto sem `..`: {path!r}")
+        raise InputError(f"{what} deve ser um caminho absoluto sem `..`", path)
 
 
 def escape(text: object) -> str:
@@ -73,12 +82,12 @@ def escape(text: object) -> str:
 
 def expand(pattern: str, root: Path) -> list[Path]:
     if not pattern or pattern.startswith("/"):
-        raise InputError(f"o glob dos projetos não pode ser vazio nem absoluto: {pattern!r}")
+        raise InputError("o glob dos projetos não pode ser vazio nem absoluto", pattern)
     if ".." in PurePosixPath(pattern).parts:
-        raise InputError(f"o glob dos projetos não pode conter `..`: {pattern!r}")
+        raise InputError("o glob dos projetos não pode conter `..`", pattern)
     folders = sorted(path for path in root.glob(pattern) if path.is_dir())
     if not folders:
-        raise InputError(f"nenhuma pasta casa com o glob dos projetos: {pattern!r}")
+        raise InputError("nenhuma pasta casa com o glob dos projetos", pattern)
     return folders
 
 
@@ -88,7 +97,7 @@ def has_budget(reader: str, root: Path) -> bool:
         return True
     if done.returncode == 2 and "invalid choice" in done.stderr:
         return False
-    raise InputError(f"o leitor respondeu a `budget --help` com o código {done.returncode}, e isso não é ausência do subcomando")
+    raise InputError("o leitor respondeu a `budget --help` com um código que não é ausência do subcomando; código", done.returncode)
 
 
 def parse_list(text: str) -> list[Json] | None:
@@ -115,7 +124,8 @@ def check_project(reader: str, ontology: str, folder: Path, root: Path) -> Resul
     return result
 
 
-def add_budget(reader: str, ontology: str, folder: Path, root: Path, result: Result) -> None:
+def read_budget(reader: str, ontology: str, folder: Path, root: Path) -> tuple[Json | None, str]:
+    """The budget of a project, or the error that kept it from being read."""
     command = [reader, "budget", ontology, "--top", folder.name, "--extra", str(folder.relative_to(root))]
     done = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, stderr=None, text=True, check=False)
     try:
@@ -123,9 +133,8 @@ def add_budget(reader: str, ontology: str, folder: Path, root: Path, result: Res
     except json.JSONDecodeError:
         data = None
     if done.returncode != 0 or not isinstance(data, dict):
-        result.error = f"o `budget` do leitor falhou (código {done.returncode}) ou a saída é ilegível"
-    else:
-        result.budget = data
+        return None, f"o `budget` do leitor falhou (código {done.returncode}) ou a saída é ilegível"
+    return data, ""
 
 
 def constructs_text(constructs: Json) -> str:
@@ -160,13 +169,13 @@ def project_section(result: Result) -> list[str]:
     return lines
 
 
-def render(results: Sequence[Result], warn_no_budget: bool) -> str:
+def render(results: Sequence[Result], notices: Sequence[str]) -> str:
     failed = [result for result in results if not result.passed]
     lines = ["## Camadas de projeto da ontologia", ""]
     lines.append(f"{len(results)} projeto(s) conferido(s), {len(failed)} reprovado(s).")
     lines.append("")
-    if warn_no_budget:
-        lines += [NO_BUDGET_WARNING, ""]
+    for notice in notices:
+        lines += [notice, ""]
     for result in results:
         lines += project_section(result)
     return "\n".join(lines)
@@ -180,13 +189,13 @@ def run(reader: str, ontology: str, projects: str, summary: Path | None, root: P
     for folder in folders:
         result = check_project(reader, ontology, folder, root)
         if result.passed and budget_available:
-            add_budget(reader, ontology, folder, root, result)
-        print(f"{result.project}: {'aprovado' if result.passed else 'reprovado'}"
+            result.budget, result.error = read_budget(reader, ontology, folder, root)
+        print(f"{json.dumps(result.project, ensure_ascii=False)}: {'aprovado' if result.passed else 'reprovado'}"
               f" ({len(result.problems)} problema(s){'; ' + result.error if result.error else ''})")
         results.append(result)
     if summary is not None:
         with summary.open("a", encoding="utf-8") as handle:
-            handle.write(render(results, warn_no_budget=not budget_available) + "\n")
+            handle.write(render(results, [] if budget_available else [NO_BUDGET_WARNING]) + "\n")
     return 0 if all(result.passed for result in results) else 1
 
 
@@ -208,16 +217,16 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
     try:
         if args.command == "image":
             if not valid_image(args.value):
-                raise InputError(f"a imagem deve terminar em @sha256:<64 hexadecimais minúsculos>: {args.value!r}")
+                raise InputError("a imagem deve terminar em @sha256:<64 hexadecimais minúsculos>", args.value)
         elif args.command == "ontology":
             check_absolute(args.value, "a pasta da ontologia")
         elif args.command == "python":
             if PYTHON_PATTERN.fullmatch(args.value) is None:
-                raise InputError(f"a versão do Python deve ser como 3.12: {args.value!r}")
+                raise InputError("a versão do Python deve ser como 3.12", args.value)
         else:
             return run(args.reader, args.ontology, args.projects, args.summary, root or Path.cwd())
     except InputError as error:
-        print(f"::error::{error}", file=sys.stderr)
+        print(error.annotation(), file=sys.stderr)
         return 2
     return 0
 
