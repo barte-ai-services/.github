@@ -67,7 +67,7 @@ surfaces:
 4. **atraso.** A versão fixada não pode estar mais de `max_lag` versões minor atrás da última tag semver da imagem, nem numa major diferente.
 5. **instalação.** Um repositório sem `.ontology/surfaces.yml` falha com a mensagem de como instalar.
 
-Num pull request, as regras 1 e 2 rodam sobre o `surfaces.yml` do commit base (`--surfaces-from-base`), e não sobre o do head. Assim o PR não afrouxa a superfície congelada na mesma mudança que a quebra. Só quando a base não tem `surfaces.yml` (o PR que instala o contrato) vale o do head. Num push, vale o do head.
+Num pull request, as regras 1 e 2 rodam sobre o `surfaces.yml` do commit base (`--surfaces-from-base`), e não sobre o do head. Assim o PR não afrouxa a superfície congelada na mesma mudança que a quebra. Só quando a base não tem `surfaces.yml` (o PR que instala o contrato) vale o do head. Nesse PR o resumo do job e a saída do comando avisam que é a instalação do contrato. Num push, vale o do head.
 
 As regras 1 e 2 olham só as linhas que o PR adiciona (do merge base até o head, ou `before..after` num push). Linha antiga não é recusada.
 

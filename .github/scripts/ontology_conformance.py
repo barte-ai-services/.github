@@ -672,19 +672,27 @@ def command_index(args: argparse.Namespace) -> int:
     return 0
 
 
-def contract_surfaces(args: argparse.Namespace, directory: str, runner: Callable[[list[str], Path], str] = default_git) -> str | None:
-    """The surfaces.yml the rules run on. On a pull request it is the base's, so the PR cannot loosen what it breaks (#80).
+INSTALL_NOTICE = "Este pull request é a instalação do contrato da ontologia. A base não tem {path}, então as regras rodam sobre o arquivo do head."
 
-    Only when the base has none (the PR that installs the contract) is the head's file used.
+
+def contract_surfaces(
+    args: argparse.Namespace, directory: str, runner: Callable[[list[str], Path], str] = default_git
+) -> tuple[str | None, bool]:
+    """The surfaces.yml the rules run on, and whether this is the PR that installs it. On a pull request it is the base's, so the PR cannot loosen what it breaks (#80).
+
+    Only when the base has none (the PR that installs the contract) is the head's file used, and then the flag is true.
     """
     path = f"{directory}/surfaces.yml"
-    if args.surfaces_from_base and args.base is not None and set(args.base) != {"0"}:
+    from_base = args.surfaces_from_base and args.base is not None and set(args.base) != {"0"}
+    if from_base:
         if not SHA_PATTERN.fullmatch(args.base):
             raise InputError("base e head devem ser SHAs de commit", args.base)
         if runner(["ls-tree", "--name-only", args.base, "--", path], args.root).strip():
-            return runner(["show", f"{args.base}:{path}"], args.root)
+            return runner(["show", f"{args.base}:{path}"], args.root), False
     surfaces_file = args.root / path
-    return read_text(surfaces_file) if surfaces_file.is_file() else None
+    if not surfaces_file.is_file():
+        return None, False
+    return read_text(surfaces_file), bool(from_base)
 
 
 def diff_text(args: argparse.Namespace) -> str:
@@ -698,7 +706,11 @@ def command_diff(args: argparse.Namespace) -> int:
     if args.case is not None:
         return report(title, check_case(args.case), "Nenhuma recusa: o caso respeita as superfícies da ontologia.", args.summary)
     directory = args.dir
-    surfaces_text = contract_surfaces(args, directory)
+    surfaces_text, installing = contract_surfaces(args, directory)
+    if installing:
+        notice = INSTALL_NOTICE.format(path=f"{directory}/surfaces.yml")
+        print(notice)
+        append_summary(args.summary, f"### Instalação do contrato\n\n{notice}")
     if surfaces_text is None:
         install = Refusal(f"{directory}/surfaces.yml", 0, "-", "instalar o contrato", "sem surfaces.yml", INSTALL_MESSAGE.format(dir=directory))
         return report(title, [install], "", args.summary)

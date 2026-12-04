@@ -561,6 +561,39 @@ class SurfacesFromTheBase(unittest.TestCase):
             code = self.run_diff(root, base, head, "--surfaces-from-base")
         self.assertEqual(code, 0)
 
+    def diff_with_summary(self, root: Path, base: str, head: str, *extra: str) -> tuple[str, str]:
+        (root / "generated.json").write_text(oc.dump_index(INDEX), encoding="utf-8")
+        summary = root / "summary.md"
+        _, out, _ = run(["diff", "--root", str(root), "--base", base, "--head", head, "--generated-index", str(root / "generated.json"), "--summary", str(summary), *extra])
+        return out, summary.read_text(encoding="utf-8")
+
+    def test_the_installing_pull_request_is_announced_on_the_output_and_the_summary(self) -> None:
+        # #79/AC-5
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            base, head = self.repository(root, None)
+            out, summary = self.diff_with_summary(root, base, head, "--surfaces-from-base")
+        self.assertIn("instalação do contrato", out)
+        self.assertIn("instalação do contrato", summary)
+
+    def test_a_base_with_surfaces_is_judged_without_the_installation_notice(self) -> None:
+        # #79/AC-5
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            base, head = self.repository(root, SURFACES)
+            out, summary = self.diff_with_summary(root, base, head, "--surfaces-from-base")
+        self.assertNotIn("instalação do contrato", out)
+        self.assertNotIn("instalação do contrato", summary)
+
+    def test_a_push_without_surfaces_from_base_carries_no_installation_notice(self) -> None:
+        # #79/AC-5
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            base, head = self.repository(root, None)
+            out, summary = self.diff_with_summary(root, base, head)
+        self.assertNotIn("instalação do contrato", out)
+        self.assertNotIn("instalação do contrato", summary)
+
     def test_the_workflow_reads_the_surfaces_from_the_base_on_a_pull_request(self) -> None:
         self.assertIn("--surfaces-from-base", WORKFLOW)
         self.assertRegex(WORKFLOW, r"EVENT_NAME: \$\{\{ github\.event_name \}\}")
