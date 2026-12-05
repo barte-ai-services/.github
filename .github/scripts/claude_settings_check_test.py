@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -132,13 +133,20 @@ class CheckTest(unittest.TestCase):
         self.assertIn("ahrena-engineering-security@ahrena", errors[0])
         self.assertIn("disabled", errors[0])
 
+    def test_non_boolean_plugin_value_is_refused(self) -> None:
+        # #86/AC-2
+        code, errors = run("plugin-invalid-value")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("ahrena-engineering-quality@ahrena", errors[0])
+
     def test_every_case_folder_is_exercised(self) -> None:
         # #86/AC-2
         names = {path.name for path in CASES.iterdir() if path.is_dir()}
         self.assertEqual(
             names,
             {"complete-with-extras", "missing-file", "invalid-json", "no-ahrena", "no-barte",
-             "wrong-repo", "wrong-ref", "plugin-missing", "plugin-off"},
+             "wrong-repo", "wrong-ref", "plugin-missing", "plugin-off", "plugin-invalid-value"},
         )
 
 
@@ -164,7 +172,6 @@ class WorkflowTest(unittest.TestCase):
 
     def test_actions_are_pinned_by_sha(self) -> None:
         # #86/AC-3
-        import re
         for line in self.text.splitlines():
             if line.lstrip().startswith("#"):
                 continue

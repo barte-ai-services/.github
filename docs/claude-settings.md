@@ -67,7 +67,7 @@ jobs:
       contents: read
 ```
 
-O check se chama `claude-settings`. Torná-lo obrigatório no ruleset é do dono da org.
+No PR o check aparece como `claude-settings / claude-settings`. Torná-lo obrigatório no ruleset é do dono da org.
 
 ## Entradas
 
