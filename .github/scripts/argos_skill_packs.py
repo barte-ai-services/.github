@@ -170,10 +170,13 @@ def refuse_repeated(chosen: Mapping[str, object], origins: Mapping[str, str], ou
             raise SkillPackError(f"a skill {skill} vem de dois plugins: {origins.get(skill, 'outra origem')} e {plugin}")
 
 
-def collect(tarball: Path, path: str, plugin: str, out: Path, origins: dict[str, str]) -> list[str]:
-    """Copy the reviewing-* skills with a SKILL.md of one plugin into `out`; `origins` records skill -> plugin."""
+def collect(tarball: Path, path: str, plugin: str, out: Path) -> list[str]:
+    """Copy the reviewing-* skills with a SKILL.md of one plugin into `out`; `<out>.origins.json` records skill -> plugin."""
     path = validate_path(path)
+    record = out.with_name(out.name + ".origins.json")
     try:
+        origins: dict[str, str] = json.loads(record.read_text(encoding="utf-8")) if record.exists() else {}
+        out.mkdir(parents=True, exist_ok=True)
         with tarfile.open(tarball, mode="r:gz") as tar:
             skills = select(tar.getmembers(), path)
             chosen = {s: e for s, e in sorted(skills.items()) if has_skill_md(e)}
@@ -183,6 +186,7 @@ def collect(tarball: Path, path: str, plugin: str, out: Path, origins: dict[str,
             for skill, entries in chosen.items():
                 write_skill(tar, skill, entries, out)
                 origins[skill] = plugin
+        record.write_text(json.dumps(origins, sort_keys=True), encoding="utf-8")
     except (tarfile.TarError, OSError, EOFError) as error:
         raise SkillPackError(f"o tarball do plugin {plugin} não pôde ser lido ({type(error).__name__})") from error
     return list(chosen)
@@ -203,12 +207,7 @@ def run_resolve(args: argparse.Namespace, env: Mapping[str, str]) -> int:
 
 
 def run_collect(args: argparse.Namespace) -> int:
-    out = Path(args.out)
-    record = out.with_name(out.name + ".origins.json")
-    origins: dict[str, str] = json.loads(record.read_text(encoding="utf-8")) if record.exists() else {}
-    out.mkdir(parents=True, exist_ok=True)
-    copied = collect(Path(args.tarball), args.path, args.plugin, out, origins)
-    record.write_text(json.dumps(origins, sort_keys=True), encoding="utf-8")
+    copied = collect(Path(args.tarball), args.path, args.plugin, Path(args.out))
     print("\n".join(copied))
     return 0
 

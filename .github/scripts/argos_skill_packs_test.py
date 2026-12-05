@@ -204,21 +204,21 @@ class Resolve(unittest.TestCase):
 class Collect(Workdir):
     def test_only_reviewing_skills_with_skill_md_enter(self) -> None:
         """#81/AC-2, #81/AC-5: orchestrating-*, a reviewing-* without SKILL.md and another path stay out."""
-        copied = asp.collect(self.tarball(STANDARD), "review", "barte-review", self.out, {})
+        copied = asp.collect(self.tarball(STANDARD), "review", "barte-review", self.out)
         self.assertEqual(copied, ["reviewing-domain", "reviewing-scope"])
         self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["reviewing-domain", "reviewing-scope"])
         self.assertEqual((self.out / "reviewing-scope" / "references" / "x.md").read_text(), "x")
 
     def test_copied_files_are_regular(self) -> None:
         """#81/AC-5: only regular files and directories are written."""
-        asp.collect(self.tarball(STANDARD), "review", "barte-review", self.out, {})
+        asp.collect(self.tarball(STANDARD), "review", "barte-review", self.out)
         for path in self.out.rglob("*"):
             self.assertFalse(path.is_symlink())
             self.assertTrue(path.is_file() or path.is_dir())
 
     def test_tarball_without_a_top_directory_or_with_pax_header_reads(self) -> None:
         """#81/AC-2: the pax_global_header of GitHub's tarball is not a member to copy."""
-        copied = asp.collect(self.tarball(STANDARD), "review", "barte-review", self.out, {})
+        copied = asp.collect(self.tarball(STANDARD), "review", "barte-review", self.out)
         self.assertNotIn("pax_global_header", [p.name for p in self.out.iterdir()])
         self.assertTrue(copied)
 
@@ -226,25 +226,25 @@ class Collect(Workdir):
         """#81/AC-5: a symlink is refused with a message."""
         members = [*STANDARD, ("symlink", "review/skills/reviewing-scope/leak.md", "/etc/passwd")]
         with self.assertRaisesRegex(asp.SkillPackError, "symlink"):
-            asp.collect(self.tarball(members), "review", "barte-review", self.out, {})
+            asp.collect(self.tarball(members), "review", "barte-review", self.out)
 
     def test_hardlink_and_device_are_refused(self) -> None:
         """#81/AC-5: hardlink and device fail closed too."""
         for kind in ("hardlink", "device"):
             members = [*STANDARD, (kind, "review/skills/reviewing-scope/x", "review/skills/reviewing-scope/SKILL.md")]
             with self.subTest(kind=kind), self.assertRaises(asp.SkillPackError):
-                asp.collect(self.tarball(members), "review", "barte-review", self.tmp / f"o-{kind}", {})
+                asp.collect(self.tarball(members), "review", "barte-review", self.tmp / f"o-{kind}")
 
     def test_symlink_as_skill_md_is_refused(self) -> None:
         """#81/AC-5: a SKILL.md that is a link does not count as a regular file."""
         members = [("symlink", "review/skills/reviewing-x/SKILL.md", "../../../secret")]
         with self.assertRaises(asp.SkillPackError):
-            asp.collect(self.tarball(members), "review", "barte-review", self.out, {})
+            asp.collect(self.tarball(members), "review", "barte-review", self.out)
 
     def test_symlink_outside_the_selected_skills_is_ignored(self) -> None:
         """#81/AC-5: only what enters is judged; a link in orchestrating-* never reaches the pack."""
         members = [*STANDARD, ("symlink", "review/skills/orchestrating-reviews/l", "/etc/passwd")]
-        copied = asp.collect(self.tarball(members), "review", "barte-review", self.out, {})
+        copied = asp.collect(self.tarball(members), "review", "barte-review", self.out)
         self.assertEqual(copied, ["reviewing-domain", "reviewing-scope"])
 
     def test_member_with_dotdot_or_absolute_path_is_refused(self) -> None:
@@ -261,33 +261,32 @@ class Collect(Workdir):
             path = self.tmp / "evil.tar.gz"
             path.write_bytes(buffer.getvalue())
             with self.subTest(name=name), self.assertRaises(asp.SkillPackError):
-                asp.collect(path, "review", "barte-review", self.tmp / "o", {})
+                asp.collect(path, "review", "barte-review", self.tmp / "o")
             self.assertFalse((self.tmp / "x").exists())
 
     def test_plugin_without_reviewing_skills_fails_closed(self) -> None:
         """#81/AC-5: nothing to review with is an error that names the plugin."""
         members = [("file", "review/skills/orchestrating-reviews/SKILL.md", "x")]
         with self.assertRaisesRegex(asp.SkillPackError, "o plugin barte-review não traz nenhuma skill reviewing-\\* com SKILL.md"):
-            asp.collect(self.tarball(members), "review", "barte-review", self.out, {})
+            asp.collect(self.tarball(members), "review", "barte-review", self.out)
 
     def test_skill_repeated_between_plugins_is_refused(self) -> None:
         """#81/AC-5: the same skill name from two plugins names both plugins."""
-        origins: dict[str, str] = {}
-        asp.collect(self.tarball(STANDARD), "review", "first", self.out, origins)
+        asp.collect(self.tarball(STANDARD), "review", "first", self.out)
         with self.assertRaisesRegex(asp.SkillPackError, "reviewing-.*first.*second"):
-            asp.collect(self.tarball(STANDARD), "review", "second", self.out, origins)
+            asp.collect(self.tarball(STANDARD), "review", "second", self.out)
 
     def test_origins_stay_outside_the_pack(self) -> None:
-        """#81/AC-5: the mounted pack holds only skill folders; the record is the caller's dict."""
-        origins: dict[str, str] = {}
-        asp.collect(self.tarball(STANDARD), "review", "barte-review", self.out, origins)
+        """#81/AC-5: the mounted pack holds only skill folders; the record sits beside it."""
+        asp.collect(self.tarball(STANDARD), "review", "barte-review", self.out)
+        origins = json.loads((self.out.with_name(self.out.name + ".origins.json")).read_text())
         self.assertEqual(origins, {"reviewing-domain": "barte-review", "reviewing-scope": "barte-review"})
         self.assertTrue(all(p.is_dir() for p in self.out.iterdir()))
 
     def test_path_with_dotdot_is_refused_by_collect_too(self) -> None:
         """#81/AC-4: collect does not trust its caller for the path."""
         with self.assertRaises(asp.SkillPackError):
-            asp.collect(self.tarball(STANDARD), "../review", "barte-review", self.out, {})
+            asp.collect(self.tarball(STANDARD), "../review", "barte-review", self.out)
 
 
 class Cli(Workdir):
