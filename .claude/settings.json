@@ -1,0 +1,35 @@
+{
+  "extraKnownMarketplaces": {
+    "ahrena": {
+      "source": {
+        "source": "github",
+        "repo": "ahrenatechnology/ahrena-framework",
+        "ref": "main"
+      }
+    },
+    "barte": {
+      "source": {
+        "source": "github",
+        "repo": "barte-ai-services/barte-forge",
+        "ref": "main"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "ahrena-foundation@ahrena": true,
+    "ahrena-contributing@ahrena": true,
+    "ahrena-engineering-fundamentals@ahrena": true,
+    "ahrena-engineering-development@ahrena": true,
+    "ahrena-engineering-delivery@ahrena": true,
+    "ahrena-engineering-code-review@ahrena": true,
+    "ahrena-engineering-quality@ahrena": true,
+    "ahrena-engineering-security@ahrena": true,
+    "barte-ontology@barte": true,
+    "ahrena-engineering-python@ahrena": true,
+    "ahrena-engineering-frontend@ahrena": true,
+    "ahrena-engineering-backend@ahrena": true,
+    "ahrena-engineering-data@ahrena": true,
+    "ahrena-engineering-database@ahrena": true,
+    "ahrena-engineering-devops@ahrena": true
+  }
+}

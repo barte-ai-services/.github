@@ -13,3 +13,12 @@ jobs:
     uses: barte-ai-services/.github/.github/workflows/handbook-check.yml@main
     permissions:
       contents: read
+  # The minimum Claude Code set (#87). This repository calls its own workflow by path and checks it against its own
+  # commit, so a change to the script is tested before it is on main; the other repositories call
+  # barte-ai-services/.github/.github/workflows/claude-settings-check.yml@main.
+  claude-settings:
+    uses: ./.github/workflows/claude-settings-check.yml
+    with:
+      ref: ${{ github.sha }}
+    permissions:
+      contents: read
