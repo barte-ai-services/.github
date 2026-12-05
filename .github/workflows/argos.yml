@@ -133,7 +133,7 @@ name: argos
 # barte-ai-services/backstage#489), o repositório não pode ver nenhum secret de repo ou de org chamado
 # ARGOS_APP_PRIVATE_KEY, ou a garantia de «sem fallback» não vale. Sem o input, só o `argos-app-private-key` (#50)
 # é lido, o job não declara environment e roda como sempre. (#50)
-# A chave entra só nos dois passos create-github-app-token (e no booleano HAS_APP_KEY), em nenhum outro (#50)
+# A chave entra só nos quatro passos create-github-app-token (o do Argos, o do push do Erodos, packs_forge_token e packs_source_token) (e no booleano HAS_APP_KEY), em nenhum outro (#50)
 # passo nem no contêiner do Argos. (#50)
 #
 # Por que o guarda de fork importa aqui: sob pull_request_target, o workflow roda no contexto da base e (#50)

@@ -112,11 +112,11 @@ def member_parts(member: tarfile.TarInfo) -> tuple[str, ...]:
 
 def check_kind(member: tarfile.TarInfo, skill: str) -> None:
     if member.issym():
-        raise SkillPackError(f"symlink recusado em {skill}: {member.name}")
+        raise SkillPackError(f"symlink recusado em {skill}: {member.name!r}")
     if not (member.isfile() or member.isdir()):
-        raise SkillPackError(f"membro que não é arquivo nem pasta recusado em {skill}: {member.name}")
+        raise SkillPackError(f"membro que não é arquivo nem pasta recusado em {skill}: {member.name!r}")
     if member.isfile() and member.size > MAX_FILE_BYTES:
-        raise SkillPackError(f"arquivo grande demais em {skill}: {member.name}")
+        raise SkillPackError(f"arquivo grande demais em {skill}: {member.name!r}")
 
 
 def select(members: Sequence[tarfile.TarInfo], path: str) -> dict[str, list[tuple[tuple[str, ...], tarfile.TarInfo]]]:
@@ -152,13 +152,13 @@ def write_skill(tar: tarfile.TarFile, skill: str, entries: Sequence[tuple[tuple[
     for rel, member in entries:
         target = root.joinpath(*rel)
         if root != target.resolve() and root not in target.resolve().parents:
-            raise SkillPackError(f"membro fora da skill {skill}: {member.name}")
+            raise SkillPackError(f"membro fora da skill {skill}: {member.name!r}")
         if member.isdir():
             target.mkdir(parents=True, exist_ok=True)
             continue
         source = tar.extractfile(member)
         if source is None:
-            raise SkillPackError(f"membro ilegível em {skill}: {member.name}")
+            raise SkillPackError(f"membro ilegível em {skill}: {member.name!r}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(source.read())
 
@@ -228,7 +228,8 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     try:
         return run_resolve(args, env) if args.command == "resolve" else run_collect(args)
     except SkillPackError as error:
-        print(f"::error::argos skill-packs: {error}", file=sys.stderr)
+        message = " ".join(str(error).splitlines())
+        print(f"::error::argos skill-packs: {message}", file=sys.stderr)
         return 1
 
 

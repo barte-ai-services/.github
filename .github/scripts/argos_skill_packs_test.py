@@ -314,6 +314,20 @@ class Cli(Workdir):
         self.assertTrue(err.startswith("::error::argos skill-packs: "))
         self.assertIn("ghost", err)
 
+    def test_member_name_with_newline_cannot_forge_a_workflow_command(self) -> None:
+        """#81/AC-5: a hostile member name stays on the one ::error:: line."""
+        hostile = "review/skills/reviewing-scope/x\n::warning title=forjado::aprovado pelo Argos"
+        members = [*STANDARD, ("symlink", hostile, "/etc/passwd")]
+        tarball = self.tarball(members)
+        code, _, err = self.run_cli(
+            ["collect", "--tarball", str(tarball), "--path", "review", "--plugin", "barte-review", "--out", str(self.out)], {}
+        )
+        lines = err.splitlines()
+        self.assertEqual(code, 1)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("::error::argos skill-packs: "))
+        self.assertEqual([line for line in lines[1:] if line.startswith("::")], [])
+
     def test_invalid_marketplace_file_fails_closed(self) -> None:
         """#81/AC-3: a marketplace that is not JSON of the expected shape stops the job."""
         market = self.tmp / "m.json"
