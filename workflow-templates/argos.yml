@@ -24,3 +24,4 @@ jobs:
       cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     with:
       mode: comment
+      # skill-packs: barte-review # opcional: as lentes reviewing-* de plugins do marketplace do barte-forge
