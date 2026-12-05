@@ -1,0 +1,39 @@
+# The minimum Codex set of every repository of the org: the source of `.codex/config.toml` (barte-ai-services/.github#86,
+# plan #87). It is the Codex twin of agents/claude-settings.json and carries the same two marketplaces and the same
+# nine plugins. Codex reads it only in a trusted project, and `codex plugin marketplace upgrade` fetches the snapshots
+# on first use. docs/claude-settings.md explains it.
+#
+# The area plugins `barte-*@barte` go into a repository's config only when the plugin has a `.codex-plugin/plugin.json`
+# in barte-ai-services/barte-forge; the minimum below all have one.
+
+[marketplaces.ahrena]
+source_type = "git"
+source = "https://github.com/ahrenatechnology/ahrena-framework.git"
+ref = "main"
+
+[plugins."ahrena-foundation@ahrena"]
+enabled = true
+
+[plugins."ahrena-contributing@ahrena"]
+enabled = true
+
+[plugins."ahrena-engineering-fundamentals@ahrena"]
+enabled = true
+
+[plugins."ahrena-engineering-development@ahrena"]
+enabled = true
+
+[plugins."ahrena-engineering-delivery@ahrena"]
+enabled = true
+
+[plugins."ahrena-engineering-code-review@ahrena"]
+enabled = true
+
+[plugins."ahrena-engineering-quality@ahrena"]
+enabled = true
+
+[plugins."ahrena-engineering-security@ahrena"]
+enabled = true
+
+[plugins."barte-ontology@barte"]
+enabled = true

@@ -1,6 +1,8 @@
-"""The Claude Code settings check (barte-ai-services/.github#86, plan #87): the script, the cases and the workflow.
+"""The Claude Code and Codex install check (barte-ai-services/.github#86, plan #87): the script, the cases and the workflow.
 
-Offline: the cases of claude-settings-cases/ are the settings.json files the script reads.
+A case of claude-settings-cases/ is a repository root: .claude/settings.json, .codex/config.toml, CLAUDE.md, AGENTS.md.
+The script cases are offline. The directive cases run the real installer of ahrena-framework, whose path is in
+AHRENA_INSTALLER (the scripts-test job fetches it from main); without it they skip locally and fail under CI.
 
     python3 -m unittest discover -s .github/scripts -p claude_settings_check_test.py -v
 """
@@ -10,8 +12,13 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -23,6 +30,7 @@ import claude_settings_check  # noqa: E402  (after the path insert)
 
 CASES = HERE / "claude-settings-cases"
 SOURCE = REPO / "agents" / "claude-settings.json"
+CODEX_SOURCE = REPO / "agents" / "codex-config.toml"
 WORKFLOW = REPO / ".github" / "workflows" / "claude-settings-check.yml"
 
 MINIMUM = {
@@ -38,11 +46,31 @@ MINIMUM = {
 }
 
 
-def run(case: str) -> tuple[int, list[str]]:
+INSTALLER = os.environ.get("AHRENA_INSTALLER")
+
+
+def call(*args: str) -> tuple[int, str]:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        code = claude_settings_check.main(["--settings", str(CASES / case / "settings.json"), "--source", str(SOURCE)])
-    return code, [line for line in out.getvalue().splitlines() if line.startswith("::error")]
+        code = claude_settings_check.main(list(args))
+    return code, out.getvalue()
+
+
+def run(case: str) -> tuple[int, list[str]]:
+    code, text = call("--root", str(CASES / case), "--source-dir", str(REPO / "agents"))
+    return code, [line for line in text.splitlines() if line.startswith("::error")]
+
+
+def installer(*args: str) -> tuple[int, str]:
+    """The real installer of ahrena-framework, isolated from the user's own settings."""
+    if not INSTALLER:
+        if os.environ.get("CI"):
+            raise AssertionError("AHRENA_INSTALLER is not set: the job must fetch ahrena-framework main")
+        raise unittest.SkipTest("AHRENA_INSTALLER is not set")
+    with tempfile.TemporaryDirectory() as home:
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": home, "HOME": home}
+        done = subprocess.run([sys.executable, "-I", INSTALLER, *args], capture_output=True, text=True, env=env, check=False)
+    return done.returncode, done.stdout + done.stderr
 
 
 class SourceTest(unittest.TestCase):
@@ -60,12 +88,31 @@ class SourceTest(unittest.TestCase):
         )
         self.assertEqual({p for p, on in source["enabledPlugins"].items() if on}, MINIMUM)
 
-    def test_the_source_passes_its_own_check(self) -> None:
+    def test_the_codex_source_has_the_same_marketplaces_and_minimum(self) -> None:
         # #86/AC-1
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = claude_settings_check.main(["--settings", str(SOURCE), "--source", str(SOURCE)])
-        self.assertEqual(code, 0, out.getvalue())
+        codex = tomllib.loads(CODEX_SOURCE.read_text(encoding="utf-8"))
+        self.assertEqual(
+            codex["marketplaces"]["ahrena"],
+            {"source_type": "git", "source": "https://github.com/ahrenatechnology/ahrena-framework.git", "ref": "main"},
+        )
+        self.assertEqual(
+            codex["marketplaces"]["barte"],
+            {"source_type": "git", "source": "https://github.com/barte-ai-services/barte-forge.git", "ref": "main"},
+        )
+        self.assertEqual({p for p, table in codex["plugins"].items() if table["enabled"] is True}, MINIMUM)
+
+    def test_the_sources_are_a_repository_that_passes_the_check(self) -> None:
+        # #86/AC-1
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".claude").mkdir()
+            (root / ".codex").mkdir()
+            shutil.copy(SOURCE, root / ".claude" / "settings.json")
+            shutil.copy(CODEX_SOURCE, root / ".codex" / "config.toml")
+            (root / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+            (root / "AGENTS.md").write_text("# AGENTS.md\n", encoding="utf-8")
+            code, text = call("--root", str(root), "--source-dir", str(REPO / "agents"))
+        self.assertEqual(code, 0, text)
 
 
 class CheckTest(unittest.TestCase):
@@ -140,14 +187,246 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("ahrena-engineering-quality@ahrena", errors[0])
 
+    def test_no_codex_config_is_refused(self) -> None:
+        # #86/AC-2
+        code, errors = run("codex-missing")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(".codex/config.toml", errors[0])
+        self.assertIn("does not exist", errors[0])
+
+    def test_invalid_toml_is_refused(self) -> None:
+        # #86/AC-2
+        code, errors = run("codex-invalid-toml")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("not valid TOML", errors[0])
+
+    def test_codex_without_the_ahrena_marketplace_is_refused(self) -> None:
+        # #86/AC-2
+        code, errors = run("codex-no-ahrena")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("marketplace `ahrena` is missing", errors[0])
+
+    def test_codex_without_the_barte_marketplace_is_refused(self) -> None:
+        # #86/AC-2
+        code, errors = run("codex-no-barte")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("marketplace `barte` is missing", errors[0])
+
+    def test_codex_wrong_source_is_refused(self) -> None:
+        # #86/AC-2
+        code, errors = run("codex-wrong-source")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("source", errors[0])
+        self.assertIn("https://github.com/barte-ai-services/barte-forge.git", errors[0])
+
+    def test_codex_wrong_ref_is_refused(self) -> None:
+        # #86/AC-2
+        code, errors = run("codex-wrong-ref")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("ref", errors[0])
+        self.assertIn("'v1'", errors[0])
+
+    def test_codex_missing_minimum_plugin_is_refused(self) -> None:
+        # #86/AC-2
+        code, errors = run("codex-plugin-missing")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("ahrena-engineering-quality@ahrena", errors[0])
+        self.assertIn("missing", errors[0])
+
+    def test_codex_disabled_minimum_plugin_is_refused(self) -> None:
+        # #86/AC-2
+        code, errors = run("codex-plugin-off")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("ahrena-engineering-security@ahrena", errors[0])
+        self.assertIn("disabled", errors[0])
+
+    def test_codex_non_boolean_plugin_value_is_refused(self) -> None:
+        # #86/AC-2
+        code, errors = run("codex-plugin-invalid-value")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("ahrena-engineering-quality@ahrena", errors[0])
+
+    def test_no_claude_md_is_refused(self) -> None:
+        # #86/AC-2
+        code, errors = run("no-claude-md")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("CLAUDE.md does not exist", errors[0])
+
+    def test_no_agents_md_is_refused(self) -> None:
+        # #86/AC-2
+        code, errors = run("no-agents-md")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("AGENTS.md does not exist", errors[0])
+
+    def test_every_problem_is_one_error_line(self) -> None:
+        # #86/AC-2: a repository with nothing reports each of the four things.
+        with tempfile.TemporaryDirectory() as tmp:
+            code, text = call("--root", tmp, "--source-dir", str(REPO / "agents"))
+        self.assertNotEqual(code, 0)
+        errors = [line for line in text.splitlines() if line.startswith("::error")]
+        self.assertEqual(len(errors), 4, text)
+
     def test_every_case_folder_is_exercised(self) -> None:
         # #86/AC-2
         names = {path.name for path in CASES.iterdir() if path.is_dir()}
         self.assertEqual(
             names,
             {"complete-with-extras", "missing-file", "invalid-json", "no-ahrena", "no-barte",
-             "wrong-repo", "wrong-ref", "plugin-missing", "plugin-off", "plugin-invalid-value"},
+             "wrong-repo", "wrong-ref", "plugin-missing", "plugin-off", "plugin-invalid-value",
+             "codex-missing", "codex-invalid-toml", "codex-no-ahrena", "codex-no-barte", "codex-wrong-source",
+             "codex-wrong-ref", "codex-plugin-missing", "codex-plugin-off", "codex-plugin-invalid-value",
+             "no-claude-md", "no-agents-md", "directive-absent", "directive-stale"},
         )
+
+
+class DirectiveTest(unittest.TestCase):
+    """The directive is the installer's to judge: `install.py --check` of ahrena-framework main."""
+
+    def test_the_script_leaves_the_directive_to_the_installer(self) -> None:
+        # #86/AC-2
+        for case in ("directive-absent", "directive-stale"):
+            self.assertEqual(run(case), (0, []), case)
+
+    def test_absent_directive_is_refused_by_the_installer(self) -> None:
+        # #86/AC-2
+        code, text = installer("--check", str(CASES / "directive-absent"))
+        self.assertEqual(code, 1, text)
+        self.assertIn("directive ABSENT from CLAUDE.md", text)
+        self.assertIn("directive ABSENT from AGENTS.md", text)
+
+    def test_stale_directive_is_refused_by_the_installer(self) -> None:
+        # #86/AC-2
+        code, text = installer("--check", str(CASES / "directive-stale"))
+        self.assertEqual(code, 1, text)
+        self.assertIn("directive STALE in CLAUDE.md", text)
+        self.assertIn("directive STALE in AGENTS.md", text)
+
+    def test_the_complete_repository_passes_after_the_installer_writes(self) -> None:
+        # #86/AC-2: apply, then the installer, then the check: the order each repository runs.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            shutil.copytree(CASES / "directive-absent", root)
+            code, text = installer(str(root))
+            self.assertEqual(code, 0, text)
+            code, text = installer("--check", str(root))
+            self.assertEqual(code, 0, text)
+            self.assertEqual(call("--root", str(root), "--source-dir", str(REPO / "agents"))[0], 0)
+
+
+class ApplyTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+        (self.root / "AGENTS.md").write_text("# AGENTS.md\n", encoding="utf-8")
+        self.settings = self.root / ".claude" / "settings.json"
+        self.config = self.root / ".codex" / "config.toml"
+
+    def apply(self) -> tuple[int, str]:
+        return call("--apply", "--root", str(self.root), "--source-dir", str(REPO / "agents"))
+
+    def check(self) -> int:
+        return call("--root", str(self.root), "--source-dir", str(REPO / "agents"))[0]
+
+    def test_apply_writes_both_files_in_an_empty_repository_and_the_check_passes(self) -> None:
+        # #86/AC-1
+        code, text = self.apply()
+        self.assertEqual(code, 0, text)
+        self.assertTrue(self.settings.is_file())
+        self.assertTrue(self.config.is_file())
+        self.assertEqual(self.check(), 0)
+
+    def test_a_second_apply_changes_nothing(self) -> None:
+        # #86/AC-1
+        self.apply()
+        before = (self.settings.read_bytes(), self.config.read_bytes())
+        code, text = self.apply()
+        self.assertEqual(code, 0, text)
+        self.assertEqual((self.settings.read_bytes(), self.config.read_bytes()), before)
+        self.assertIn("nothing to change", text)
+
+    def test_apply_keeps_the_other_keys_and_their_order(self) -> None:
+        # #86/AC-1
+        self.settings.parent.mkdir()
+        original = {
+            "$schema": "https://json.schemastore.org/claude-code-settings.json",
+            "permissions": {"allow": ["Bash(make check)"]},
+            "extraKnownMarketplaces": {"mine": {"source": {"source": "github", "repo": "me/plugins"}}},
+            "enabledPlugins": {"mine-tools@mine": True, "ahrena-engineering-python@ahrena": True},
+        }
+        self.settings.write_text(json.dumps(original, indent=2) + "\n", encoding="utf-8")
+        self.config.parent.mkdir()
+        toml = '# mine\nmodel = "gpt-5"\n\n[mcp_servers.docs]\ncommand = "docs"\n'
+        self.config.write_text(toml, encoding="utf-8")
+        code, text = self.apply()
+        self.assertEqual(code, 0, text)
+        merged = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(list(merged), list(original))
+        self.assertEqual(merged["permissions"], original["permissions"])
+        self.assertEqual(list(merged["extraKnownMarketplaces"])[:1], ["mine"])
+        self.assertEqual(list(merged["enabledPlugins"])[:2], ["mine-tools@mine", "ahrena-engineering-python@ahrena"])
+        self.assertTrue(self.config.read_text(encoding="utf-8").startswith(toml))
+        self.assertEqual(tomllib.loads(self.config.read_text(encoding="utf-8"))["mcp_servers"]["docs"]["command"], "docs")
+        self.assertEqual(self.check(), 0)
+
+    def test_apply_never_turns_a_disabled_plugin_on(self) -> None:
+        # #86/AC-1
+        self.settings.parent.mkdir()
+        self.settings.write_text(json.dumps({"enabledPlugins": {"ahrena-engineering-security@ahrena": False}}), encoding="utf-8")
+        self.config.parent.mkdir()
+        self.config.write_text('[plugins."ahrena-engineering-quality@ahrena"]\nenabled = false\n', encoding="utf-8")
+        code, text = self.apply()
+        self.assertEqual(code, 0, text)
+        self.assertIs(json.loads(self.settings.read_text(encoding="utf-8"))["enabledPlugins"]["ahrena-engineering-security@ahrena"], False)
+        self.assertIs(tomllib.loads(self.config.read_text(encoding="utf-8"))["plugins"]["ahrena-engineering-quality@ahrena"]["enabled"], False)
+        self.assertEqual(self.check(), 1)
+
+    def test_apply_adds_the_missing_ref_to_the_ahrena_marketplace_the_installer_wrote(self) -> None:
+        # #86/AC-1: the installer declares `ahrena` without a ref; the check wants main.
+        self.settings.parent.mkdir()
+        self.settings.write_text(json.dumps({"extraKnownMarketplaces": {"ahrena": {"source": {"source": "github", "repo": "ahrenatechnology/ahrena-framework"}}}}), encoding="utf-8")
+        self.apply()
+        market = json.loads(self.settings.read_text(encoding="utf-8"))["extraKnownMarketplaces"]["ahrena"]
+        self.assertEqual(market["source"]["ref"], "main")
+
+    def test_apply_leaves_a_marketplace_that_points_elsewhere(self) -> None:
+        # #86/AC-1
+        self.settings.parent.mkdir()
+        elsewhere = {"extraKnownMarketplaces": {"barte": {"source": {"source": "github", "repo": "someone/else", "ref": "v1"}}}}
+        self.settings.write_text(json.dumps(elsewhere), encoding="utf-8")
+        self.apply()
+        market = json.loads(self.settings.read_text(encoding="utf-8"))["extraKnownMarketplaces"]["barte"]
+        self.assertEqual(market["source"], elsewhere["extraKnownMarketplaces"]["barte"]["source"])
+        self.assertEqual(self.check(), 1)
+
+    def test_apply_does_not_touch_an_invalid_file(self) -> None:
+        # #86/AC-1
+        self.settings.parent.mkdir()
+        self.settings.write_text("{not json", encoding="utf-8")
+        self.config.parent.mkdir()
+        self.config.write_text("[broken", encoding="utf-8")
+        code, text = self.apply()
+        self.assertEqual(code, 1, text)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), "{not json")
+        self.assertEqual(self.config.read_text(encoding="utf-8"), "[broken")
+
+    def test_apply_does_not_write_the_instruction_files(self) -> None:
+        # #86/AC-1: CLAUDE.md and AGENTS.md are the installer's.
+        (self.root / "CLAUDE.md").unlink()
+        self.apply()
+        self.assertFalse((self.root / "CLAUDE.md").exists())
 
 
 class WorkflowTest(unittest.TestCase):
@@ -170,6 +449,14 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("agents/claude-settings.json", self.text)
         self.assertIn("default: main", self.text)
 
+    def test_it_checks_the_directive_with_the_installer_of_ahrena_framework_main(self) -> None:
+        # #86/AC-3
+        self.assertIn("repository: ahrenatechnology/ahrena-framework", self.text)
+        self.assertIn("ref: main", self.text)
+        self.assertIn("engineering/development/skills/installing-the-agency", self.text)
+        self.assertRegex(self.text, r"python3 -I \S*install\.py --check")
+        self.assertIn("name: claude-settings", self.text)
+
     def test_actions_are_pinned_by_sha(self) -> None:
         # #86/AC-3
         for line in self.text.splitlines():
@@ -185,21 +472,30 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("claude_settings_check_test.py", text)
         self.assertIn('".github/workflows/claude-settings-check.yml"', text)
         self.assertIn('"docs/claude-settings.md"', text)
+        self.assertIn("AHRENA_INSTALLER", text)
+        self.assertIn("repository: ahrenatechnology/ahrena-framework", text)
 
 
 class RepositoryTest(unittest.TestCase):
-    def test_this_repository_carries_the_pattern_and_calls_the_check(self) -> None:
+    def test_this_repository_has_the_four_things_and_calls_the_check(self) -> None:
         # #86/AC-4
-        code = claude_settings_check.main(["--settings", str(REPO / ".claude" / "settings.json"), "--source", str(SOURCE)])
-        self.assertEqual(code, 0)
+        code, text = call("--root", str(REPO), "--source-dir", str(REPO / "agents"))
+        self.assertEqual(code, 0, text)
         ci = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("claude-settings:", ci)
         self.assertIn("claude-settings-check.yml", ci)
+
+    def test_this_repository_has_the_current_directive(self) -> None:
+        # #86/AC-4
+        code, text = installer("--check", str(REPO))
+        self.assertEqual(code, 0, text)
 
     def test_the_doc_exists(self) -> None:
         # #86/AC-1
         doc = (REPO / "docs" / "claude-settings.md").read_text(encoding="utf-8")
         self.assertIn("agents/claude-settings.json", doc)
+        self.assertIn("agents/codex-config.toml", doc)
+        self.assertIn("install.py", doc)
 
 
 if __name__ == "__main__":

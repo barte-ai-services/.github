@@ -1,16 +1,18 @@
 name: claude-settings-check
 
-# Reusable: the repository carries the minimum Claude Code set in its .claude/settings.json (#86, plan #87).
+# Reusable: the repository carries the minimum Claude Code and Codex install (#86, plan #87).
 #
-# Every repository of the org brings the Ahrena agency and the Barte Forge to Claude Code: the marketplaces `ahrena`
-# and `barte` and the plugins of the minimum set (Athena, Argos and the rest of the delivery chain). The one source is
-# agents/claude-settings.json in this repository; docs/claude-settings.md explains it.
+# Every repository of the org brings the Ahrena agency and the Barte Forge to Claude Code and to Codex: four things,
+# `.claude/settings.json` and `.codex/config.toml` with the marketplaces `ahrena` and `barte` and the plugins of the
+# minimum set, and `CLAUDE.md` and `AGENTS.md` with the Athena entry directive. The sources are agents/claude-settings.json
+# and agents/codex-config.toml in this repository; docs/claude-settings.md explains them.
 #
-# The check fails when the file is missing or is not JSON, when a marketplace is missing or points to another
-# repository or ref, or when a plugin of the minimum set is missing or disabled. Extra plugins and extra keys pass.
-# Each problem is one `::error` line. The fix is to copy the source over the missing part.
+# The check fails when a file is missing or invalid, when a marketplace is missing or points to another repository or
+# ref, when a plugin of the minimum set is missing or disabled, and when the directive is absent or stale (the
+# `install.py --check` of the installer of ahrena-framework main). Extra plugins and extra keys pass. Each problem is
+# one `::error` line. The fix is claude_settings_check.py --apply, then the installer.
 #
-# The script and the source come from this repository's `ref` (main by default), by a second checkout, so a fix
+# The script and the sources come from this repository's `ref` (main by default), by a second checkout, so a fix
 # to the minimum set reaches every caller without a pin to move. This repository's own ci.yml passes its own commit as
 # `ref`, to check a change to the script before it is on main.
 #
@@ -24,7 +26,7 @@ on:
   workflow_call:
     inputs:
       settings:
-        description: "The settings file of the caller."
+        description: "The Claude settings file of the caller."
         type: string
         default: .claude/settings.json
       ref:
@@ -43,13 +45,12 @@ jobs:
     permissions:
       contents: read
     steps:
+      # The whole caller: the installer reads the marker files at its root to know the languages.
       - name: Checkout the caller
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          sparse-checkout: ${{ inputs.settings }}
-          sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Checkout the script and the source
+      - name: Checkout the script and the sources
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: barte-ai-services/.github
@@ -58,13 +59,27 @@ jobs:
           sparse-checkout: |
             .github/scripts/claude_settings_check.py
             agents/claude-settings.json
+            agents/codex-config.toml
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: The settings carry the minimum set
+      - name: Checkout the installer of the agency
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ahrenatechnology/ahrena-framework
+          ref: main
+          path: .ahrena-framework
+          sparse-checkout: engineering/development/skills/installing-the-agency
+          sparse-checkout-cone-mode: true
+          persist-credentials: false
+      - name: The settings, the config and the instruction files carry the minimum set
         env:
           SETTINGS: ${{ inputs.settings }}
         run: |
           set -euo pipefail
           python3 .claude-settings-check/.github/scripts/claude_settings_check.py \
             --settings "$SETTINGS" \
-            --source .claude-settings-check/agents/claude-settings.json
+            --source-dir .claude-settings-check/agents
+      - name: The Athena directive is current
+        run: |
+          set -euo pipefail
+          python3 -I .ahrena-framework/engineering/development/skills/installing-the-agency/scripts/install.py --check .

@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
-"""Checks that a repository's .claude/settings.json carries the minimum Claude Code set
+"""Checks, and applies, the minimum Claude Code and Codex install of a repository
 (barte-ai-services/.github#86, plan #87).
 
-Stdlib only: claude-settings-check.yml runs this script against agents/claude-settings.json, the one source.
+Stdlib only (Python 3.11+ for tomllib). A repository carries four things, one set for each of the two tools:
 
-    claude_settings_check.py --settings .claude/settings.json --source agents/claude-settings.json
+  1. `.claude/settings.json`  both marketplaces and the minimum plugins (source: agents/claude-settings.json)
+  2. `.codex/config.toml`     the same (source: agents/codex-config.toml)
+  3. `CLAUDE.md`              exists; the Athena directive in it is the Ahrena installer's to judge
+  4. `AGENTS.md`              the same
 
-The settings must declare every marketplace of the source with the same source, repo and ref, and enable every plugin
-the source enables. Extra plugins and extra keys (permissions, $schema) pass. One `::error` line per problem.
+    claude_settings_check.py [--root .] [--source-dir agents]            check, one `::error` line per problem
+    claude_settings_check.py --apply [--root .] [--source-dir agents]    add what is missing, then run the installer
 
-Exit codes: 0 conforms, 1 a refusal, 2 a bad source.
+A marketplace of the source must be declared with the same source, repo and ref, and every plugin the source enables
+must be enabled. Extra plugins, extra tables and extra keys pass. `--apply` is idempotent and add-only: it never
+flips a disabled plugin, never rewrites an entry that exists (but for a missing `ref` on the same Claude repository),
+keeps every other key and its order, and appends the missing Codex tables as text after the existing ones. It does
+not write CLAUDE.md or AGENTS.md: the Ahrena installer (installing-the-agency/scripts/install.py) does, after it.
+
+Exit codes: 0 conforms (or applied), 1 a refusal, 2 a bad source.
 """
 
 from __future__ import annotations
@@ -17,83 +26,241 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-# reason: JSON read from the caller's files, untyped by design (#87)
-Json = dict[str, Any]
+# reason: JSON and TOML read from the caller's files, untyped by design (#87)
+Doc = dict[str, Any]
 
-MARKETPLACE_FIELDS = ("source", "repo", "ref")
+CLAUDE_SOURCE = "claude-settings.json"
+CODEX_SOURCE = "codex-config.toml"
+CODEX_CONFIG = Path(".codex") / "config.toml"
+INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")
+CLAUDE_MARKET_FIELDS = ("source", "repo", "ref")
+CODEX_MARKET_FIELDS = ("source_type", "source", "ref")
 
 
-def error(settings: str, message: str) -> str:
-    return f"::error file={settings}::{message}"
+def error(file: str, message: str) -> str:
+    return f"::error file={file}::{message}"
 
 
-def read_object(path: Path) -> Json:
+def section(document: Doc, key: str) -> Doc:
+    value = document.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def read_json(path: Path) -> Doc:
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise ValueError("the top level is not an object")
     return value
 
 
-def section(document: Json, key: str) -> Json:
-    value = document.get(key)
-    return value if isinstance(value, dict) else {}
+def read_toml(path: Path) -> Doc:
+    return tomllib.loads(path.read_text(encoding="utf-8"))
 
 
-def problems(settings_name: str, settings: Json, source: Json) -> list[str]:
+def minimum(source: Doc, plugins: Doc, flag: str) -> list[str]:
+    """The plugin ids the source switches on."""
+    return [name for name, value in plugins.items() if (value if flag == "" else section({"v": value}, "v").get(flag)) is True]
+
+
+def claude_problems(name: str, settings: Doc, source: Doc) -> list[str]:
     found: list[str] = []
     markets = section(settings, "extraKnownMarketplaces")
-    for name, wanted in section(source, "extraKnownMarketplaces").items():
-        have = markets.get(name)
+    for market, wanted in section(source, "extraKnownMarketplaces").items():
+        have = markets.get(market)
         if not isinstance(have, dict):
-            found.append(error(settings_name, f"marketplace `{name}` is missing from extraKnownMarketplaces; copy it from agents/claude-settings.json."))
+            found.append(error(name, f"marketplace `{market}` is missing from extraKnownMarketplaces; run claude_settings_check.py --apply."))
             continue
         have_source = section(have, "source")
-        for field in MARKETPLACE_FIELDS:
+        for field in CLAUDE_MARKET_FIELDS:
             expected = section(wanted, "source").get(field)
             if have_source.get(field) != expected:
-                found.append(error(settings_name, f"marketplace `{name}`: source.{field} is {have_source.get(field)!r}, expected {expected!r}."))
+                found.append(error(name, f"marketplace `{market}`: source.{field} is {have_source.get(field)!r}, expected {expected!r}."))
     enabled = section(settings, "enabledPlugins")
-    for plugin, on in section(source, "enabledPlugins").items():
-        if not on:
-            continue
+    for plugin in minimum(source, section(source, "enabledPlugins"), ""):
         if plugin not in enabled:
-            found.append(error(settings_name, f"plugin `{plugin}` is missing from enabledPlugins."))
+            found.append(error(name, f"plugin `{plugin}` is missing from enabledPlugins."))
         elif enabled[plugin] is not True:
-            found.append(error(settings_name, f"plugin `{plugin}` is disabled in enabledPlugins; the minimum set must be true."))
+            found.append(error(name, f"plugin `{plugin}` is disabled in enabledPlugins; the minimum set must be true."))
     return found
+
+
+def codex_problems(name: str, config: Doc, source: Doc) -> list[str]:
+    found: list[str] = []
+    markets = section(config, "marketplaces")
+    for market, wanted in section(source, "marketplaces").items():
+        have = markets.get(market)
+        if not isinstance(have, dict):
+            found.append(error(name, f"marketplace `{market}` is missing from [marketplaces]; run claude_settings_check.py --apply."))
+            continue
+        for field in CODEX_MARKET_FIELDS:
+            if have.get(field) != wanted.get(field):
+                found.append(error(name, f"marketplace `{market}`: {field} is {have.get(field)!r}, expected {wanted.get(field)!r}."))
+    plugins = section(config, "plugins")
+    for plugin in minimum(source, section(source, "plugins"), "enabled"):
+        table = plugins.get(plugin)
+        if not isinstance(table, dict):
+            found.append(error(name, f"plugin `{plugin}` is missing from [plugins]."))
+        elif table.get("enabled") is not True:
+            found.append(error(name, f"plugin `{plugin}` is disabled in [plugins]; the minimum set must be enabled = true."))
+    return found
+
+
+def check(root: Path, settings_rel: str, claude_source: Doc, codex_source: Doc) -> list[str]:
+    found: list[str] = []
+    settings = root / settings_rel
+    if not settings.is_file():
+        found.append(error(settings_rel, f"{settings_rel} does not exist. Run claude_settings_check.py --apply (agents/claude-settings.json of barte-ai-services/.github is the source)."))
+    else:
+        try:
+            found += claude_problems(settings_rel, read_json(settings), claude_source)
+        except (OSError, ValueError) as exc:
+            found.append(error(settings_rel, f"{settings_rel} is not valid JSON: {exc}"))
+    config = root / CODEX_CONFIG
+    shown = CODEX_CONFIG.as_posix()
+    if not config.is_file():
+        found.append(error(shown, f"{shown} does not exist. Run claude_settings_check.py --apply (agents/codex-config.toml of barte-ai-services/.github is the source)."))
+    else:
+        try:
+            found += codex_problems(shown, read_toml(config), codex_source)
+        except (OSError, ValueError) as exc:
+            found.append(error(shown, f"{shown} is not valid TOML: {exc}"))
+    for filename in INSTRUCTION_FILES:
+        if not (root / filename).is_file():
+            found.append(error(filename, f"{filename} does not exist. Run the Ahrena installer (installing-the-agency/scripts/install.py) to write it with the Athena directive."))
+    return found
+
+
+def merge_claude(settings: Doc, source: Doc) -> tuple[Doc, list[str]]:
+    """The settings with what is missing added, and what was done or left."""
+    merged = json.loads(json.dumps(settings))
+    notes: list[str] = []
+    markets = merged.setdefault("extraKnownMarketplaces", {})
+    if not isinstance(markets, dict):
+        raise ValueError("extraKnownMarketplaces is not an object")
+    for market, wanted in section(source, "extraKnownMarketplaces").items():
+        have = markets.get(market)
+        if market not in markets:
+            markets[market] = json.loads(json.dumps(wanted))
+            notes.append(f"added marketplace {market}")
+            continue
+        have_source = section(have, "source") if isinstance(have, dict) else {}
+        wanted_source = section(wanted, "source")
+        same = all(have_source.get(f) == wanted_source.get(f) for f in ("source", "repo"))
+        if same and "ref" not in have_source:
+            have_source["ref"] = wanted_source["ref"]
+            notes.append(f"added ref {wanted_source['ref']} to marketplace {market}")
+        elif any(have_source.get(f) != wanted_source.get(f) for f in CLAUDE_MARKET_FIELDS):
+            notes.append(f"marketplace {market} is declared differently; left as is")
+    enabled = merged.setdefault("enabledPlugins", {})
+    if not isinstance(enabled, dict):
+        raise ValueError("enabledPlugins is not an object")
+    for plugin in minimum(source, section(source, "enabledPlugins"), ""):
+        if plugin not in enabled:
+            enabled[plugin] = True
+            notes.append(f"enabled {plugin}")
+        elif enabled[plugin] is not True:
+            notes.append(f"{plugin} is not enabled; left as is")
+    return merged, notes
+
+
+def toml_table(header: str, values: Doc) -> str:
+    lines = [f"[{header}]"] + [f"{key} = {json.dumps(value) if isinstance(value, str) else str(value).lower()}" for key, value in values.items()]
+    return "\n".join(lines) + "\n"
+
+
+def merge_codex(text: str, source: Doc) -> tuple[str, list[str]]:
+    """The config text with the missing tables appended after the existing ones. Nothing existing is rewritten."""
+    config = tomllib.loads(text)
+    notes: list[str] = []
+    additions: list[str] = []
+    markets = section(config, "marketplaces")
+    for market, wanted in section(source, "marketplaces").items():
+        if market not in markets:
+            additions.append(toml_table(f"marketplaces.{market}", wanted))
+            notes.append(f"added marketplace {market}")
+        elif any(section(markets, market).get(f) != wanted.get(f) for f in CODEX_MARKET_FIELDS):
+            notes.append(f"marketplace {market} is declared differently; left as is")
+    plugins = section(config, "plugins")
+    for plugin in minimum(source, section(source, "plugins"), "enabled"):
+        if plugin not in plugins:
+            additions.append(toml_table(f'plugins."{plugin}"', {"enabled": True}))
+            notes.append(f"enabled {plugin}")
+        elif section(plugins, plugin).get("enabled") is not True:
+            notes.append(f"{plugin} is not enabled; left as is")
+    if not additions:
+        return text, notes
+    lead = "" if not text.strip() else ("\n" if text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n"))
+    merged = text + lead + "\n".join(additions)
+    tomllib.loads(merged)  # never hand back text the parser rejects
+    return merged, notes
+
+
+def apply(root: Path, settings_rel: str, claude_source: Doc, codex_source_text: str) -> int:
+    settings = root / settings_rel
+    config = root / CODEX_CONFIG
+    shown = CODEX_CONFIG.as_posix()
+    changed = False
+    try:
+        current = read_json(settings) if settings.is_file() else {}
+    except (OSError, ValueError) as exc:
+        print(error(settings_rel, f"{settings_rel} is not valid JSON, left untouched: {exc}"))
+        return 1
+    try:
+        text = config.read_text(encoding="utf-8") if config.is_file() else ""
+        merged_text, codex_notes = merge_codex(text, tomllib.loads(codex_source_text))
+    except (OSError, ValueError) as exc:
+        print(error(shown, f"{shown} is not valid TOML, left untouched: {exc}"))
+        return 1
+    try:
+        merged, notes = merge_claude(current, claude_source)
+    except ValueError as exc:
+        print(error(settings_rel, f"{settings_rel}: {exc}, left untouched."))
+        return 1
+    rendered = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
+    if not settings.is_file() or merged != current:
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(rendered, encoding="utf-8")
+        changed = True
+    if merged_text != text or not config.is_file():
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(merged_text, encoding="utf-8")
+        changed = True
+    for note in notes:
+        print(f"{settings_rel}: {note}")
+    for note in codex_notes:
+        print(f"{shown}: {note}")
+    print("applied; now run the Ahrena installer for CLAUDE.md and AGENTS.md" if changed else "nothing to change")
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--settings", required=True, type=Path)
-    parser.add_argument("--source", required=True, type=Path)
+    parser.add_argument("--root", type=Path, default=Path("."), help="the repository root")
+    parser.add_argument("--source-dir", type=Path, default=Path("agents"), help="the folder with claude-settings.json and codex-config.toml")
+    parser.add_argument("--settings", default=".claude/settings.json", help="the Claude settings file, relative to the root")
+    parser.add_argument("--apply", action="store_true", help="add what is missing instead of reporting it")
     args = parser.parse_args(argv)
 
     try:
-        source = read_object(args.source)
+        claude_source = read_json(args.source_dir / CLAUDE_SOURCE)
+        codex_text = (args.source_dir / CODEX_SOURCE).read_text(encoding="utf-8")
+        codex_source = tomllib.loads(codex_text)
     except (OSError, ValueError) as exc:
-        print(f"::error file={args.source}::the source is unreadable: {exc}", file=sys.stderr)
+        print(f"::error file={args.source_dir}::the source is unreadable: {exc}", file=sys.stderr)
         return 2
 
-    name = str(args.settings)
-    if not args.settings.is_file():
-        print(error(name, f"{name} does not exist. Copy agents/claude-settings.json from barte-ai-services/.github into it."))
-        return 1
-    try:
-        settings = read_object(args.settings)
-    except (OSError, ValueError) as exc:
-        print(error(name, f"{name} is not valid JSON: {exc}"))
-        return 1
-
-    found = problems(name, settings, source)
+    if args.apply:
+        return apply(args.root, args.settings, claude_source, codex_text)
+    found = check(args.root, args.settings, claude_source, codex_source)
     for line in found:
         print(line)
     if not found:
-        print(f"{name} carries the minimum Claude Code set.")
+        print("The repository carries the minimum Claude Code and Codex set.")
     return 1 if found else 0
 
 
