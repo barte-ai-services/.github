@@ -7,7 +7,8 @@ name: scripts-test
 #   - ontology-check.yml, platform-ontology#69: the script and the workflow's contract, offline, against a fake reader;
 #   - agents-block-check.yml and agents-sync.yml, #77: the managed blocks of AGENTS.md and the contract of the two workflows;
 #   - ontology-conformance.yml, #80: the script, the cases and the workflow's contract, offline;
-#   - argos.yml, #81: the script of the skill packs (the marketplace, the tarball, the lenses) and the workflow's contract, offline.
+#   - argos.yml, #81: the script of the skill packs (the marketplace, the tarball, the lenses) and the workflow's contract, offline;
+#   - claude-settings-check.yml, #87: the script, the cases and the workflow's contract, offline.
 on:
   pull_request:
     paths:
@@ -17,11 +18,15 @@ on:
       - ".github/workflows/agents-sync.yml"
       - ".github/workflows/argos.yml"
       - ".github/workflows/auto-merge.yml"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/claude-settings-check.yml"
       - ".github/workflows/dependency-audit.yml"
       - ".github/workflows/ontology-check.yml"
       - ".github/workflows/ontology-conformance.yml"
       - ".github/workflows/scripts-test.yml"
+      - ".claude/settings.json"
       - "docs/agents-blocks.md"
+      - "docs/claude-settings.md"
       - "docs/dependency-audit.md"
       - "docs/ontology-check.md"
       - "docs/ontology-conformance.md"
@@ -96,3 +101,14 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s .github/scripts -p argos_skill_packs_test.py -v
+
+  claude-settings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/scripts -p claude_settings_check_test.py -v

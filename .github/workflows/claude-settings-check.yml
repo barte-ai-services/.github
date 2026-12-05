@@ -1,0 +1,70 @@
+name: claude-settings-check
+
+# Reusable: the repository carries the minimum Claude Code set in its .claude/settings.json (#86, plan #87).
+#
+# Every repository of the org brings the Ahrena agency and the Barte Forge to Claude Code: the marketplaces `ahrena`
+# and `barte` and the plugins of the minimum set (Athena, Argos and the rest of the delivery chain). The one source is
+# agents/claude-settings.json in this repository; docs/claude-settings.md explains it.
+#
+# The check fails when the file is missing or is not JSON, when a marketplace is missing or points to another
+# repository or ref, or when a plugin of the minimum set is missing or disabled. Extra plugins and extra keys pass.
+# Each problem is one `::error` line. The fix is to copy the source over the missing part.
+#
+# The script and the source come from this repository's `ref` (main by default), by a second checkout, so a fix
+# to the minimum set reaches every caller without a pin to move. This repository's own ci.yml passes its own commit as
+# `ref`, to check a change to the script before it is on main.
+#
+# Ativação no repo chamador (.github/workflows/ci.yml, as a job):
+#   claude-settings:
+#     uses: barte-ai-services/.github/.github/workflows/claude-settings-check.yml@main
+#     permissions:
+#       contents: read
+
+on:
+  workflow_call:
+    inputs:
+      settings:
+        description: "The settings file of the caller."
+        type: string
+        default: .claude/settings.json
+      ref:
+        description: "The ref of barte-ai-services/.github that holds the script and the source."
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  claude-settings:
+    name: claude-settings
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the caller
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: ${{ inputs.settings }}
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Checkout the script and the source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: barte-ai-services/.github
+          ref: ${{ inputs.ref }}
+          path: .claude-settings-check
+          sparse-checkout: |
+            .github/scripts/claude_settings_check.py
+            agents/claude-settings.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: The settings carry the minimum set
+        env:
+          SETTINGS: ${{ inputs.settings }}
+        run: |
+          set -euo pipefail
+          python3 .claude-settings-check/.github/scripts/claude_settings_check.py \
+            --settings "$SETTINGS" \
+            --source .claude-settings-check/agents/claude-settings.json
