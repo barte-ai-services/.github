@@ -340,7 +340,7 @@ class Cli(Workdir):
         self.assertIn("two", err)
 
 
-# --- The workflow's contract, read as text ----------------------------------------------------------------
+# --- The workflow's contract (#81), read as text ----------------------------------------------------------------
 
 STEP_START = re.compile(r"^      - ", re.M)
 
@@ -382,7 +382,7 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("description:", block)
 
     def test_there_are_six_new_steps_and_all_need_the_input(self) -> None:
-        """#81/AC-1: every new step is conditioned on inputs.skill-packs != ''."""
+        """#81/AC-1: every new step needs the input and is skipped when the opinion is inherited."""
         steps = pack_steps()
         self.assertEqual(len(steps), 6)
         for step in steps:
@@ -390,6 +390,7 @@ class WorkflowContract(unittest.TestCase):
                 condition = re.search(r"^        if: (.*)$", step, re.M)
                 self.assertIsNotNone(condition)
                 self.assertIn("inputs.skill-packs != ''", condition.group(1))  # type: ignore[union-attr]
+                self.assertIn("steps.inherit.outputs.inherited != 'true'", condition.group(1))  # type: ignore[union-attr]
 
     def test_new_steps_come_before_the_argos_reads_the_pr(self) -> None:
         """#81/AC-2: the lenses exist before the container starts."""

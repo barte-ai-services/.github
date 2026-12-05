@@ -47,8 +47,10 @@ name: argos
 #     /github/skill-packs, só leitura, com `--skill-packs`;
 #   - os dois tokens de leitura (a forge, depois as fontes) são do app do Argos, com contents: read nos
 #     repositórios necessários, e não entram no passo do Argos nem no contêiner. Sem o app, o job falha;
-#   - nada do head do PR decide as lentes: o script que as escolhe é baixado do commit deste reusable
-#     (job.workflow_sha) para o $RUNNER_TEMP, e o checkout do PR não é lido por ele.
+#   - a lista de plugins vem do input do caller (num `on: pull_request` o workflow do caller é lido do PR, então
+#     um PR pode mudar o input, o que o desenho aceita). O script que escolhe as lentes e o conteúdo delas não
+#     vêm do head do PR: o script é baixado do commit deste reusable (job.workflow_sha) para o $RUNNER_TEMP, e o
+#     conteúdo vem da main da forge e das fontes, num commit fixado. Parecer herdado pula esses passos.
 #
 # Quem decide o merge é o parecer do Argos, e não o Decisor (decisão do Fernando de 12/11/2026, em
 # barte-ai-services/.github#45):
@@ -482,14 +484,14 @@ jobs:
       # lentes vem do commit deste reusable, e não do checkout acima, que é o head do PR.
       - name: as lentes extras pedem o app do Argos
         id: packs_guard
-        if: inputs.skill-packs != '' && (vars.ARGOS_APP_ID == '' || env.HAS_APP_KEY != 'true')
+        if: inputs.skill-packs != '' && steps.inherit.outputs.inherited != 'true' && (vars.ARGOS_APP_ID == '' || env.HAS_APP_KEY != 'true')
         run: |
           echo "::error::skill-packs pede o app do Argos: a variable ARGOS_APP_ID e a chave do app precisam existir neste repositório. Sem elas, deixe o input vazio."
           exit 1
 
       - name: o script das lentes, do commit deste reusable
         id: packs_script
-        if: inputs.skill-packs != ''
+        if: inputs.skill-packs != '' && steps.inherit.outputs.inherited != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           WORKFLOW_SHA: ${{ job.workflow_sha }}
@@ -506,7 +508,7 @@ jobs:
 
       - name: o token de leitura da forge
         id: packs_forge_token
-        if: inputs.skill-packs != ''
+        if: inputs.skill-packs != '' && steps.inherit.outputs.inherited != 'true'
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           app-id: ${{ vars.ARGOS_APP_ID }}
@@ -517,7 +519,7 @@ jobs:
 
       - name: as fontes dos plugins pedidos, pelo marketplace da forge
         id: packs_resolve
-        if: inputs.skill-packs != ''
+        if: inputs.skill-packs != '' && steps.inherit.outputs.inherited != 'true'
         env:
           GH_TOKEN: ${{ steps.packs_forge_token.outputs.token }}
           OWNER: ${{ github.repository_owner }}
@@ -548,7 +550,7 @@ jobs:
 
       - name: o token de leitura das fontes
         id: packs_source_token
-        if: inputs.skill-packs != ''
+        if: inputs.skill-packs != '' && steps.inherit.outputs.inherited != 'true'
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           app-id: ${{ vars.ARGOS_APP_ID }}
@@ -559,7 +561,7 @@ jobs:
 
       - name: as lentes reviewing-*, de cada fonte num commit fixado
         id: packs_collect
-        if: inputs.skill-packs != ''
+        if: inputs.skill-packs != '' && steps.inherit.outputs.inherited != 'true'
         env:
           GH_TOKEN: ${{ steps.packs_source_token.outputs.token }}
           OWNER: ${{ github.repository_owner }}

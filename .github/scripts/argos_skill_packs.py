@@ -163,6 +163,13 @@ def write_skill(tar: tarfile.TarFile, skill: str, entries: Sequence[tuple[tuple[
         target.write_bytes(source.read())
 
 
+def refuse_repeated(chosen: Mapping[str, object], origins: Mapping[str, str], out: Path, plugin: str) -> None:
+    """Fail when a chosen skill already came from another plugin."""
+    for skill in chosen:
+        if skill in origins or (out / skill).exists():
+            raise SkillPackError(f"a skill {skill} vem de dois plugins: {origins.get(skill, 'outra origem')} e {plugin}")
+
+
 def collect(tarball: Path, path: str, plugin: str, out: Path, origins: dict[str, str]) -> list[str]:
     """Copy the reviewing-* skills with a SKILL.md of one plugin into `out`; `origins` records skill -> plugin."""
     path = validate_path(path)
@@ -172,11 +179,7 @@ def collect(tarball: Path, path: str, plugin: str, out: Path, origins: dict[str,
             chosen = {s: e for s, e in sorted(skills.items()) if has_skill_md(e)}
             if not chosen:
                 raise SkillPackError(f"o plugin {plugin} não traz nenhuma skill reviewing-* com SKILL.md")
-            for skill in chosen:
-                if skill in origins or (out / skill).exists():
-                    raise SkillPackError(
-                        f"a skill {skill} vem de dois plugins: {origins.get(skill, 'outra origem')} e {plugin}"
-                    )
+            refuse_repeated(chosen, origins, out, plugin)
             for skill, entries in chosen.items():
                 write_skill(tar, skill, entries, out)
                 origins[skill] = plugin
