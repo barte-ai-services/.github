@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""Opens the pull request that bumps a component's platform-ontology pin (barte-ai-services/.github#89, plan #91).
+
+Stdlib only: ontology-pin-bump.yml runs this script, and ontology_conformance.py (same folder) generates the index.
+
+    ontology_pin_bump.py rewrite --root DIR [--path .ontology] [--exclude GLOBS] [--github-output FILE]
+                                       the latest published version of the image against the pin: equal, nothing changes;
+                                       behind, the pin is rewritten in every tracked file (REGISTRY_TOKEN in the environment)
+    ontology_pin_bump.py open-pr --root DIR --repository OWNER/NAME [--path .ontology]
+                                       commits the working tree as the app, force-pushes the fixed branch and opens or
+                                       updates the one pull request (GH_TOKEN and APP_SLUG in the environment)
+
+The registry token and the app token travel in the environment, never in argv. The app token reaches git through
+GIT_CONFIG_* variables and goes only to the forge.
+
+Exit codes: 0 done (or up to date), 1 a refusal (the pin is in a workflow file), 2 usage or a bad input.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import fnmatch
+import json
+import os
+import posixpath
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import ontology_conformance as oc
+
+# reason: JSON from the forge, untyped by design (#91)
+Json = dict[str, Any]
+# reason: the opener is urllib's `urlopen` or a test fake; both are called with a Request and return a context manager (#91)
+Opener = Callable[[Any], Any]
+
+BRANCH = "ci/ontology-pin-bump"
+ISSUE = "barte-ai-services/.github#89"
+WORKFLOWS_DIR = ".github/workflows/"
+MANIFEST_ACCEPT = ", ".join(
+    [
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    ]
+)
+DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
+API = "https://api.github.com"
+
+
+class GitFailure(oc.InputError):
+    """A git command that exited non-zero."""
+
+
+class Refusal(Exception):
+    """The bump cannot be done as is: exit 1. `files` are the offenders."""
+
+    def __init__(self, message: str, files: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.files = list(files)
+
+
+@dataclass(frozen=True)
+class Latest:
+    version: str
+    digest: str
+
+    def image(self, ref: oc.ImageRef) -> str:
+        return f"{ref.registry}/{ref.repository}:{self.version}@{self.digest}"
+
+
+@dataclass(frozen=True)
+class Bump:
+    """The result of `rewrite`: nothing to do (`new_image` is None), or the files it changed."""
+
+    old_image: str
+    new_image: str | None
+    version: str
+    changed: tuple[str, ...] = ()
+
+
+# --- the registry -------------------------------------------------------------------------------------------------
+
+
+def bearer_token(ref: oc.ImageRef, token: str, user: str, opener: Opener) -> str:
+    scope = urllib.parse.quote(f"repository:{ref.repository}:pull", safe=":/")
+    basic = base64.b64encode(f"{user}:{token}".encode()).decode()
+    with opener(oc.authorized(f"https://{oc.REGISTRY}/token?service={oc.REGISTRY}&scope={scope}", f"Basic {basic}")) as response:
+        bearer = json.loads(response.read())["token"]
+    if not isinstance(bearer, str):
+        raise TypeError("token")
+    return bearer
+
+
+def fetch_digest(ref: oc.ImageRef, tag: str, token: str, user: str, opener: Opener) -> str:
+    """The `Docker-Content-Digest` of the tag's manifest: the multi-arch index when there is one."""
+    try:
+        bearer = bearer_token(ref, token, user, opener)
+        request = oc.authorized(f"https://{oc.REGISTRY}/v2/{ref.repository}/manifests/{tag}", f"Bearer {bearer}")
+        request.method = "HEAD"
+        request.add_header("Accept", MANIFEST_ACCEPT)
+        with opener(request) as response:
+            digest = response.headers.get("Docker-Content-Digest", "")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        cause = error.code if isinstance(error, urllib.error.HTTPError) else type(error).__name__
+        raise oc.InputError("não consegui ler o digest da tag no ghcr.io", f"{ref.repository}:{tag} ({cause})") from None
+    if not DIGEST_PATTERN.fullmatch(digest):
+        raise oc.InputError("o registro não devolveu um Docker-Content-Digest válido", digest)
+    return digest
+
+
+def resolve_latest(ref: oc.ImageRef, token: str, user: str, opener: Opener) -> Latest:
+    """The highest semver tag of the image and its digest."""
+    tags = oc.fetch_tags(ref, token, user, opener)
+    latest = oc.latest_version(tags)
+    if latest is None:
+        raise oc.InputError("a imagem não tem nenhuma tag semver publicada", len(tags))
+    tag = next(tag for tag in tags if oc.semver(tag) == latest)
+    return Latest(tag, fetch_digest(ref, tag, token, user, opener))
+
+
+# --- the rewrite --------------------------------------------------------------------------------------------------
+
+
+def tracked_files(root: Path) -> list[str]:
+    out = subprocess.run(["git", "ls-files", "-z", "--stage"], cwd=root, capture_output=True, check=True).stdout
+    files = []
+    for entry in out.split(b"\0"):
+        meta, _, name = entry.partition(b"\t")
+        if not name or meta.split()[0] in (b"160000", b"120000"):  # submodules and symlinks hold no text of ours
+            continue
+        files.append(name.decode("utf-8", "surrogateescape"))
+    return files
+
+
+def excluded(name: str, patterns: Sequence[str]) -> bool:
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+
+
+def split_globs(text: str) -> list[str]:
+    return text.split()
+
+
+def read_text(path: Path) -> str | None:
+    try:
+        with path.open(encoding="utf-8", newline="") as handle:
+            return handle.read()
+    except (UnicodeDecodeError, OSError):
+        return None
+
+
+def scope(root: Path, contract: str, patterns: Sequence[str]) -> list[str]:
+    """The tracked files the rewrite may touch: not the contract's index.json and not the `exclude` globs."""
+    index = f"{contract.strip('/')}/index.json"
+    return [name for name in tracked_files(root) if name != index and not excluded(name, patterns)]
+
+
+def rewrite(root: Path, contract: str, patterns: Sequence[str], old: oc.ImageRef, latest: Latest) -> list[str]:
+    """Replace the whole old reference, then the old digest left over, in every file of the scope. Returns the files changed."""
+    old_digest = old.digest
+    old_hex = old_digest.removeprefix("sha256:")
+    files = scope(root, contract, patterns)
+    texts = {name: read_text(root / name) for name in files}
+    blocked = [name for name, text in texts.items() if name.startswith(WORKFLOWS_DIR) and text is not None and old_hex in text]
+    if blocked:
+        raise Refusal(
+            "o digest antigo está em arquivo de .github/workflows/, e o app que abre o PR não tem a permissão `workflows`. "
+            "Faça o arquivo ler a imagem do version.yml e rode o bump de novo",
+            blocked,
+        )
+    new = latest.image(old)
+    old_full = f"{old.registry}/{old.repository}:{old.tag}@{old_digest}"
+    image_name = old.repository.rsplit("/", 1)[-1]
+    old_bare = f"{image_name}:{old.tag}@{old_digest}"
+    new_bare = f"{image_name}:{latest.version}@{latest.digest}"
+    changed: list[str] = []
+    for name, text in texts.items():
+        if text is None or old_hex not in text:
+            continue
+        updated = text.replace(old_full, new).replace(old_bare, new_bare).replace(old_digest, latest.digest)
+        if updated != text:
+            with (root / name).open("w", encoding="utf-8", newline="") as handle:
+                handle.write(updated)
+            changed.append(name)
+    return changed
+
+
+def write_pin(root: Path, contract: str, old_image: str, new_image: str) -> None:
+    """The image of version.yml is rewritten by `image:` even when no other file carries the reference."""
+    name = f"{contract.strip('/')}/version.yml"
+    text = read_text(root / name) or ""
+    if old_image not in text:
+        raise oc.InputError("o version.yml não tem a imagem do pin como texto, e o bump não sabe trocá-la", name)
+    with (root / name).open("w", encoding="utf-8", newline="") as handle:
+        handle.write(text.replace(old_image, new_image))
+
+
+def bump(root: Path, contract: str, patterns: Sequence[str], token: str, user: str, opener: Opener) -> Bump:
+    """#91/AC-1 to AC-3 and AC-5: nothing when the pin is on the latest version, else the pin rewritten everywhere."""
+    version_file = root / contract / "version.yml"
+    text = oc.read_text(version_file)
+    pin = oc.read_version(text)
+    old = oc.parse_image(pin.image)
+    current = oc.semver(old.tag)
+    if current is None:
+        raise oc.InputError("a versão fixada não é semver", old.tag)
+    latest = resolve_latest(old, token, user, opener)
+    newest = oc.semver(latest.version)
+    if newest is None or newest <= current:
+        return Bump(pin.image, None, old.tag)
+    changed = rewrite(root, contract, patterns, old, latest)
+    version_name = f"{contract.strip('/')}/version.yml"
+    if version_name not in changed:
+        # a version.yml that is excluded or does not carry the full reference still has to move
+        write_pin(root, contract, pin.image, latest.image(old))
+        changed.append(version_name)
+    return Bump(pin.image, latest.image(old), latest.version, tuple(sorted(set(changed))))
+
+
+# --- the pull request ---------------------------------------------------------------------------------------------
+
+
+def title_for(version: str) -> str:
+    return f"ci: bump platform-ontology to {version}"
+
+
+def body_for(old: oc.ImageRef, new: oc.ImageRef, files: Sequence[str]) -> str:
+    listed = "\n".join(f"- `{name}`" for name in files)
+    return (
+        f"Sobe o pin da imagem `platform-ontology` de {old.tag} para {new.tag}.\n\n"
+        f"- versão: {old.tag} -> {new.tag}\n"
+        f"- digest: `{old.digest}` -> `{new.digest}`\n\n"
+        f"Arquivos alterados:\n{listed}\n\n"
+        f"Refs {ISSUE}\n\n"
+        "Aberto pelo workflow ontology-pin-bump. O `index.json` foi gerado de novo a partir da imagem nova.\n"
+    )
+
+
+def api_call(opener: Opener, method: str, url: str, token: str, payload: Json | None = None) -> Any:  # reason: JSON from the forge (#91)
+    data = None if payload is None else json.dumps(payload).encode()
+    request = urllib.request.Request(url, data=data, method=method)
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
+    request.add_header("Accept", "application/vnd.github+json")
+    request.add_header("X-GitHub-Api-Version", "2022-11-28")
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with opener(request) as response:
+            raw = response.read()
+        return json.loads(raw) if raw else None
+    except (OSError, ValueError) as error:
+        cause = error.code if isinstance(error, urllib.error.HTTPError) else type(error).__name__
+        raise oc.InputError("a chamada à API do GitHub falhou", f"{method} {urllib.parse.urlsplit(url).path} ({cause})") from None
+
+
+GitRunner = Callable[[list[str], Path, dict[str, str]], str]
+
+
+def default_git(args: list[str], cwd: Path, env: dict[str, str]) -> str:
+    result = subprocess.run(["git", *args], cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True)
+    if result.returncode != 0:
+        # git's stderr names the remote and the refs, never the token (it travels in the environment)
+        raise GitFailure("o git falhou", f"git {args[0]} ({result.stderr.strip()})")
+    return result.stdout
+
+
+def push_env(token: str) -> dict[str, str]:
+    """The token for the forge's https remote, by git's config environment: not in argv, not in .git/config."""
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+        "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+
+def open_pull_request(
+    root: Path,
+    contract: str,
+    repository: str,
+    token: str,
+    slug: str,
+    opener: Opener,
+    git: GitRunner = default_git,
+    api: str = API,
+) -> Json:
+    """#91/AC-2 and AC-4: commit as the app, force-push the fixed branch, then create the PR or update the open one."""
+    clean: dict[str, str] = {}
+    old_text = git(["show", f"HEAD:{contract.strip('/')}/version.yml"], root, clean)
+    old = oc.parse_image(oc.read_version(old_text).image)
+    new = oc.parse_image(oc.read_version(oc.read_text(root / contract / "version.yml")).image)
+    git(["add", "-u", "--", "."], root, clean)
+    git(["add", "--", f"{contract.strip('/')}/index.json"], root, clean)
+    files = sorted(line for line in git(["diff", "--cached", "--name-only"], root, clean).splitlines() if line)
+    if not files:
+        raise oc.InputError("não há nada para commitar", "")
+    user = api_call(opener, "GET", f"{api}/users/{urllib.parse.quote(slug + '[bot]')}", token)
+    email = f"{user['id']}+{slug}[bot]@users.noreply.github.com"
+    identity = ["-c", f"user.name={slug}[bot]", "-c", f"user.email={email}"]
+    authed = push_env(token)
+    base = api_call(opener, "GET", f"{api}/repos/{repository}", token)["default_branch"]
+    # the bump is built on the tip of the default branch: a manual run on another branch must not push that history
+    git(["fetch", "origin", f"refs/heads/{base}"], root, authed)
+    if git(["rev-parse", "FETCH_HEAD"], root, clean).strip() != git(["rev-parse", "HEAD"], root, clean).strip():
+        raise oc.InputError("o bump parte da ponta da branch padrão, e o checkout não está nela", base)
+    tree = git(["write-tree"], root, clean).strip()
+    lease = ""  # the branch must not exist yet
+    try:
+        git(["fetch", "origin", f"refs/heads/{BRANCH}"], root, authed)
+        remote = git(["rev-parse", "FETCH_HEAD"], root, clean).strip()
+        if git(["log", "-1", "--format=%ae", remote], root, clean).strip() != email:
+            raise oc.InputError("a branch do bump tem um commit que não é do app, e o bump não o sobrescreve", BRANCH)
+        lease = remote
+        unchanged = git(["rev-parse", f"{remote}^{{tree}}"], root, clean).strip() == tree
+    except GitFailure:  # the branch is not on the remote yet; a real failure then fails the push below
+        unchanged = False
+    if not unchanged:
+        message = f"{title_for(new.tag)}\n\nRefs {ISSUE}\n\nCo-Authored-By: {slug}[bot] <{email}>\n"
+        git(["checkout", "-B", BRANCH], root, clean)
+        git([*identity, "commit", "-m", message], root, clean)
+        git(["push", f"--force-with-lease=refs/heads/{BRANCH}:{lease}", "origin", f"HEAD:refs/heads/{BRANCH}"], root, authed)
+    owner = repository.split("/", 1)[0]
+    head = urllib.parse.quote(f"{owner}:{BRANCH}", safe=":")
+    open_prs = api_call(opener, "GET", f"{api}/repos/{repository}/pulls?state=open&head={head}", token)
+    payload = {"title": title_for(new.tag), "body": body_for(old, new, files)}
+    if open_prs:
+        return api_call(opener, "PATCH", f"{api}/repos/{repository}/pulls/{open_prs[0]['number']}", token, payload)
+    return api_call(opener, "POST", f"{api}/repos/{repository}/pulls", token, {**payload, "head": BRANCH, "base": base})
+
+
+# --- the commands -------------------------------------------------------------------------------------------------
+
+
+def registry_credentials(environ: Mapping[str, str]) -> tuple[str, str]:
+    token = environ.get("REGISTRY_TOKEN", "")
+    if not token:
+        raise oc.InputError("REGISTRY_TOKEN não está no ambiente", "")
+    return token, environ.get("GITHUB_ACTOR", "github-actions")
+
+
+def append_output(path: Path | None, values: dict[str, str]) -> None:
+    if path is None:
+        return
+    with path.open("a", encoding="utf-8") as handle:
+        for key, value in values.items():
+            handle.write(f"{key}={value}\n")
+
+
+def command_rewrite(args: argparse.Namespace, opener: Opener, environ: Mapping[str, str]) -> int:
+    token, user = registry_credentials(environ)
+    result = bump(args.root, args.path, split_globs(args.exclude), token, user, opener)
+    if result.new_image is None:
+        print(f"O pin {result.version} já é a última versão publicada. Nada a fazer.")
+        append_output(args.github_output, {"bump": "false"})
+        return 0
+    print(f"Pin {result.old_image} -> {result.new_image}")
+    for name in result.changed:
+        print(f"  alterado: {name}")
+    append_output(args.github_output, {"bump": "true", "image": result.new_image, "version": result.version})
+    return 0
+
+
+def command_open_pr(args: argparse.Namespace, opener: Opener, environ: Mapping[str, str]) -> int:
+    token = environ.get("GH_TOKEN", "")
+    slug = environ.get("APP_SLUG", "")
+    if not token or not slug:
+        raise oc.InputError("GH_TOKEN e APP_SLUG precisam estar no ambiente", "")
+    pr = open_pull_request(args.root, args.path, args.repository, token, slug, opener)
+    print(f"PR #{pr['number']}: {pr['html_url']}")
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    top = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = top.add_subparsers(dest="command", required=True)
+    for name in ("rewrite", "open-pr"):
+        command = sub.add_parser(name)
+        command.add_argument("--root", type=Path, default=Path("."))
+        command.add_argument("--path", default=".ontology")
+    sub.choices["rewrite"].add_argument("--exclude", default="")
+    sub.choices["rewrite"].add_argument("--github-output", type=Path, default=None)
+    sub.choices["open-pr"].add_argument("--repository", required=True)
+    return top
+
+
+def main(argv: Sequence[str] | None = None, opener: Opener | None = None, env: dict[str, str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    environ = os.environ if env is None else env
+    try:
+        if os.path.isabs(args.path) or ".." in Path(args.path).parts:
+            raise oc.InputError("path deve ser relativo e sem ..", args.path)
+        args.path = posixpath.normpath(args.path)
+        use = opener or oc.registry_opener
+        return command_rewrite(args, use, environ) if args.command == "rewrite" else command_open_pr(args, use, environ)
+    except oc.InputError as error:
+        print(error.annotation(), file=sys.stderr)
+        return 2
+    except Refusal as error:
+        print(f"::error::{error}: {', '.join(error.files)}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
