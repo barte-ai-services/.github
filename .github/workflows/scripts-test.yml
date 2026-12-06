@@ -10,6 +10,8 @@ name: scripts-test
 #   - ontology-pin-bump.yml, #91: the script (registry and forge fakes, temporary git repositories) and the workflow's contract, offline;
 #   - argos.yml, #81: the script of the skill packs (the marketplace, the tarball, the lenses) and the workflow's contract, offline;
 #   - argos.yml, #93: the diff of the PR as a read-only file and the managed CLAUDE.md that points to it, offline;
+#   - argos.yml, #100: the hold only with a published opinion (the condition and the script), and, for the helpers it
+#     shares, the release test (test_argos_release.py), offline;
 #   - claude-settings-check.yml, #87: the script, the cases and the workflow's contract; the directive cases run the
 #     installer of ahrena-framework main, fetched by a sparse checkout.
 on:
@@ -62,7 +64,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      # Only this module: the test_argos_*.py of the folder are not run by this workflow.
+      # Only this module: the test_argos_*.py of the folder are not run by this job (the argos-hold job runs test_argos_release.py).
       - run: python3 -m unittest discover -s .github/scripts -p dependency_audit_test.py -v
       - run: bash .github/scripts/test-dependency-audit.sh
 
@@ -131,6 +133,19 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s .github/scripts -p argos_diff_file_test.py -v
+
+  argos-hold:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      # argos_hold_test.py imports the helpers of test_argos_release.py, which this plan edits: both run.
+      - run: python3 -m unittest discover -s .github/scripts -p argos_hold_test.py -v
+      - run: python3 -m unittest discover -s .github/scripts -p test_argos_release.py -v
 
   claude-settings:
     runs-on: ubuntu-latest

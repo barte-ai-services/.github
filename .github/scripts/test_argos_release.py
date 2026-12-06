@@ -212,8 +212,8 @@ class Hold(unittest.TestCase):
         self.assertFalse(any("--add-label" in c for c in calls))
 
     def test_anything_else_holds_and_turns_auto_merge_off(self) -> None:
-        """#45/AC-5"""
-        for verdict, blocking in (("request_changes", "1"), ("approve", "1"), ("comment", "0"), ("", "")):
+        """#45/AC-5: a published opinion; no opinion (an empty verdict) is in argos_hold_test.py, #100/AC-4."""
+        for verdict, blocking in (("request_changes", "1"), ("approve", "1"), ("comment", "0")):
             with self.subTest(verdict=verdict, blocking=blocking):
                 self.run_step.log.write_text("")
                 self.run_step(
