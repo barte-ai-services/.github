@@ -80,8 +80,18 @@ class NoOpinionNoHold(unittest.TestCase):
         self.assertTrue(self.runs())
 
     def test_an_inherited_opinion_leaves_the_label_alone(self) -> None:
-        """#100/AC-5: inherited opinions keep the earlier hold, held or lifted."""
-        self.assertFalse(evaluate(self.cond, {"argos": "success", "publish": "skipped"}, "true"))
+        """#100/AC-3: an inherited opinion keeps the earlier hold, held or lifted (it stays as is)."""
+        self.assertFalse(evaluate(self.cond, {"argos": "success", "publish": "success"}, "true"))
+
+    def test_a_hold_already_on_the_pr_is_left_alone_by_a_run_without_opinion(self) -> None:
+        """#100/AC-5: with no opinion the hold step is skipped, so the label stays; and its script never removes it."""
+        for outcomes in ({"argos": "failure", "publish": "skipped"}, {"argos": "skipped", "publish": "skipped"}):
+            self.assertFalse(evaluate(self.cond, outcomes))
+        self.assertIn("exit 1", step(HOLD).split("approve")[0])
+
+    def test_the_condition_does_not_run_on_a_cancelled_job(self) -> None:
+        """#100/AC-1: a cancelled job has a cancelled step, which is neither success nor skipped."""
+        self.assertFalse(self.runs(argos="cancelled", publish="skipped"))
 
     def test_the_condition_names_the_argos_and_the_publish_steps(self) -> None:
         """#100/AC-1 #100/AC-2"""
@@ -162,6 +172,14 @@ class ReRun(unittest.TestCase):
         publish = block(PUBLISH)
         self.assertIn("gh pr comment", publish)
         self.assertLess(TEXT.index(ARGOS), TEXT.index(PUBLISH))
+
+    def test_the_publish_step_does_not_run_after_a_failed_argos_step(self) -> None:
+        """#100/AC-6: the failed run posts no comment, so the re-run inherits nothing."""
+        line = [l.strip() for l in block(PUBLISH).splitlines() if l.strip().startswith("if:")][0]
+        cond = line.removeprefix("if:").strip()
+        self.assertFalse(evaluate(cond, {"argos": "failure"}))
+        self.assertFalse(evaluate(cond, {"argos": "skipped", "packs_collect": "failure"}))
+        self.assertTrue(evaluate(cond, {"argos": "success"}))
 
     def test_the_inherit_step_reads_the_comment_and_runs_before_the_argos_step(self) -> None:
         """#100/AC-6: with no comment from the failed run, inherit finds nothing and the review is a new one."""
