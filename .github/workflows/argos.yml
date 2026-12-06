@@ -59,7 +59,9 @@ name: argos
 #     revisão, e é ela que decide;
 #   - approve com 0 bloqueantes, sem warnings ou depois da rodada: cada warning que sobrou vira uma issue de
 #     follow-up no repositório do PR, ligada a ele, e o auto-merge é ligado. Não há hold;
-#   - qualquer outro parecer (bloqueante, request_changes, comment, o Argos que não rodou): argos:hold.
+#   - qualquer outro parecer publicado (bloqueante, request_changes, comment): argos:hold;
+#   - sem parecer publicado (o Argos falhou ou não rodou, ou o comentário não saiu): sem hold. O job falha, num
+#     check vermelho que se re-executa, e o label e o auto-merge ficam como estão (#100).
 # O Decisor ainda pergunta ao Clef o risco e as probabilidades, e a resposta vai no parecer, só como
 # informação.
 #
@@ -1019,6 +1021,7 @@ jobs:
       # Um comentário só por PR, editado a cada push: o marcador <!-- ahrena-review --> do runtime o acha.
       # An inherited opinion leaves the comment as it is: its time is what an admin's lift is read against.
       - name: o parecer, no PR
+        id: publish
         if: steps.inherit.outputs.inherited != 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
@@ -1049,16 +1052,20 @@ jobs:
           fi
 
       # O Argos é quem decide o merge, pelo parecer, e não o Decisor. approve com 0 bloqueantes libera: o label
-      # sai. Qualquer outro parecer (um bloqueante, request_changes, comment, uma checagem vermelha, o Argos que
-      # não rodou) segura: o PR ganha o label argos:hold e o auto-merge sai, se alguém o tinha ligado. O
-      # auto-merge.yml da org não liga o auto-merge num PR com esse label. Quando o Erodos empurrou um commit
-      # num approve, a revisão desse commit decide, e o label fica como está. Este passo roda antes de o job
-      # terminar, e o check do Argos só fica verde no fim: o GitHub não tem como mesclar entre os dois.
+      # sai. Qualquer outro parecer publicado (um bloqueante, request_changes, comment, uma checagem vermelha)
+      # segura: o PR ganha o label argos:hold e o auto-merge sai, se alguém o tinha ligado. O auto-merge.yml da
+      # org não liga o auto-merge num PR com esse label. Quando o Erodos empurrou um commit num approve, a
+      # revisão desse commit decide, e o label fica como está. Sem parecer publicado, sem hold: o passo só roda
+      # se o Argos terminou com sucesso e o parecer foi para o PR. Se o Argos cai (cota, erro do modelo, saída
+      # inválida, sem token) ou um passo antes dele falha, este passo é pulado, o job falha e o "Re-run" faz a
+      # revisão de novo; o label e o auto-merge ficam como estavam. O caminho do segredo e do diff cortado
+      # publica um parecer fixo, e esse segura. Este passo roda antes de o job terminar, e o check do Argos só
+      # fica verde no fim: o GitHub não tem como mesclar entre os dois.
       - name: o argos:hold, quando o Argos não libera o merge
         # An inherited opinion leaves the label as it is, held or lifted.
         if: >-
-          always()
-          && steps.argos.conclusion != 'cancelled'
+          steps.argos.outcome == 'success'
+          && steps.publish.outcome == 'success'
           && steps.inherit.outputs.inherited != 'true'
         env:
           # O próprio Argos aplica e remove o hold: o token do app, e o do job só onde a org não tem o app.
@@ -1070,6 +1077,11 @@ jobs:
           DECISION: ${{ steps.argos.outputs.decision }}
         run: |
           label="argos:hold"
+          # Defence in depth: with no verdict there is no opinion, and no opinion holds nothing.
+          if [ -z "$VERDICT" ]; then
+            echo "::error::o hold não roda sem parecer: o Argos não deu verdict, e o label e o auto-merge ficam como estão"
+            exit 1
+          fi
           if [ "$VERDICT" = approve ] && [ "$BLOCKING" = 0 ]; then
             if [ "$FIXED" = true ]; then
               echo "o Erodos empurrou um commit: a revisão dele decide" >> "$GITHUB_STEP_SUMMARY"
