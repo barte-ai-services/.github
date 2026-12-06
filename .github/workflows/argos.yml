@@ -760,15 +760,18 @@ jobs:
           diff_cap=2097152
           stat_cap=262144
           diff_truncated=false
-          # Cut by head: when the cap is reached the stages before it get SIGPIPE (141), which is not a failure to
-          # write the diff. 141 is accepted only if the file really went past the cap; every other status is an error.
+          # Cut by head: when the cap is reached the stages before it lose their pipe. With SIGPIPE at its default they
+          # die with 141; with SIGPIPE ignored (as on the runner) the write fails with EPIPE ("write error: Broken
+          # pipe") and they exit 1 (#97). Neither is a failure to write the diff, so a non-zero status of a stage
+          # before head counts as a cut only if the file really went past the cap. Under the cap any non-zero status
+          # is an error, and head's own status is always one.
           set +e
           git diff --text --no-color --no-ext-diff --no-textconv "$BASE...$HEAD" | tr -d '\000' | fold -b -w 1900 | head -c "$((diff_cap + 1))" > "$diff_file"
           rc=("${PIPESTATUS[@]}")
           set -e
           diff_size="$(stat -c %s "$diff_file")"
           for i in 0 1 2; do
-            if [ "${rc[$i]}" -ne 0 ] && { [ "${rc[$i]}" -ne 141 ] || [ "$diff_size" -le "$diff_cap" ]; }; then
+            if [ "${rc[$i]}" -ne 0 ] && [ "$diff_size" -le "$diff_cap" ]; then
               echo "::error::não foi possível gravar o diff $BASE...$HEAD"; exit 1
             fi
           done
@@ -792,7 +795,9 @@ jobs:
           rc=("${PIPESTATUS[@]}")
           set -e
           stat_size="$(stat -c %s "$stat_file")"
-          if [ "${rc[0]}" -ne 0 ] && { [ "${rc[0]}" -ne 141 ] || [ "$stat_size" -le "$stat_cap" ]; }; then
+          # Same rule for the stat: the group before head fails with 141 or, with SIGPIPE ignored, 1 (#97). The status is
+          # the group's, so a numstat failure past the cap is read as a cut too; the stat is advisory, the diff is the evidence.
+          if [ "${rc[0]}" -ne 0 ] && [ "$stat_size" -le "$stat_cap" ]; then
             echo "::error::não foi possível gravar o resumo do diff $BASE...$HEAD"; exit 1
           fi
           if [ "${rc[1]}" -ne 0 ]; then
