@@ -227,6 +227,57 @@ class DiffFile(unittest.TestCase):
             broken = ws.run(script.replace('head -c "$((stat_cap + 1))"', "false"))
             self.assertNotEqual(broken.returncode, 0)
 
+    def test_a_cut_diff_with_sigpipe_ignored_is_a_cut_not_an_error(self) -> None:
+        """#97/AC-4, #97/AC-1: with SIGPIPE ignored (as on the runner) a stage gets EPIPE and exits 1; past the cap that is a cut."""
+        script = "trap '' PIPE\n" + block("diff-begin", "diff-end")
+        with tempfile.TemporaryDirectory() as raw:
+            ws = Workspace(Path(raw), extra={"big.bin": b"q" * 3_000_000})
+            result = ws.run(script.replace("diff_cap=2097152", "diff_cap=4096") + '\necho "truncated=$diff_truncated"')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("truncated=true", result.stdout)
+            diff = (ws.temp / "argos-pr.diff").read_bytes()
+            self.assertLess(len(diff), 4096 + 200)
+            self.assertTrue(diff.decode("utf-8", "replace").splitlines()[-1].startswith("[DIFF TRUNCADO"))
+
+    def test_a_failing_stage_below_the_cap_is_an_error_with_sigpipe_ignored(self) -> None:
+        """#97/AC-2: a stage that fails with the file under the cap is an error, whatever its status."""
+        script = "trap '' PIPE\n" + block("diff-begin", "diff-end")
+        for stage in ("tr -d '\\000'", "fold -b -w 1900"):
+            for status in (1, 141):
+                with self.subTest(stage=stage, status=status), tempfile.TemporaryDirectory() as raw:
+                    ws = Workspace(Path(raw))
+                    broken = ws.run(script.replace(stage, f"{{ cat; exit {status}; }}", 1))
+                    self.assertNotEqual(broken.returncode, 0)
+
+    def test_the_cap_stops_being_an_error_only_past_the_cap_for_any_status(self) -> None:
+        """#97/AC-1: past the cap, a stage before head that exits 1 (EPIPE) or 141 (SIGPIPE) is a cut."""
+        script = block("diff-begin", "diff-end").replace("diff_cap=2097152", "diff_cap=100")
+        for status in (1, 141):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as raw:
+                ws = Workspace(Path(raw), grow=200_000)
+                result = ws.run(script.replace("fold -b -w 1900", f"{{ cat; exit {status}; }}", 1) + '\necho "truncated=$diff_truncated"')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("truncated=true", result.stdout)
+
+    def test_a_cut_stat_with_sigpipe_ignored_is_a_cut_not_an_error(self) -> None:
+        """#97/AC-3: the stat follows the same rule: past stat_cap with SIGPIPE ignored it is cut and says so."""
+        script = "trap '' PIPE\n" + block("diff-begin", "diff-end")
+        with tempfile.TemporaryDirectory() as raw:
+            ws = Workspace(Path(raw), extra={f"file-{i:05d}-{'n' * 60}.txt": b"x\n" for i in range(3000)})
+            result = ws.run(script.replace("stat_cap=262144", "stat_cap=512"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            stat = (ws.temp / "argos-pr.stat").read_bytes()
+            self.assertLess(len(stat), 512 + 80)
+            self.assertIn("RESUMO TRUNCADO", stat.decode("utf-8", "replace").splitlines()[-1])
+
+    def test_a_failing_stat_below_the_cap_is_an_error(self) -> None:
+        """#97/AC-3, #97/AC-2: a failing git before the stat's head, with the file under the cap, still errors."""
+        script = "trap '' PIPE\n" + block("diff-begin", "diff-end")
+        with tempfile.TemporaryDirectory() as raw:
+            ws = Workspace(Path(raw))
+            broken = ws.run(script.replace('git diff --stat --no-color --no-ext-diff --no-textconv "$BASE...$HEAD"', "false", 1))
+            self.assertNotEqual(broken.returncode, 0)
+
     def test_the_stat_does_not_use_text(self) -> None:
         """W4: the stat is a summary; --numstat lists the binaries. --text stays on the main diff."""
         script = block("diff-begin", "diff-end")
