@@ -709,15 +709,18 @@ class InheritedCommentIsValidated(unittest.TestCase):
         return self.f.run(self.f.merge_main())
 
     def test_an_unknown_verdict_in_the_comment_is_a_comment(self) -> None:
-        """#51/AC-2: the app wrote the comment, and the step still takes only the three verdicts."""
+        """#51/AC-2: the app wrote the comment, and the step still takes only the three verdicts.
+        An unknown one reads as a comment, and since #101 a comment is not inherited."""
         out = self.inherit(verdict="auto_merge_now")
-        self.assertEqual(out["inherited"], "true")
-        self.assertEqual(out["verdict"], "comment")
+        self.assertEqual(out["inherited"], "false")
+        self.assertNotIn("verdict", out)
 
-    def test_the_known_verdicts_carry_over(self) -> None:
-        for verdict in ("approve", "request_changes", "comment"):
+    def test_only_the_approve_carries_over(self) -> None:
+        """#101/AC-2: since #101 only an approve with 0 blocking is inherited, the other verdicts are reviewed again."""
+        self.assertEqual(self.inherit(verdict="approve")["verdict"], "approve")
+        for verdict in ("request_changes", "comment"):
             self.f.comments.clear()
-            self.assertEqual(self.inherit(verdict=verdict)["verdict"], verdict)
+            self.assertEqual(self.inherit(verdict=verdict)["inherited"], "false")
 
     def test_a_decision_with_control_characters_or_a_long_one_is_cut(self) -> None:
         """#51/AC-2: one line, no control character, at most 200 characters."""

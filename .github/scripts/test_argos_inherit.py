@@ -34,11 +34,16 @@ def inherit_script() -> str:
     return "\n".join(lines) + "\n"
 
 
-def comment(commit: str, verdict: str = "approve", decision: str = "auto_merge: risco=low") -> str:
+def comment(
+    commit: str,
+    verdict: str = "approve",
+    decision: str = "auto_merge: risco=low",
+    blocking: int = 0,
+) -> str:
     return (
         "<!-- ahrena-review -->\n## Ahrena · Code Review\n\n"
         f"**Verdict:** `{verdict}`  ·  **Decisor:** `{decision}`\n\n"
-        "🔴 **0** bloqueantes · 🟡 **3** warnings\n\n"
+        f"🔴 **{blocking}** bloqueantes · 🟡 **3** warnings\n\n"
         f"<sub>commit {commit} · modo comment</sub>\n"
     )
 
@@ -151,6 +156,28 @@ class Inherit(unittest.TestCase):
         self.assertEqual(out["verdict"], "approve")
         self.assertEqual(out["decision"], "hold_for_human: 3 warnings")
         self.assertEqual(out["blocking"], "0")
+
+    def test_an_approve_with_no_blocking_inherits(self) -> None:
+        """#101/AC-1: approve with 0 blocking, and a head that only merges the base, is inherited."""
+        self.f.opinion(comment(self.f.reviewed, verdict="approve", blocking=0))
+        self.f.on_main()
+        out = self.f.run(self.f.merge_main())
+        self.assertEqual(out["inherited"], "true")
+        self.assertEqual(out["verdict"], "approve")
+        self.assertEqual(out["blocking"], "0")
+
+    def test_an_opinion_that_is_not_a_clean_approve_is_reviewed_again(self) -> None:
+        """#101/AC-2: comment, request_changes and approve with blocking are a new review."""
+        cases = (("comment", 0), ("request_changes", 0), ("request_changes", 2), ("approve", 1))
+        for verdict, blocking in cases:
+            with self.subTest(verdict=verdict, blocking=blocking):
+                self.tearDown()
+                self.setUp()
+                self.f.opinion(comment(self.f.reviewed, verdict=verdict, blocking=blocking))
+                self.f.on_main()
+                out = self.f.run(self.f.merge_main())
+                self.assertEqual(out["inherited"], "false")
+                self.assertNotIn("verdict", out)
 
     def test_lines_the_base_moves_in_the_same_file_still_inherit(self) -> None:
         """#39/AC-1: line numbers do not count, the PR's own lines do."""
