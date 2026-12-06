@@ -249,7 +249,7 @@ class DiffFile(unittest.TestCase):
                     broken = ws.run(script.replace(stage, f"{{ cat; exit {status}; }}", 1))
                     self.assertNotEqual(broken.returncode, 0)
 
-    def test_the_cap_stops_being_an_error_only_past_the_cap_for_any_status(self) -> None:
+    def test_past_the_cap_any_status_of_a_stage_before_head_is_a_cut(self) -> None:
         """#97/AC-1: past the cap, a stage before head that exits 1 (EPIPE) or 141 (SIGPIPE) is a cut."""
         script = block("diff-begin", "diff-end").replace("diff_cap=2097152", "diff_cap=100")
         for status in (1, 141):

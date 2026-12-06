@@ -795,7 +795,8 @@ jobs:
           rc=("${PIPESTATUS[@]}")
           set -e
           stat_size="$(stat -c %s "$stat_file")"
-          # Same rule for the stat: the group before head fails with 141 or, with SIGPIPE ignored, 1 (#97).
+          # Same rule for the stat: the group before head fails with 141 or, with SIGPIPE ignored, 1 (#97). The status is
+          # the group's, so a numstat failure past the cap is read as a cut too; the stat is advisory, the diff is the evidence.
           if [ "${rc[0]}" -ne 0 ] && [ "$stat_size" -le "$stat_cap" ]; then
             echo "::error::não foi possível gravar o resumo do diff $BASE...$HEAD"; exit 1
           fi
