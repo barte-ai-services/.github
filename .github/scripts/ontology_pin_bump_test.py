@@ -417,7 +417,7 @@ class WorkflowContract(unittest.TestCase):
         self.assertGreaterEqual(len(blocks), 2)
         for _, body in blocks:
             self.assertEqual(sorted(line.strip() for line in body.strip().splitlines()), ["contents: read", "packages: read"])
-        self.assertNotRegex(WORKFLOW, r": write")
+        self.assertNotRegex(WORKFLOW, r"(?m)^\s+(?!permission-)[\w-]+: write")  # the app token inputs permission-*: write are the app, not github.token
         self.assertNotIn("id-token", WORKFLOW)
 
     def test_the_app_is_argos_by_ahrena_scoped_to_the_repository(self) -> None:
