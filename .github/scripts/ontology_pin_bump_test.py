@@ -206,6 +206,19 @@ class Rewrite(unittest.TestCase):
             self.assertEqual((root / "blob.bin").read_bytes(), b"\xff\xfe" + OLD_DIGEST.encode())
             self.assertEqual(set(result.changed), {".ontology/version.yml", "docs/a.md", "Dockerfile"})
 
+    def test_a_crlf_file_keeps_its_line_endings(self) -> None:
+        # #91/AC-3
+        with component({"docs/win.md": f"a\r\nsha256:{OLD_DIGEST}\r\n"}) as root:
+            run_bump(root, FakeRegistry(["0.5.0"]))
+            self.assertEqual((root / "docs/win.md").read_bytes(), f"a\r\nsha256:{NEW_DIGEST}\r\n".encode())
+
+    def test_a_dot_slash_path_still_spares_the_index(self) -> None:
+        # #91/AC-3
+        with component({".ontology/index.json": f"sha256:{OLD_DIGEST}\n"}) as root:
+            code = pb.main(["rewrite", "--root", str(root), "--path", "./.ontology"], FakeRegistry(["0.5.0"]), env={"REGISTRY_TOKEN": "t"})
+            self.assertEqual(code, 0)
+            self.assertIn(OLD_DIGEST, (root / ".ontology/index.json").read_text(encoding="utf-8"))
+
     def test_an_index_that_mentions_the_old_digest_is_not_rewritten(self) -> None:
         # #91/AC-3
         with component({".ontology/index.json": f'{{"digest": "sha256:{OLD_DIGEST}"}}\n'}) as root:
@@ -253,7 +266,7 @@ def prepare_bumped(root: Path) -> None:
     """What the workflow does before `open-pr`: the rewrite and the regenerated index."""
     run_bump(root, FakeRegistry(["0.5.0"]))
     (root / ".ontology/index.json").write_text('{"version": "0.5.0"}\n', encoding="utf-8")
-    (root / ".ontology-pin-bump").mkdir()
+    (root / ".ontology-pin-bump").mkdir(exist_ok=True)
     (root / ".ontology-pin-bump/scripts.py").write_text("untracked scripts checkout\n", encoding="utf-8")
 
 
@@ -299,12 +312,48 @@ class PullRequest(unittest.TestCase):
         with component({}) as root:
             remote = Path(git(root, "remote", "get-url", "origin").strip())
             git(root, "checkout", "-b", "ci/ontology-pin-bump")
-            git(root, "commit", "--allow-empty", "-m", "stale bump")
+            git(root, "-c", "user.email=4242+argos-by-ahrena[bot]@users.noreply.github.com", "commit", "--allow-empty", "-m", "stale bump")
             git(root, "push", "origin", "ci/ontology-pin-bump")
             git(root, "checkout", "main")
             prepare_bumped(root)
             open_pr(root, FakeForge(open_prs=[{"number": 5}]))
             self.assertEqual(git(remote, "rev-list", "--count", "main..ci/ontology-pin-bump").strip(), "1")
+
+    def test_an_unchanged_bump_does_not_push_again_but_still_updates_the_pr(self) -> None:
+        # #91/AC-4: the hourly run must not churn the branch (and the approvals) while the PR waits
+        with component({}) as root:
+            remote = Path(git(root, "remote", "get-url", "origin").strip())
+            prepare_bumped(root)
+            open_pr(root, FakeForge())
+            tip = git(remote, "rev-parse", "ci/ontology-pin-bump")
+            git(root, "checkout", "-f", "main")
+            prepare_bumped(root)
+            forge = FakeForge(open_prs=[{"number": 5}])
+            open_pr(root, forge)
+            self.assertEqual(git(remote, "rev-parse", "ci/ontology-pin-bump"), tip)
+            self.assertEqual([call[0] for call in forge.writes()], ["PATCH"])
+
+    def test_a_commit_of_a_person_on_the_bump_branch_is_not_overwritten(self) -> None:
+        # #91/AC-4
+        with component({}) as root:
+            git(root, "checkout", "-b", "ci/ontology-pin-bump")
+            git(root, "commit", "--allow-empty", "-m", "human fixup")
+            git(root, "push", "origin", "ci/ontology-pin-bump")
+            git(root, "checkout", "main")
+            prepare_bumped(root)
+            with self.assertRaises(oc.InputError):
+                open_pr(root, FakeForge())
+
+    def test_a_checkout_that_is_not_the_tip_of_the_default_branch_pushes_nothing(self) -> None:
+        # #91/AC-2: a manual run on another branch must not carry that history into the bump
+        with component({}) as root:
+            remote = Path(git(root, "remote", "get-url", "origin").strip())
+            git(root, "checkout", "-b", "feature")
+            git(root, "commit", "--allow-empty", "-m", "unrelated")
+            prepare_bumped(root)
+            with self.assertRaises(oc.InputError):
+                open_pr(root, FakeForge())
+            self.assertEqual(git(remote, "branch", "--list", "ci/ontology-pin-bump").strip(), "")
 
     def test_the_token_reaches_git_by_the_environment_and_never_argv(self) -> None:
         # #91/AC-6
@@ -322,7 +371,8 @@ class PullRequest(unittest.TestCase):
         pushes = [env for args, env in seen if args[0] == "push"]
         self.assertEqual(len(pushes), 1)
         self.assertIn(basic, pushes[0]["GIT_CONFIG_VALUE_0"])
-        self.assertTrue(all("GIT_CONFIG_VALUE_0" not in env for args, env in seen if args[0] != "push"))
+        self.assertTrue(all("GIT_CONFIG_VALUE_0" not in env for args, env in seen if args[0] not in ("push", "fetch")))
+        self.assertIn("--force-with-lease", " ".join(next(args for args, _ in seen if args[0] == "push")))
 
     def test_the_command_needs_the_app_token_in_the_environment(self) -> None:
         # #91/AC-6
@@ -375,8 +425,7 @@ class WorkflowContract(unittest.TestCase):
         step = WORKFLOW.split("create-github-app-token@", 1)[1].split("\n      - name:", 1)[0]
         self.assertIn("app-id: ${{ vars.ARGOS_APP_ID }}", step)
         self.assertIn("private-key: ${{ secrets.app-private-key }}", step)
-        self.assertIn("repositories: ${{ github.event.repository.name }}", step)
-        self.assertIn("owner: ${{ github.repository_owner }}", step)
+        self.assertNotIn("repositories:", step)  # the action's default is the current repository only
         self.assertIn("argos-by-ahrena", WORKFLOW)
 
     def test_the_secrets_reach_the_steps_by_env_only_and_never_a_run_or_argv(self) -> None:

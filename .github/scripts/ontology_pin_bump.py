@@ -23,6 +23,7 @@ import base64
 import fnmatch
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -54,6 +55,10 @@ MANIFEST_ACCEPT = ", ".join(
 )
 DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
 API = "https://api.github.com"
+
+
+class GitFailure(oc.InputError):
+    """A git command that exited non-zero."""
 
 
 class Refusal(Exception):
@@ -147,7 +152,8 @@ def split_globs(text: str) -> list[str]:
 
 def read_text(path: Path) -> str | None:
     try:
-        return path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8", newline="") as handle:
+            return handle.read()
     except (UnicodeDecodeError, OSError):
         return None
 
@@ -173,27 +179,29 @@ def rewrite(root: Path, contract: str, patterns: Sequence[str], old: oc.ImageRef
         )
     new = latest.image(old)
     old_full = f"{old.registry}/{old.repository}:{old.tag}@{old_digest}"
-    name = old.repository.rsplit("/", 1)[-1]
-    old_bare = f"{name}:{old.tag}@{old_digest}"
-    new_bare = f"{name}:{latest.version}@{latest.digest}"
+    image_name = old.repository.rsplit("/", 1)[-1]
+    old_bare = f"{image_name}:{old.tag}@{old_digest}"
+    new_bare = f"{image_name}:{latest.version}@{latest.digest}"
     changed: list[str] = []
     for name, text in texts.items():
         if text is None or old_hex not in text:
             continue
         updated = text.replace(old_full, new).replace(old_bare, new_bare).replace(old_digest, latest.digest)
         if updated != text:
-            (root / name).write_text(updated, encoding="utf-8")
+            with (root / name).open("w", encoding="utf-8", newline="") as handle:
+                handle.write(updated)
             changed.append(name)
     return changed
 
 
-def write_pin(root: Path, contract: str, old_image: str, new_image: str) -> str:
+def write_pin(root: Path, contract: str, old_image: str, new_image: str) -> None:
     """The image of version.yml is rewritten by `image:` even when no other file carries the reference."""
     name = f"{contract.strip('/')}/version.yml"
-    text = (root / name).read_text(encoding="utf-8")
-    if old_image in text:
-        (root / name).write_text(text.replace(old_image, new_image), encoding="utf-8")
-    return name
+    text = read_text(root / name) or ""
+    if old_image not in text:
+        raise oc.InputError("o version.yml não tem a imagem do pin como texto, e o bump não sabe trocá-la", name)
+    with (root / name).open("w", encoding="utf-8", newline="") as handle:
+        handle.write(text.replace(old_image, new_image))
 
 
 def bump(root: Path, contract: str, patterns: Sequence[str], token: str, user: str, opener: Opener) -> Bump:
@@ -261,7 +269,7 @@ def default_git(args: list[str], cwd: Path, env: dict[str, str]) -> str:
     result = subprocess.run(["git", *args], cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True)
     if result.returncode != 0:
         # git's stderr names the remote and the refs, never the token (it travels in the environment)
-        raise oc.InputError("o git falhou", f"git {args[0]} ({result.stderr.strip()})")
+        raise GitFailure("o git falhou", f"git {args[0]} ({result.stderr.strip()})")
     return result.stdout
 
 
@@ -299,17 +307,34 @@ def open_pull_request(
     user = api_call(opener, "GET", f"{api}/users/{urllib.parse.quote(slug + '[bot]')}", token)
     email = f"{user['id']}+{slug}[bot]@users.noreply.github.com"
     identity = ["-c", f"user.name={slug}[bot]", "-c", f"user.email={email}"]
-    message = f"{title_for(new.tag)}\n\nRefs {ISSUE}\n\nCo-Authored-By: {slug}[bot] <{email}>\n"
-    git(["checkout", "-B", BRANCH], root, clean)
-    git([*identity, "commit", "-m", message], root, clean)
-    git(["push", "--force", "origin", f"HEAD:refs/heads/{BRANCH}"], root, push_env(token))
+    authed = push_env(token)
+    base = api_call(opener, "GET", f"{api}/repos/{repository}", token)["default_branch"]
+    # the bump is built on the tip of the default branch: a manual run on another branch must not push that history
+    git(["fetch", "origin", f"refs/heads/{base}"], root, authed)
+    if git(["rev-parse", "FETCH_HEAD"], root, clean).strip() != git(["rev-parse", "HEAD"], root, clean).strip():
+        raise oc.InputError("o bump parte da ponta da branch padrão, e o checkout não está nela", base)
+    tree = git(["write-tree"], root, clean).strip()
+    lease = ""  # the branch must not exist yet
+    try:
+        git(["fetch", "origin", f"refs/heads/{BRANCH}"], root, authed)
+        remote = git(["rev-parse", "FETCH_HEAD"], root, clean).strip()
+        if git(["log", "-1", "--format=%ae", remote], root, clean).strip() != email:
+            raise oc.InputError("a branch do bump tem um commit que não é do app, e o bump não o sobrescreve", BRANCH)
+        lease = remote
+        unchanged = git(["rev-parse", f"{remote}^{{tree}}"], root, clean).strip() == tree
+    except GitFailure:  # the branch is not on the remote yet; a real failure then fails the push below
+        unchanged = False
+    if not unchanged:
+        message = f"{title_for(new.tag)}\n\nRefs {ISSUE}\n\nCo-Authored-By: {slug}[bot] <{email}>\n"
+        git(["checkout", "-B", BRANCH], root, clean)
+        git([*identity, "commit", "-m", message], root, clean)
+        git(["push", f"--force-with-lease=refs/heads/{BRANCH}:{lease}", "origin", f"HEAD:refs/heads/{BRANCH}"], root, authed)
     owner = repository.split("/", 1)[0]
     head = urllib.parse.quote(f"{owner}:{BRANCH}", safe=":")
     open_prs = api_call(opener, "GET", f"{api}/repos/{repository}/pulls?state=open&head={head}", token)
     payload = {"title": title_for(new.tag), "body": body_for(old, new, files)}
     if open_prs:
         return api_call(opener, "PATCH", f"{api}/repos/{repository}/pulls/{open_prs[0]['number']}", token, payload)
-    base = api_call(opener, "GET", f"{api}/repos/{repository}", token)["default_branch"]
     return api_call(opener, "POST", f"{api}/repos/{repository}/pulls", token, {**payload, "head": BRANCH, "base": base})
 
 
@@ -374,6 +399,7 @@ def main(argv: Sequence[str] | None = None, opener: Opener | None = None, env: d
     try:
         if os.path.isabs(args.path) or ".." in Path(args.path).parts:
             raise oc.InputError("path deve ser relativo e sem ..", args.path)
+        args.path = posixpath.normpath(args.path)
         use = opener or oc.registry_opener
         return command_rewrite(args, use, environ) if args.command == "rewrite" else command_open_pr(args, use, environ)
     except oc.InputError as error:

@@ -68,3 +68,11 @@ Fixe o `uses:` por SHA, como toda action. A agenda cobre o caso em que o disparo
 **O que acontece se o PR de bump ficar parado e sair uma versão nova?** O workflow força o push na mesma branch e atualiza o mesmo PR para a versão nova.
 
 **Por que o `index.json` fica de fora da troca de texto?** Porque ele é gerado da imagem. O workflow o regenera, e o check de conformidade o compara byte a byte.
+
+**O PR fechado de propósito volta?** Volta. Na próxima rodada o bump abre outro, enquanto o pin estiver atrás. Para parar, suba o pin ou desligue a agenda do caller.
+
+**O que o bump faz quando nada mudou desde a última rodada?** Não faz push: ele compara a árvore nova com a da branch `ci/ontology-pin-bump` e, se for igual, só atualiza o PR. Assim as aprovações e o CI do PR não se perdem a cada hora.
+
+**E se uma pessoa empurrar um commit na branch do bump?** O bump recusa e não sobrescreve. O push usa `--force-with-lease`, e só vale quando a ponta da branch é um commit do app.
+
+**E se eu rodar o workflow à mão em outra branch?** Ele recusa antes do push: o bump parte da ponta da branch padrão.

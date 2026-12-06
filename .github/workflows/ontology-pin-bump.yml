@@ -91,7 +91,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 "$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_pin_bump.py" rewrite \
-            --root "$GITHUB_WORKSPACE" --path "$CONTRACT_PATH" --exclude "$EXCLUDE" --github-output "$GITHUB_OUTPUT"
+            --root "$GITHUB_WORKSPACE" --path "$CONTRACT_PATH" --exclude="$EXCLUDE" --github-output "$GITHUB_OUTPUT"
       - name: Log in to ghcr
         if: steps.bump.outputs.bump == 'true'
         env:
@@ -105,8 +105,9 @@ jobs:
         run: |
           set -euo pipefail
           conformance="$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_conformance.py"
+          container=""
+          trap '[ -z "$container" ] || docker rm "$container" > /dev/null; docker logout ghcr.io > /dev/null' EXIT
           container=$(docker create "$IMAGE" x)
-          trap 'docker rm "$container" > /dev/null' EXIT
           docker cp "$container:/ontology" "$RUNNER_TEMP/ontology"
           python3 "$conformance" index --ontology "$RUNNER_TEMP/ontology" --image "$IMAGE" --output "$GITHUB_WORKSPACE/$CONTRACT_PATH/index.json"
       - name: Token of the argos-by-ahrena app
@@ -116,8 +117,8 @@ jobs:
         with:
           app-id: ${{ vars.ARGOS_APP_ID }}
           private-key: ${{ secrets.app-private-key }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
       - name: Open or update the pull request
         if: steps.bump.outputs.bump == 'true'
         env:
