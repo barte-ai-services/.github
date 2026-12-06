@@ -41,14 +41,14 @@ def git(cwd: Path, *args: str) -> str:
 class Workspace:
     """A repository with a base and a head, and a runner temp directory beside it."""
 
-    def __init__(self, tmp: Path, grow: int = 0) -> None:
+    def __init__(self, tmp: Path, grow: int = 0, attributes: str = "*.secret diff=evil\n", early_big: int = 0) -> None:
         self.repo = tmp / "repo"
         self.temp = tmp / "runner-temp"
         self.repo.mkdir()
         self.temp.mkdir()
         git(self.repo, "init", "-q", "-b", "main")
         (self.repo / "keep.txt").write_text("one\ntwo\n", encoding="utf-8")
-        (self.repo / ".gitattributes").write_text("*.secret diff=evil\n", encoding="utf-8")
+        (self.repo / ".gitattributes").write_text(attributes, encoding="utf-8")
         (self.repo / "x.secret").write_text("a\n", encoding="utf-8")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "base")
@@ -57,13 +57,15 @@ class Workspace:
         (self.repo / "keep.txt").write_text("one\ntwo\nthree-added-line\n", encoding="utf-8")
         (self.repo / "x.secret").write_text("b\n", encoding="utf-8")
         (self.repo / "new.py").write_text("print('hello')\n" * (grow or 1), encoding="utf-8")
+        if early_big:
+            (self.repo / "aaa-big.txt").write_text(("x" * 79 + "\n") * (early_big // 80), encoding="utf-8")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "head")
         self.head = git(self.repo, "rev-parse", "HEAD")
 
     def run(self, script: str, **extra: str) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, "BASE": self.base, "HEAD": self.head, "RUNNER_TEMP": str(self.temp), **extra}
-        return subprocess.run(["bash", "-e", "-c", script], cwd=self.repo, env=env, capture_output=True, text=True)
+        return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=self.repo, env=env, capture_output=True, text=True)
 
 
 class DiffFile(unittest.TestCase):
@@ -118,6 +120,94 @@ class DiffFile(unittest.TestCase):
             ws = Workspace(Path(raw))
             result = ws.run(block("diff-begin", "diff-end"), HEAD="0" * 40)
             self.assertNotEqual(result.returncode, 0)
+
+    def test_gitattributes_of_the_head_cannot_hide_the_lines(self) -> None:
+        """Janus 1: `*.py -diff` (or `binary`) in the head must not turn the lines into "Binary files differ"."""
+        for attributes in ("*.py -diff\n", "*.py binary\n", "* -diff\n"):
+            with self.subTest(attributes=attributes), tempfile.TemporaryDirectory() as raw:
+                ws = Workspace(Path(raw), attributes=attributes)
+                result = ws.run(block("diff-begin", "diff-end"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                diff = (ws.temp / "argos-pr.diff").read_text(encoding="utf-8")
+                self.assertIn("+print('hello')", diff)
+                self.assertIn("+three-added-line", diff)
+                self.assertNotIn("Binary files", diff)
+                self.assertIn("--text", block("diff-begin", "diff-end"))
+
+    def test_the_files_git_treats_as_binary_are_named_in_the_stat(self) -> None:
+        """Janus 1: a real binary is named, not left to look like text."""
+        with tempfile.TemporaryDirectory() as raw:
+            ws = Workspace(Path(raw), attributes="*.py -diff\n")
+            result = ws.run(block("diff-begin", "diff-end"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            stat = (ws.temp / "argos-pr.stat").read_text(encoding="utf-8")
+            self.assertIn("trata como binários", stat)
+            self.assertIn("new.py", stat.split("binários", 1)[1])
+
+    def test_a_cut_diff_is_never_written_whole_and_marks_the_runner(self) -> None:
+        """Janus 3 and 2: head -c bounds the write, and the block says it was cut."""
+        script = block("diff-begin", "diff-end")
+        self.assertIn("| head -c", script)
+        with tempfile.TemporaryDirectory() as raw:
+            ws = Workspace(Path(raw), early_big=20_000)
+            result = ws.run(script.replace("diff_cap=2097152", "diff_cap=4096") + '\necho "truncated=$diff_truncated"')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("truncated=true", result.stdout)
+            diff = (ws.temp / "argos-pr.diff").read_text(encoding="utf-8")
+            self.assertNotIn("print('hello')", diff)  # the real change came after the forced cut
+            lines = diff.splitlines()
+            self.assertTrue(lines[-1].startswith("[DIFF TRUNCADO"))
+            self.assertNotIn("[DIFF TRUNCADO", lines[-2])
+
+    def test_a_small_diff_does_not_mark_the_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            ws = Workspace(Path(raw))
+            result = ws.run(block("diff-begin", "diff-end") + '\necho "truncated=$diff_truncated"')
+            self.assertIn("truncated=false", result.stdout)
+
+    def test_the_stat_is_capped_too(self) -> None:
+        """Janus 3: pr.stat is bounded like pr.diff."""
+        with tempfile.TemporaryDirectory() as raw:
+            ws = Workspace(Path(raw))
+            result = ws.run(block("diff-begin", "diff-end").replace("stat_cap=262144", "stat_cap=20"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            stat = (ws.temp / "argos-pr.stat").read_bytes()
+            self.assertLess(len(stat), 20 + 80)
+            self.assertIn("RESUMO TRUNCADO", stat.decode("utf-8", "replace").splitlines()[-1])
+
+
+class FailClosed(unittest.TestCase):
+    def hold(self, truncated: str, verdict: str = "approve") -> tuple[subprocess.CompletedProcess[str], dict]:
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            (temp / "review.json").write_text(json.dumps({"verdict": verdict, "findings": [], "comment": "ok"}), encoding="utf-8")
+            prelude = 'write_outputs() { echo "write_outputs $*"; }\n'
+            script = prelude + block("hold-begin", "hold-end") + '\necho "continued"'
+            result = subprocess.run(
+                ["bash", "-e", "-c", script],
+                env={**os.environ, "RUNNER_TEMP": raw, "diff_truncated": truncated},
+                capture_output=True,
+                text=True,
+            )
+            return result, json.loads((temp / "review.json").read_text(encoding="utf-8"))
+
+    def test_a_cut_diff_cannot_approve(self) -> None:
+        """Janus 2: when the cap is hit the verdict is a comment, the PR is held, and the opinion says why."""
+        result, review = self.hold("true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("write_outputs comment unknown hold_for_human", result.stdout)
+        self.assertNotIn("continued", result.stdout)
+        self.assertEqual(review["verdict"], "comment")
+        self.assertIn("não aprova", review["comment"])
+
+    def test_an_uncut_diff_goes_on_to_the_verdict_of_the_model(self) -> None:
+        result, review = self.hold("false")
+        self.assertIn("continued", result.stdout)
+        self.assertNotIn("write_outputs", result.stdout)
+        self.assertEqual(review["verdict"], "approve")
+
+    def test_the_hold_comes_before_the_verdict_is_read(self) -> None:
+        self.assertLess(WORKFLOW.index("# hold-begin"), WORKFLOW.index('verdict=$(jq -r \'if (.verdict'))
 
 
 class ManagedClaudeMd(unittest.TestCase):

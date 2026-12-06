@@ -744,21 +744,49 @@ jobs:
           # #93 (#90): the model has no shell, and the objects of the checkout are packed, so it cannot build the diff
           # itself. The runner writes it, before the container and outside the copy at /repo (the Erodos's `git add
           # --all` stays clear of it), and the container gets it as a read-only file. `--no-ext-diff` and
-          # `--no-textconv` keep any driver the head names from running on the runner. A diff over the cap is cut
-          # and says so on its last line, so the model reports the cut instead of a condition it could not check.
+          # `--no-textconv` keep any driver the head names from running on the runner. `--text` renders every file
+          # as text whatever the head's .gitattributes say (`*.py -diff` or `binary` would otherwise turn the lines
+          # into "Binary files differ" and hide the change from a review that is told the diff is complete); the files
+          # git still treats as binary are listed by name at the end of pr.stat. The diff is cut by `head -c`, so a
+          # big diff is never written whole, and says so on its own last line. A cut is a review that did not read
+          # everything: `diff_truncated` makes the verdict below a comment, and the PR is held for a person.
           # The managed CLAUDE.md below, loaded by Claude Code as organization policy (2.1.296, the one in the
           # pinned image), tells the model where the files are. Nothing else changes: no Bash, no write, no token.
           # diff-begin
           diff_file="$RUNNER_TEMP/argos-pr.diff"
           stat_file="$RUNNER_TEMP/argos-pr.stat"
           diff_cap=2097152
-          git diff --no-color --no-ext-diff --no-textconv "$BASE...$HEAD" > "$diff_file" \
-            || { echo "::error::não foi possível gravar o diff $BASE...$HEAD"; exit 1; }
-          git diff --stat --no-color --no-ext-diff --no-textconv "$BASE...$HEAD" > "$stat_file" \
-            || { echo "::error::não foi possível gravar o resumo do diff $BASE...$HEAD"; exit 1; }
+          stat_cap=262144
+          diff_truncated=false
+          # Cut by head: git gets SIGPIPE (141) when the cap is reached, which is not a failure to write the diff.
+          set +e
+          git diff --text --no-color --no-ext-diff --no-textconv "$BASE...$HEAD" | head -c "$((diff_cap + 1))" > "$diff_file"
+          rc=("${PIPESTATUS[@]}")
+          set -e
+          if [ "${rc[0]}" -ne 0 ] && [ "${rc[0]}" -ne 141 ]; then
+            echo "::error::não foi possível gravar o diff $BASE...$HEAD"; exit 1
+          fi
           if [ "$(stat -c %s "$diff_file")" -gt "$diff_cap" ]; then
+            diff_truncated=true
             truncate -s "$diff_cap" "$diff_file"
             printf '\n[DIFF TRUNCADO em %s bytes: as linhas depois deste ponto não estão aqui]\n' "$diff_cap" >> "$diff_file"
+          fi
+          set +e
+          {
+            git diff --stat --text --no-color --no-ext-diff --no-textconv "$BASE...$HEAD" || exit 1
+            binaries="$(git diff --numstat --no-color --no-ext-diff --no-textconv "$BASE...$HEAD" | awk -F'\t' '$1 == "-" && $2 == "-" {print $3}')" || exit 1
+            if [ -n "$binaries" ]; then
+              printf '\nArquivos que o git trata como binários (o conteúdo deles está em pr.diff como texto):\n%s\n' "$binaries"
+            fi
+          } | head -c "$((stat_cap + 1))" > "$stat_file"
+          rc=("${PIPESTATUS[@]}")
+          set -e
+          if [ "${rc[0]}" -ne 0 ] && [ "${rc[0]}" -ne 141 ]; then
+            echo "::error::não foi possível gravar o resumo do diff $BASE...$HEAD"; exit 1
+          fi
+          if [ "$(stat -c %s "$stat_file")" -gt "$stat_cap" ]; then
+            truncate -s "$stat_cap" "$stat_file"
+            printf '\n[RESUMO TRUNCADO em %s bytes]\n' "$stat_cap" >> "$stat_file"
           fi
           chmod a+r "$diff_file" "$stat_file"
           # diff-end
@@ -833,6 +861,20 @@ jobs:
             write_outputs comment unknown "hold_for_human: a saída do modelo trazia um segredo do job" false
             exit 0
           fi
+          # #93 (#90): a diff over the cap was not read whole, and a PR can force that by putting a big file early. A
+          # review that could not read everything cannot approve: the verdict is a comment, which holds the PR, and
+          # the opinion says why. The same write_outputs path as the leak check above.
+          # hold-begin
+          if [ "$diff_truncated" = true ]; then
+            echo "::warning::o diff do PR passou do limite e foi cortado: o parecer vira comentário e o PR fica segurado"
+            fixed=$(jq -r 'if .fixCommit then "true" else "false" end' "$RUNNER_TEMP/review.json")
+            [ "$fixed" = true ] || fixed=false
+            jq '.verdict = "comment" | .comment = ((.comment // "") + "\n\n> O diff deste PR passou do limite de leitura e foi cortado: o Argos não leu tudo e por isso não aprova. O PR fica segurado até uma pessoa revisar o que veio depois do corte.")' \
+              "$RUNNER_TEMP/review.json" > "$RUNNER_TEMP/review.held.json" && mv "$RUNNER_TEMP/review.held.json" "$RUNNER_TEMP/review.json"
+            write_outputs comment unknown "hold_for_human: o diff passou do limite e foi cortado" "$fixed"
+            exit 0
+          fi
+          # hold-end
           # Taken whole, and not cut at the first line: a verdict with a newline in it is not a verdict. (#50)
           verdict=$(jq -r 'if (.verdict | type) == "string" then .verdict else "comment" end' "$RUNNER_TEMP/review.json")
           blocking=$(jq '[.findings[]? | select(.severity == "blocking")] | length' "$RUNNER_TEMP/review.json")
