@@ -1,0 +1,131 @@
+name: ontology-pin-bump
+
+# Reusable: opens the pull request that bumps a component's platform-ontology pin (barte-ai-services/.github#89, plan #91).
+# Every new minor of the platform-ontology leaves red the main of the component that stayed two versions behind
+# (`max_lag: 1` in .ontology/version.yml). This workflow reads the latest semver tag of ghcr.io/barte-ai-services/platform-ontology
+# and its digest (the `Docker-Content-Digest` of the manifest, the multi-arch index when there is one) and compares it with the pin:
+#   - the pin is already on the latest version: the job ends green, with no branch and no pull request;
+#   - the pin is behind: the whole old reference (`platform-ontology:<v>@sha256:<d>`) is replaced by the new one, then the old
+#     digest left over by the new digest, in every file tracked by git, except the contract's index.json and the `exclude`
+#     globs; the index.json is generated again from /ontology of the new image (`ontology_conformance.py index`), and the
+#     change goes to the fixed branch `ci/ontology-pin-bump` as one pull request, created or updated (a single bump PR per repository);
+#   - the old digest is in a file under .github/workflows/: the job fails naming the file. The app has no `workflows`
+#     permission, so such a file has to read the image from version.yml (or be listed in `exclude`).
+# The identity is the app argos-by-ahrena: a pull request opened with it triggers the CI and the Argos of the component,
+# which one opened with the GITHUB_TOKEN does not. The job's github.token is read-only (contents, packages): it logs in to the
+# registry, by stdin, and reads the image by the environment. The app token, minted for this repository only, enters
+# a single step, the push and the pull request API, by the environment and never by argv. The app id is the org variable
+# ARGOS_APP_ID, as argos.yml reads it.
+#
+# The logic is this repository's own scripts, at the commit the caller pinned: the `job` context gives the repository and the
+# sha of this workflow file (`job.workflow_repository`, `job.workflow_sha`), and a second checkout brings .github/scripts
+# into .ontology-pin-bump/ (untracked, so it never enters the commit). Run it on the default branch.
+#
+# Activation in the calling repository (.github/workflows/ontology-pin-bump.yml; pinned by SHA, as every action):
+#   on:
+#     schedule:
+#       - cron: "17 * * * *"
+#     repository_dispatch:
+#       types: [platform-ontology-released]
+#     workflow_dispatch:
+#   permissions: {}
+#   jobs:
+#     bump:
+#       permissions:
+#         contents: read
+#         packages: read
+#       uses: barte-ai-services/.github/.github/workflows/ontology-pin-bump.yml@<sha> # <date or tag>
+#       with:
+#         path: .ontology   # optional, the folder of the contract (the default)
+#         exclude: ""       # optional, globs of tracked files not to rewrite
+#       secrets:
+#         app-private-key: ${{ secrets.ARGOS_APP_PRIVATE_KEY }}
+
+on:
+  workflow_call:
+    inputs:
+      path:
+        description: "The folder of the contract in the calling repository (relative, no `..`)."
+        type: string
+        default: ".ontology"
+      exclude:
+        description: "Globs, separated by space or line break, of tracked files the rewrite must not touch."
+        type: string
+        default: ""
+    secrets:
+      app-private-key:
+        description: "The private key of the argos-by-ahrena app: the caller passes secrets.ARGOS_APP_PRIVATE_KEY."
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  ontology-pin-bump:
+    name: ontology-pin-bump
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout the caller
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Checkout this workflow's scripts at its own commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ontology-pin-bump
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Compare the pin with the latest published version and rewrite it
+        id: bump
+        env:
+          CONTRACT_PATH: ${{ inputs.path }}
+          EXCLUDE: ${{ inputs.exclude }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_pin_bump.py" rewrite \
+            --root "$GITHUB_WORKSPACE" --path "$CONTRACT_PATH" --exclude "$EXCLUDE" --github-output "$GITHUB_OUTPUT"
+      - name: Log in to ghcr
+        if: steps.bump.outputs.bump == 'true'
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Generate the index from the new image
+        if: steps.bump.outputs.bump == 'true'
+        env:
+          CONTRACT_PATH: ${{ inputs.path }}
+          IMAGE: ${{ steps.bump.outputs.image }}
+        run: |
+          set -euo pipefail
+          conformance="$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_conformance.py"
+          container=$(docker create "$IMAGE" x)
+          trap 'docker rm "$container" > /dev/null' EXIT
+          docker cp "$container:/ontology" "$RUNNER_TEMP/ontology"
+          python3 "$conformance" index --ontology "$RUNNER_TEMP/ontology" --image "$IMAGE" --output "$GITHUB_WORKSPACE/$CONTRACT_PATH/index.json"
+      - name: Token of the argos-by-ahrena app
+        id: app
+        if: steps.bump.outputs.bump == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.ARGOS_APP_ID }}
+          private-key: ${{ secrets.app-private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+      - name: Open or update the pull request
+        if: steps.bump.outputs.bump == 'true'
+        env:
+          CONTRACT_PATH: ${{ inputs.path }}
+          REPOSITORY: ${{ github.repository }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_pin_bump.py" open-pr \
+            --root "$GITHUB_WORKSPACE" --path "$CONTRACT_PATH" --repository "$REPOSITORY"

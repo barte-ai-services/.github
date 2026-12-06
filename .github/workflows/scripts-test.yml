@@ -7,6 +7,7 @@ name: scripts-test
 #   - ontology-check.yml, platform-ontology#69: the script and the workflow's contract, offline, against a fake reader;
 #   - agents-block-check.yml and agents-sync.yml, #77: the managed blocks of AGENTS.md and the contract of the two workflows;
 #   - ontology-conformance.yml, #80: the script, the cases and the workflow's contract, offline;
+#   - ontology-pin-bump.yml, #91: the script (registry and forge fakes, temporary git repositories) and the workflow's contract, offline;
 #   - argos.yml, #81: the script of the skill packs (the marketplace, the tarball, the lenses) and the workflow's contract, offline;
 #   - claude-settings-check.yml, #87: the script, the cases and the workflow's contract; the directive cases run the
 #     installer of ahrena-framework main, fetched by a sparse checkout.
@@ -24,6 +25,7 @@ on:
       - ".github/workflows/dependency-audit.yml"
       - ".github/workflows/ontology-check.yml"
       - ".github/workflows/ontology-conformance.yml"
+      - ".github/workflows/ontology-pin-bump.yml"
       - ".github/workflows/scripts-test.yml"
       - ".claude/settings.json"
       - ".codex/config.toml"
@@ -34,6 +36,7 @@ on:
       - "docs/dependency-audit.md"
       - "docs/ontology-check.md"
       - "docs/ontology-conformance.md"
+      - "docs/ontology-pin-bump.md"
 
 permissions:
   contents: read
@@ -83,6 +86,17 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s .github/scripts -p ontology_conformance_test.py -v
+
+  ontology-pin-bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/scripts -p ontology_pin_bump_test.py -v
 
   agents-block:
     runs-on: ubuntu-latest
