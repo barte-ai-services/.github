@@ -338,7 +338,9 @@ jobs:
       # opinion, and the comment, argos:hold and auto-merge stay as they are: an earlier hold stays, and so does
       # an admin's lift after the opinion. The new head's checks are not read again: the ruleset's required
       # checks hold the merge. Any doubt (no app, no opinion, an edited comment, a reviewed commit the checkout
-      # lacks, a header it cannot read, a failure of this step) is a new review.
+      # lacks, a header it cannot read, a failure of this step) is a new review. Only an `approve` with 0
+      # blocking is inherited (#101): a `comment`, a `request_changes` or a count above 0 holds the PR, and
+      # carrying it over a merge of the base would keep the hold for good, so each of them is a new review.
       - name: o parecer herdado, quando o head só mescla a base
         id: inherit
         if: steps.app.outputs.app-slug != ''
@@ -396,7 +398,7 @@ jobs:
           patch() { git diff --binary --no-color --no-ext-diff "$BASE...$1" | git patch-id --verbatim | cut -d' ' -f1; }
           inherited=false
           if [ "$edited_by_others" = false ] && [ -n "$reviewed" ] && [ "$reviewed" != "$HEAD" ] \
-            && [ -n "$verdict" ] && [ -n "$decision" ] && [ -n "$blocking" ] \
+            && [ "$verdict" = approve ] && [ -n "$decision" ] && [ "$blocking" = "0" ] \
             && git cat-file -e "$reviewed^{commit}" 2>/dev/null && merges_only; then
             before="$(patch "$reviewed")"
             if [ -n "$before" ] && [ "$before" = "$(patch "$HEAD")" ]; then
