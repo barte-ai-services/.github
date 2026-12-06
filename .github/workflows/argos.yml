@@ -774,7 +774,8 @@ jobs:
           set +e
           {
             git diff --stat --text --no-color --no-ext-diff --no-textconv "$BASE...$HEAD" || exit 1
-            binaries="$(git diff --numstat --no-color --no-ext-diff --no-textconv "$BASE...$HEAD" | awk -F'\t' '$1 == "-" && $2 == "-" {print $3}')" || exit 1
+            git diff --numstat --no-color --no-ext-diff --no-textconv "$BASE...$HEAD" > "$RUNNER_TEMP/argos-pr.numstat" || exit 1
+            binaries="$(awk -F'\t' '$1 == "-" && $2 == "-" {print $3}' "$RUNNER_TEMP/argos-pr.numstat")"
             if [ -n "$binaries" ]; then
               printf '\nArquivos que o git trata como binários (o conteúdo deles está em pr.diff como texto):\n%s\n' "$binaries"
             fi
@@ -784,6 +785,7 @@ jobs:
           if [ "${rc[0]}" -ne 0 ] && [ "${rc[0]}" -ne 141 ]; then
             echo "::error::não foi possível gravar o resumo do diff $BASE...$HEAD"; exit 1
           fi
+          # A cut stat is advisory only (the diff is the evidence), so it does not hold the review.
           if [ "$(stat -c %s "$stat_file")" -gt "$stat_cap" ]; then
             truncate -s "$stat_cap" "$stat_file"
             printf '\n[RESUMO TRUNCADO em %s bytes]\n' "$stat_cap" >> "$stat_file"
@@ -869,8 +871,16 @@ jobs:
             echo "::warning::o diff do PR passou do limite e foi cortado: o parecer vira comentário e o PR fica segurado"
             fixed=$(jq -r 'if .fixCommit then "true" else "false" end' "$RUNNER_TEMP/review.json")
             [ "$fixed" = true ] || fixed=false
-            jq '.verdict = "comment" | .comment = ((.comment // "") + "\n\n> O diff deste PR passou do limite de leitura e foi cortado: o Argos não leu tudo e por isso não aprova. O PR fica segurado até uma pessoa revisar o que veio depois do corte.")' \
-              "$RUNNER_TEMP/review.json" > "$RUNNER_TEMP/review.held.json" && mv "$RUNNER_TEMP/review.held.json" "$RUNNER_TEMP/review.json"
+            note='O diff deste PR passou do limite de leitura e foi cortado: o Argos não leu tudo e por isso não aprova. O PR fica segurado até uma pessoa revisar o que veio depois do corte.'
+            if ! jq --arg note "$note" '
+                (.comment | if type == "string" then . else "" end) as $c
+                | .verdict = "comment"
+                | .comment = (if ($c | startswith("<!-- ahrena-review -->")) then $c
+                              else "<!-- ahrena-review -->\n**Argos** · verdict `comment`\n\n" + $c end) + "\n\n> " + $note' \
+              "$RUNNER_TEMP/review.json" > "$RUNNER_TEMP/review.held.json"; then
+              jq -n --arg note "$note" '{verdict: "comment", findings: [], comment: ("<!-- ahrena-review -->\n**Argos** · verdict `comment`\n\n" + $note)}' > "$RUNNER_TEMP/review.held.json"
+            fi
+            mv "$RUNNER_TEMP/review.held.json" "$RUNNER_TEMP/review.json"
             write_outputs comment unknown "hold_for_human: o diff passou do limite e foi cortado" "$fixed"
             exit 0
           fi

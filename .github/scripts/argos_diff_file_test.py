@@ -200,6 +200,17 @@ class FailClosed(unittest.TestCase):
         self.assertEqual(review["verdict"], "comment")
         self.assertIn("não aprova", review["comment"])
 
+    def test_a_cut_review_without_a_marked_comment_still_gets_the_marker_and_the_note(self) -> None:
+        for body in ({"verdict": "approve"}, {"verdict": "approve", "comment": {"x": 1}}):
+            with tempfile.TemporaryDirectory() as raw:
+                (Path(raw) / "review.json").write_text(json.dumps(body), encoding="utf-8")
+                script = 'write_outputs() { :; }\n' + block("hold-begin", "hold-end")
+                subprocess.run(["bash", "-e", "-c", script], env={**os.environ, "RUNNER_TEMP": raw, "diff_truncated": "true"}, check=True)
+                review = json.loads((Path(raw) / "review.json").read_text(encoding="utf-8"))
+                self.assertTrue(review["comment"].startswith("<!-- ahrena-review -->"))
+                self.assertIn("não aprova", review["comment"])
+                self.assertEqual(review["verdict"], "comment")
+
     def test_an_uncut_diff_goes_on_to_the_verdict_of_the_model(self) -> None:
         result, review = self.hold("false")
         self.assertIn("continued", result.stdout)
