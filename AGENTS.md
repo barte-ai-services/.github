@@ -3,7 +3,7 @@
 <!-- barte:handbook:start -->
 ## Handbook de engenharia da Barte
 
-Este repositório segue o [Barte AI Services Handbook](https://bookish-adventure-9ek13w4.pages.github.io/), interno à org, cuja fonte é o repositório [`barte-ai-services/ai-services-handbook`](https://github.com/barte-ai-services/ai-services-handbook). Este bloco mora em `agents/handbook-block.md` do `barte-ai-services/.github`. Toda IA que trabalha aqui o segue e o consulta antes de trabalho de engenharia: pelo site, ou pelo MCP do handbook (`barte-handbook`) quando ele estiver registrado no repositório. Em conflito, o handbook vence, exceto onde um ADR deste repositório, em `docs/architecture/decisions/`, diz o contrário.
+Este repositório segue o handbook de engenharia da Barte, publicado na [documentação do Backstage](https://backstage.barte.ai/docs), aberta a toda conta barte.com, cuja fonte é o `docs/` do repositório [`barte-ai-services/backstage`](https://github.com/barte-ai-services/backstage/tree/main/docs). Este bloco mora em `agents/handbook-block.md` do `barte-ai-services/.github`. Toda IA que trabalha aqui o segue e o consulta antes de trabalho de engenharia: pelo site, ou pelo MCP `docs` do Brain (as ferramentas `docs_*`, pelo Entry) quando ele estiver registrado no repositório. Em conflito, o handbook vence, exceto onde um ADR deste repositório, em `docs/architecture/decisions/`, diz o contrário.
 
 - **Plano primeiro.** Trabalho que pede mais de um PR começa num plano, aprovado numa sub-issue `plan` própria, antes de construir. Cada PR leva `Refs #<plano>`; o último PR fecha o plano, e o último PR do último plano fecha a issue mãe.
 - **Issue primeiro.** Toda mudança nasce numa issue com critérios `AC-n`, e cada critério tem um teste que nomeia `#<issue>/AC-<n>`.

@@ -6,6 +6,7 @@ name: scripts-test
 #     lockfiles, which downloads the pinned osv-scanner and queries api.osv.dev;
 #   - ontology-check.yml, platform-ontology#69: the script and the workflow's contract, offline, against a fake reader;
 #   - agents-block-check.yml and agents-sync.yml, #77: the managed blocks of AGENTS.md and the contract of the two workflows;
+#   - handbook-check.yml, #71: the handbook block points to the /docs zone of the Backstage and to the MCP `docs`;
 #   - ontology-conformance.yml, #80: the script, the cases and the workflow's contract, offline;
 #   - ontology-pin-bump.yml, #91: the script (registry and forge fakes, temporary git repositories) and the workflow's contract, offline;
 #   - argos.yml, #81: the script of the skill packs (the marketplace, the tarball, the lenses) and the workflow's contract, offline;
@@ -26,6 +27,7 @@ on:
       - ".github/workflows/ci.yml"
       - ".github/workflows/claude-settings-check.yml"
       - ".github/workflows/dependency-audit.yml"
+      - ".github/workflows/handbook-check.yml"
       - ".github/workflows/ontology-check.yml"
       - ".github/workflows/ontology-conformance.yml"
       - ".github/workflows/ontology-pin-bump.yml"
@@ -67,6 +69,17 @@ jobs:
       # Only this module: the test_argos_*.py of the folder are not run by this job (the argos-hold job runs test_argos_release.py).
       - run: python3 -m unittest discover -s .github/scripts -p dependency_audit_test.py -v
       - run: bash .github/scripts/test-dependency-audit.sh
+
+  handbook-block:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/scripts -p handbook_block_test.py -v
 
   ontology-check:
     runs-on: ubuntu-latest
