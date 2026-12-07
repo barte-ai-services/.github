@@ -1,0 +1,62 @@
+name: dependabot-auto-merge
+
+# Reusable: liga o auto-merge (squash) no PR do dependabot quando a atualização é patch ou minor (#110).
+#
+# O reusable do Argos pula o dependabot[bot], e o auto-merge.yml da org só liga o que o Argos aprovou, então
+# a dependência ficava esperando um clique. Aqui o auto-merge é ligado e o GitHub só mescla quando os checks
+# obrigatórios do ruleset do repositório passam. Major fica de fora e espera revisão, e PR de outro autor é ignorado.
+#
+# Ativação no repo chamador (.github/workflows/dependabot-auto-merge.yml). O gatilho é pull_request_target, porque o
+# token de um pull_request do dependabot é somente leitura. O workflow não faz checkout nem roda código do PR.
+#   on:
+#     pull_request_target:
+#       types: [opened, reopened, synchronize]
+#   permissions:
+#     contents: write
+#     pull-requests: write
+#   jobs:
+#     dependabot:
+#       if: github.event.pull_request.user.login == 'dependabot[bot]'
+#       uses: barte-ai-services/.github/.github/workflows/dependabot-auto-merge.yml@<sha>
+#
+# O repositório precisa de allow_auto_merge ligado; sem ele o passo avisa e o PR espera um humano.
+
+on:
+  workflow_call:
+    inputs:
+      update-types:
+        description: "Tipos de atualização que recebem auto-merge, separados por vírgula."
+        type: string
+        default: "version-update:semver-patch,version-update:semver-minor"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  enable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    steps:
+      - name: metadados da atualização
+        id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: liga o auto-merge de patch e minor
+        if: contains(format(',{0},', inputs.update-types), format(',{0},', steps.meta.outputs.update-type))
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          if gh pr merge --auto --squash "$PR_URL" 2>"$RUNNER_TEMP/merge.err"; then
+            echo "auto-merge ligado: o PR entra quando os checks obrigatórios passarem" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::o auto-merge não foi ligado, e o PR espera um humano: $(head -n1 "$RUNNER_TEMP/merge.err")"
+          fi
+
+      - name: major fica para revisão
+        if: ${{ !contains(format(',{0},', inputs.update-types), format(',{0},', steps.meta.outputs.update-type)) }}
+        run: echo "atualização ${{ steps.meta.outputs.update-type }}: sem auto-merge, espera revisão" >> "$GITHUB_STEP_SUMMARY"
