@@ -435,7 +435,7 @@ class CheckRun(unittest.TestCase):
         root = Path(self.tmp.name)
         self.calls = root / "calls.txt"
         self.reason = root / "reason.txt"
-        # A shell function stands in for gh, so the test needs no executable file (a temp dir may be noexec).
+        # A shell function stands in for gh, so the test needs no executable file (a temp dir may be noexec). (#108)
         fake_gh = 'gh() { printf \'%s\\n\' "$*" >> "$FAKE_GH_CALLS"; }\n'
         self.script = fake_gh + step_script(WORKFLOW.read_text(), "Publishes argos/verdict")
 

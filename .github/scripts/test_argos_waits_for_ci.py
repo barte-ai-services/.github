@@ -263,7 +263,9 @@ class TheStepInTheWorkflow(unittest.TestCase):
         template = (Path(__file__).resolve().parents[2] / "workflow-templates" / "argos.yml").read_text(encoding="utf-8")
         for scope in ("actions", "checks", "statuses"):
             self.assertIn(f"#     {scope}: read", TEXT)
-            self.assertIn(f"\n  {scope}: read", template)
+            if scope != "checks":
+                self.assertIn(f"\n  {scope}: read", template)
+        self.assertIn("\n  checks: write", template)  # the reusable's verdict job creates the argos/verdict check (#108)
 
 
 if __name__ == "__main__":

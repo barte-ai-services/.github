@@ -50,19 +50,19 @@ from typing import Any
 
 HOLD = "argos:hold"
 ARGOS = "argos-by-ahrena[bot]"
-# The reusable adds and lifts the hold with the Argos app's token (barte-ai-services/.github#45).
+# The reusable adds and lifts the hold with the Argos app's token (#45).
 REUSABLE = ARGOS
 MARKER = "<!-- ahrena-review -->"
 HEADER = re.compile(r"^\*\*Verdict:\*\*.*$", re.MULTILINE)
 APPROVE = re.compile(r"^\*\*Verdict:\*\*\s*`approve`")
-# The Erodos pushed a commit: the opinion is about a head that is no longer the PR's.
+# The Erodos pushed a commit: the opinion is about a head that is no longer the PR's. (#108)
 FIXED = re.compile(r"\*\*Decisor:\*\*\s*`fixed[:`]")
-# The runtime's count line, the line right after the header and a blank one:
-# "🔴 **0** bloqueantes · 🟡 **2** warnings". Anchored there, a count line anywhere else (in
-# the findings table, in the opinion, or after a newline smuggled into the decision) never
-# stands in for it.
+# The runtime's count line, the line right after the header and a blank one: (#108)
+# "🔴 **0** bloqueantes · 🟡 **2** warnings". Anchored there, a count line anywhere else (in (#108)
+# the findings table, in the opinion, or after a newline smuggled into the decision) never (#108)
+# stands in for it. (#108)
 BLOCKERS = re.compile(r"^\*\*Verdict:\*\*[^\n]*\n\n🔴 \*\*(\d+)\*\* bloqueante", re.MULTILINE)
-# The reusable appends this line last, after the model's text.
+# The reusable appends this line last, after the model's text. (#108)
 FOOTER = re.compile(r"^<sub>commit ([0-9a-f]{40}) · ", re.MULTILINE)
 
 
@@ -70,7 +70,7 @@ FOOTER = re.compile(r"^<sub>commit ([0-9a-f]{40}) · ", re.MULTILINE)
 class Review:
     body: str
     updated_at: str
-    # No one but the Argos edited the comment: editing does not change the author.
+    # No one but the Argos edited the comment: editing does not change the author. (#108)
     trusted: bool
 
 
@@ -87,13 +87,13 @@ class PullRequest:
     draft: bool
     held: bool
     head: str
-    # The latest review comment of the CI Argos, if there is one.
+    # The latest review comment of the CI Argos, if there is one. (#108)
     review: Review | None
-    # The latest argos:hold label event on the timeline, if there is one.
+    # The latest argos:hold label event on the timeline, if there is one. (#108)
     hold_event: HoldEvent | None
-    # The result of the Argos job in this run; skipped on a label event.
+    # The result of the Argos job in this run; skipped on a label event. (#108)
     argos_result: str
-    # The head only merges the base into the commit the review names: same diff against the base.
+    # The head only merges the base into the commit the review names: same diff against the base. (#108)
     same_diff: bool = False
 
 
@@ -143,8 +143,8 @@ def lifted_by_admin(pr: PullRequest) -> bool:
 
 def decide(pr: PullRequest) -> Verdict:
     event = pr.hold_event
-    # The reusable lifts the hold only when the Argos approves the head with 0 blockers, so
-    # a removal under the app's identity counts only when the comment says exactly that.
+    # The reusable lifts the hold only when the Argos approves the head with 0 blockers, so (#108)
+    # a removal under the app's identity counts only when the comment says exactly that. (#108)
     approved = approves(pr.review, pr.head, pr.same_diff)
     lifted_by_reusable = event is not None and event.by_reusable and approved
     if (
@@ -177,8 +177,8 @@ def decide(pr: PullRequest) -> Verdict:
     return Verdict(False, f"the CI Argos has not approved {pr.head}")
 
 
-# Any: gh api returns JSON whose shape depends on the endpoint; each caller reads the
-# fields it needs, and a missing one raises, which fails the check.
+# Any: gh api returns JSON whose shape depends on the endpoint; each caller reads the (#108)
+# fields it needs, and a missing one raises, which fails the check. (#108)
 def gh(*args: str) -> Any:
     out = subprocess.run(["gh", "api", *args], check=True, capture_output=True, text=True).stdout
     return json.loads(out) if out.strip() else None
@@ -189,14 +189,14 @@ def pages(path: str) -> list[Any]:
 
 
 def is_admin(repo: str, login: str) -> bool:
-    # The permission today, not at the time of the label event: a demoted admin's old
-    # lift stops counting, which errs toward failing.
+    # The permission today, not at the time of the label event: a demoted admin's old (#108)
+    # lift stops counting, which errs toward failing. (#108)
     try:
         permission = gh(f"repos/{repo}/collaborators/{login}/permission").get("permission")
         return bool(permission == "admin")
     except subprocess.CalledProcessError as error:
-        # A bot is not a collaborator, and the endpoint answers 404. Any other failure
-        # stops the check, rather than reading an admin as no one and restoring the hold.
+        # A bot is not a collaborator, and the endpoint answers 404. Any other failure (#108)
+        # stops the check, rather than reading an admin as no one and restoring the hold. (#108)
         if "HTTP 404" in error.stderr:
             return False
         raise
@@ -243,7 +243,7 @@ def same_diff(base: str, commit: str, head: str, cwd: str | None = None) -> bool
     """The head only merges the base into the commit, cleanly, and keeps its diff."""
     if commit == head:
         return False
-    # A force push can take the reviewed commit away; then there is nothing to compare.
+    # A force push can take the reviewed commit away; then there is nothing to compare. (#108)
     if git(cwd, "cat-file", "-e", f"{commit}^{{commit}}").returncode != 0:
         return False
     if not merges_only(base, commit, head, cwd):
@@ -252,7 +252,7 @@ def same_diff(base: str, commit: str, head: str, cwd: str | None = None) -> bool
         before = patch_id(base, commit, cwd)
         return before != "" and before == patch_id(base, head, cwd)
     except subprocess.CalledProcessError:
-        # A diff git cannot make is not the same diff; the check fails with its reason.
+        # A diff git cannot make is not the same diff; the check fails with its reason. (#108)
         return False
 
 
@@ -277,9 +277,9 @@ def trusted(node_id: str) -> bool:
     )
     nodes = [page["data"]["node"] for page in responses]
     if any(node is None for node in nodes):
-        # The comment was deleted after it was listed.
+        # The comment was deleted after it was listed. (#108)
         return False
-    # Every edit, not only the latest: the Argos edits its comment on every push.
+    # Every edit, not only the latest: the Argos edits its comment on every push. (#108)
     return all(
         edit["editor"] is not None and edit["editor"]["login"] == node["author"]["login"]
         for node in nodes
