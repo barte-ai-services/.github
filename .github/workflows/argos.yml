@@ -14,8 +14,8 @@ name: argos
 # wait off. Only a run of the caller's own repository counts, and the job names, which the head's ci.yml writes,
 # reach the Argos without control characters and cut at 100 characters. `actions: read` also reaches the
 # github.token the container gets as GH_TOKEN: it reads the repository's runs, logs and artifacts. The model has no
-# Bash, WebFetch or /proc there, so it cannot use the token; a separate job with its own permissions would keep it
-# out, but a reusable job that asks for more than the caller gives fails, and callers differ (issues: write).
+# Bash, WebFetch or /proc there, so it cannot use the token; the job declares only the permissions it uses, without
+# checks: write (#112).
 #
 # O Argos só lê: as ferramentas dele são Read, Grep e Glob, ele não sobe a aplicação, não builda e não roda
 # teste.
@@ -287,11 +287,12 @@ on:
         description: "O token da Cloudflare, com escopo Workers AI, com que o Decisor pergunta ao Clef."
         required: false
 
-# Sem permissions aqui: o job herda as do caller. Um caller que dá issues: write abre os follow-ups com o
-# github.token; um reusable que pedisse issues: write derrubaria todo caller que não a dá. Por isso o caller
-# tem de declarar um bloco permissions explícito, com contents: read, pull-requests: write e, se quiser os
-# follow-ups, issues: write, como o template: sem ele, o job herdaria o token padrão do repositório, que vai
-# para o contêiner do Argos como GH_TOKEN.
+# #112: cada job declara as próprias permissions, e nenhum herda as do caller. O token do job `review` vai ao
+# contêiner do Argos e do Erodos como GH_TOKEN; com `checks: write` herdado ele poderia criar um check run
+# `argos/verdict` verde. Por isso `review` pede só o conjunto que o cabeçalho e o template documentam, sem
+# `checks: write`, e só o job `verdict` o tem. Um reusable que pede mais do que o caller dá falha, então o caller
+# tem de dar ao menos esse conjunto: contents: read, pull-requests: write, issues: write (os follow-ups),
+# actions: read, checks: read e statuses: read, mais checks: write para o `verdict`, como o template.
 
 jobs:
   review:
@@ -310,6 +311,22 @@ jobs:
     # Vazio, o input vira null e o job não declara environment. A doc não diz o que um environment vazio faz; (#50)
     # null é o valor de uma expressão que deixa o campo sem valor. (#50)
     environment: ${{ inputs.environment || null }}
+    # #112: only what the steps below use, and never `checks: write`: this token reaches the Argos and Erodos
+    # container as GH_TOKEN, and with it the model could publish a green `argos/verdict`. The Erodos's push and
+    # the merge use the app's token, which does not depend on these.
+    permissions:
+      # The checkout, and the lenses' script read from this reusable's commit (#112).
+      contents: read
+      # The opinion comment, the PR's labels and argos:hold when the org has no app, and the Argos's reads (#112).
+      pull-requests: write
+      # The follow-up issues, opened with this token while the app has no Issues: write (#112).
+      issues: write
+      # The caller's ci run and its jobs, which the Argos waits for before the opinion (#62, #112).
+      actions: read
+      # The result of the head's other checks, which the Argos reads when there is no ci run to wait for (#112).
+      checks: read
+      # The commit statuses of the head, read together with the checks (#112).
+      statuses: read
     runs-on: ubuntu-latest
     # The review's 30 min, after up to 40 min of waiting for the ci (#62).
     timeout-minutes: 75
