@@ -13,6 +13,8 @@ name: scripts-test
 #   - argos.yml, #93: the diff of the PR as a read-only file and the managed CLAUDE.md that points to it, offline;
 #   - argos.yml, #100: the hold only with a published opinion (the condition and the script), and, for the helpers it
 #     shares, the release test (test_argos_release.py), offline;
+#   - argos.yml, #108: the verdict job that publishes argos/verdict (the decision, the git fixtures for the head that
+#     only merges the base, the workflow's contract and the check run step against a fake gh), offline;
 #   - claude-settings-check.yml, #87: the script, the cases and the workflow's contract; the directive cases run the
 #     installer of ahrena-framework main, fetched by a sparse checkout.
 on:
@@ -159,6 +161,18 @@ jobs:
       # argos_hold_test.py imports the helpers of test_argos_release.py, which this plan edits: both run.
       - run: python3 -m unittest discover -s .github/scripts -p argos_hold_test.py -v
       - run: python3 -m unittest discover -s .github/scripts -p test_argos_release.py -v
+
+  argos-verdict-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      # The git fixtures need git 2.38 or newer (merge-tree --write-tree, patch-id --verbatim), which ubuntu-latest has.
+      - run: python3 -m unittest discover -s .github/scripts -p argos_verdict_test.py -v
 
   claude-settings:
     runs-on: ubuntu-latest
