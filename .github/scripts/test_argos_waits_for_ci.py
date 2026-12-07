@@ -261,8 +261,10 @@ class TheStepInTheWorkflow(unittest.TestCase):
     def test_the_header_asks_the_caller_for_actions_read(self) -> None:
         """#62/AC-4: and keeps checks: read and statuses: read, which the Argos reads without a run to wait for."""
         template = (Path(__file__).resolve().parents[2] / "workflow-templates" / "argos.yml").read_text(encoding="utf-8")
-        for scope in ("actions", "checks", "statuses"):
+        for scope in ("actions", "statuses"):
             self.assertIn(f"#     {scope}: read", TEXT)
+        self.assertIn("#     checks: write", TEXT)  # the caller example grants what the verdict job requires (#108)
+        for scope in ("actions", "checks", "statuses"):
             if scope != "checks":
                 self.assertIn(f"\n  {scope}: read", template)
         self.assertIn("\n  checks: write", template)  # the reusable's verdict job creates the argos/verdict check (#108)
