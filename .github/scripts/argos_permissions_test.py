@@ -35,17 +35,17 @@ def jobs() -> dict[str, list[str]]:
 
 def permissions(job: list[str]) -> dict[str, str] | None:
     """The job's own `permissions:` block as a scope-to-level map, or None when it declares none."""
-    for index, line in enumerate(job):
-        if line == "    permissions:":
-            scopes: dict[str, str] = {}
-            for entry in job[index + 1:]:
-                match = re.fullmatch(r"      ([a-z-]+): (read|write|none)(?: +#.*)?", entry)
-                if match:
-                    scopes[match.group(1)] = match.group(2)
-                elif entry.strip() and not entry.strip().startswith("#"):
-                    break
-            return scopes
-    return None
+    if "    permissions:" not in job:
+        return None
+    start = job.index("    permissions:") + 1
+    scopes: dict[str, str] = {}
+    for entry in job[start:]:
+        match = re.fullmatch(r"      ([a-z-]+): (read|write|none)(?: +#.*)?", entry)
+        if match:
+            scopes[match.group(1)] = match.group(2)
+        elif entry.strip() and not entry.strip().startswith("#"):
+            break
+    return scopes
 
 
 class ArgosPermissions(unittest.TestCase):

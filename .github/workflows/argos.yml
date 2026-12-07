@@ -8,9 +8,10 @@ name: argos
 # prompt and the Decisor's dossier. On a push, an opened or a reopened, runs created before the event do not count
 # (the API may list the old run first); a ready_for_review starts no run, so the head's last one counts. A red ci
 # reaches the Argos as a red check, which it holds as a blocker. The job reads the runs with the github.token, so the
-# caller gives `actions: read` (the Argos app has no Actions permission). Without it, without the workflow, or with
-# no run of the head in 5 min, the step warns and the Argos reviews as before; a ci that does not finish in 40 min
-# reaches it as timed_out. A caller that passes `checks` itself waits for nothing here; `ci-workflow: ''` turns the
+# caller gives `actions: read` (the Argos app has no Actions permission); a caller that does not grant it makes the
+# workflow fail to start. Without the ci workflow, or with no run of the head in 5 min, the step warns and the
+# Argos reviews as before; a ci that does not finish in 40 min reaches it as timed_out. A caller that passes
+# `checks` itself waits for nothing here; `ci-workflow: ''` turns the
 # wait off. Only a run of the caller's own repository counts, and the job names, which the head's ci.yml writes,
 # reach the Argos without control characters and cut at 100 characters. `actions: read` also reaches the
 # github.token the container gets as GH_TOKEN: it reads the repository's runs, logs and artifacts. The model has no
@@ -22,9 +23,9 @@ name: argos
 #
 # Desde a v1.3.0, o Argos lê o resultado das outras checagens do commit antes de dar o parecer, e espera
 # até 15 min que elas terminem. Uma checagem vermelha vira achado bloqueante e o PR fica para uma pessoa.
-# Para ler, o caller dá ao workflow `checks: read` e `statuses: read`. Sem essas permissões, o Argos revisa
-# como antes e o comentário diz que o parecer não considera o CI. O reusable não pede as duas permissões:
-# um reusable que pede mais do que o caller dá derruba o workflow.
+# Para ler, o caller dá ao workflow o conjunto inteiro: contents: read, pull-requests: write, issues: write,
+# checks: write, statuses: read e actions: read. Sem qualquer uma delas, o workflow não começa, porque um
+# reusable que pede mais do que o caller dá derruba o workflow, sem degradar.
 #
 # The deterministic pipeline's results can also come from the caller, in the input `checks` (#60): the JSON of
 # `toJSON(needs)` or an array of {name, conclusion, url?, summary?}. The Argos reads it as the file `--checks`,
@@ -71,8 +72,9 @@ name: argos
 # revisão. Num repo com o auto-merge desligado (o template), ou sem o app, o passo avisa e o PR espera um
 # humano. Para desligar num repo, o caller passa auto-merge: false; para desligar o autofix, fix: false. O app
 # precisa de Contents: write e Pull requests: write. Os follow-ups saem com o token do app quando ele tem
-# Issues: write; senão, com o github.token, quando o caller dá issues: write; senão, ficam listados no parecer
-# e o merge segue igual. O hold, quando existe, é aplicado e removido pelo app.
+# Issues: write; senão, com o github.token, porque o caller dá issues: write, que o workflow exige; se o
+# follow-up falha, fica listado no parecer e o merge segue igual. O hold, quando existe, é aplicado e removido
+# pelo app.
 #
 # Precisa da variable de org CLOUDFLARE_ACCOUNT_ID e do secret CLOUDFLARE_API_TOKEN (escopo Workers AI).
 # Sem eles, ou com o Clef fora, a decisão é hold_for_human, e a review sai do mesmo jeito.
@@ -93,7 +95,7 @@ name: argos
 #     contents: read
 #     pull-requests: write
 #     issues: write   # os follow-ups, enquanto o app do Argos não tem Issues: write
-#     checks: read    # o resultado do CI, que o Argos lê quando não há execução do ci para esperar
+#     checks: write   # o resultado do CI, que o Argos lê, e o check argos/verdict do job verdict (#108)
 #     statuses: read
 #     actions: read   # o ci do head, que o Argos espera e lê antes do parecer (#62)
 #   jobs:
