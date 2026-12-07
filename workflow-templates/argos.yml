@@ -5,13 +5,13 @@ name: argos
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
 
 permissions:
   contents: read
   pull-requests: write
   issues: write # os follow-ups dos warnings, enquanto o app do Argos não tem Issues: write
-  checks: read # o resultado do CI, que o Argos lê quando não há execução do ci para esperar
+  checks: write # cria o check run argos/verdict (#108) e lê o resultado do CI
   statuses: read
   actions: read # o ci do head, que o Argos espera e lê antes do parecer
 

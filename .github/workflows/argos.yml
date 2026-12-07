@@ -210,6 +210,26 @@ name: argos
 # the runner outside the copy, and a managed CLAUDE.md (/etc/claude-code/CLAUDE.md, read-only, next to the managed
 # settings) tells the model where it is. No Bash, no write permission and no token are added.
 
+# #108: the argos/verdict check. The reusable's `verdict` job turns the Argos's opinion into the check run
+# `argos/verdict`, with the rule the Backstage had in its own caller: green only with the Argos's approve of the
+# current head with 0 blockers (or of a commit the head only merges the base into), and no `argos:hold`, or when an
+# admin lifted the hold after the Argos last spoke. A caller that calls this workflow gets the check without
+# copying a script. What the caller has to do:
+#   - give `checks: write` besides the `contents: read` and `pull-requests: write` it gives today (the `verdict`
+#     job creates the check run, and a reusable job that asks for more than the caller gives fails);
+#   - call the workflow on `labeled` and `unlabeled` too, not only on opened, synchronize, reopened and
+#     ready_for_review: the verdict recomputes on them (an admin who lifts `argos:hold` sees the check change; anyone
+#     else gets the label back), while the review does not run on them;
+#   - pass `pipeline-result: ${{ needs.pipeline.result }}` when it has a job that gates the review (the ci wait of
+#     the Backstage's caller): a `failure` or `cancelled` result skips the review and fails the check, whatever an
+#     admin lifted before.
+# The check run is named exactly `argos/verdict` and made by GitHub Actions (the integration the ruleset requires),
+# because a reusable job shows up as `<caller job> / <job>`, which no ruleset can name. The script is downloaded from
+# the commit of this workflow (job.workflow_sha, 40 hex), to $RUNNER_TEMP, and run with `python3 -I`: never from the
+# PR's checkout, which is only data. A fork's PR fails the job and reads nothing of the fork. If the script step
+# fails, hangs or the job dies before it, the last step still creates the check run, as failure; if even that does
+# not happen, the check stays pending, and the ruleset does not let it merge.
+
 on:
   workflow_call:
     inputs:
@@ -243,6 +263,10 @@ on:
         default: ci.yml
       checks:
         description: "The deterministic pipeline's results, as JSON (`toJSON(needs)` or an array of {name, conclusion}). Empty: the Argos reads the commit's checks from the API, as before."
+        type: string
+        default: ""
+      pipeline-result:
+        description: "The result of the caller's job that gates the review (`needs.pipeline.result`). `failure` or `cancelled`: the review does not run and argos/verdict fails (#108). Empty: no such job."
         type: string
         default: ""
       skill-packs:
@@ -280,6 +304,9 @@ jobs:
       && !github.event.pull_request.draft
       && github.event.pull_request.user.login != 'dependabot[bot]'
       && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.action != 'labeled'
+      && github.event.action != 'unlabeled'
+      && !contains(fromJSON('["failure", "cancelled"]'), inputs.pipeline-result)
     # Vazio, o input vira null e o job não declara environment. A doc não diz o que um environment vazio faz; (#50)
     # null é o valor de uma expressão que deixa o campo sem valor. (#50)
     environment: ${{ inputs.environment || null }}
@@ -1149,3 +1176,95 @@ jobs:
         run: |
           echo "::error::o Argos achou $BLOCKING problema(s) blocking; o parecer está no PR"
           exit 1
+
+  # The required check (#108). Never skipped: a skipped job counts as passing for the ruleset, so a draft, a skipped
+  # review or a failed one all report a failing check. The job runs on labeled and unlabeled too, where the review
+  # is skipped (its result `skipped` is not a failure), to read the hold again.
+  verdict:
+    needs: review
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # Reads the comments and the timeline, and puts argos:hold back.
+      pull-requests: write
+      # Creates the check run argos/verdict.
+      checks: write
+    steps:
+      - name: Fails for a fork
+        if: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          echo "Um PR de fork não recebe revisão nem veredito aqui." >&2
+          echo "A pull request from a fork gets no review and no verdict here." >&2
+          echo "Empurre a branch para este repositório para receber o check." >&2
+          exit 1
+      # The whole history with the file contents, so the check can tell a head that only merges the base into the
+      # reviewed commit (#235). Not sparse: a sparse checkout fetches no blobs outside its paths, and without
+      # credentials git diff cannot fetch them later. Only data: nothing in it is run.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        with:
+          path: pr
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # The script comes from the commit of this reusable, never from the PR (same as the lenses' script).
+      - name: o script do veredito, do commit deste reusable
+        if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::argos/verdict: o commit deste reusable não veio como SHA de 40 hex (job.workflow_sha)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/argos-verdict-bin"
+          gh api "repos/barte-ai-services/.github/contents/.github/scripts/argos_verdict.py?ref=$WORKFLOW_SHA" \
+            -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/argos-verdict-bin/argos_verdict.py"
+          echo "argos/verdict: script de barte-ai-services/.github@$WORKFLOW_SHA"
+      # `python3 -I`: no PYTHON* variable, no user site, nothing from the working directory on sys.path.
+      - name: Decides the verdict
+        id: decide
+        if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        working-directory: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          ARGOS_RESULT: ${{ contains(fromJSON('["failure", "cancelled"]'), inputs.pipeline-result) && inputs.pipeline-result || needs.review.result }}
+          VERDICT_REASON_FILE: ${{ runner.temp }}/argos-verdict-reason.txt
+        run: python3 -I "$RUNNER_TEMP/argos-verdict-bin/argos_verdict.py"
+      # The check the ruleset requires, named exactly argos/verdict (a reusable job would show up as
+      # `<caller job> / verdict`). It runs after a failed, cancelled or skipped step too, and then it is failure.
+      - name: Publishes argos/verdict
+        if: ${{ always() && github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          DECIDE_OUTCOME: ${{ steps.decide.outcome }}
+          REASON_FILE: ${{ runner.temp }}/argos-verdict-reason.txt
+        run: |
+          set -euo pipefail
+          conclusion=failure
+          reason="o veredito não terminou: o script falhou, travou ou o job caiu antes dele"
+          if [ "$DECIDE_OUTCOME" = success ]; then
+            conclusion=success
+            reason="o Argos liberou o head"
+          fi
+          if [ -s "$REASON_FILE" ]; then
+            reason="$(head -n1 "$REASON_FILE" | cut -c1-1000)"
+          fi
+          gh api -X POST "repos/$REPO/check-runs" \
+            -f name=argos/verdict \
+            -f head_sha="$HEAD" \
+            -f status=completed \
+            -f conclusion="$conclusion" \
+            -f output[title]="argos/verdict: $conclusion" \
+            -f output[summary]="$reason"
+          echo "argos/verdict: $conclusion: $reason"
