@@ -21,6 +21,30 @@ name: ontology-pin-bump
 # sha of this workflow file (`job.workflow_repository`, `job.workflow_sha`), and a second checkout brings .github/scripts
 # into .ontology-pin-bump/ (untracked, so it never enters the commit). Run it on the default branch.
 #
+# Optional `post-rewrite-script` (barte-ai-services/.github#125, plan #126): the path, relative to the calling repository's
+# root, of a script of the caller that runs once the pin is rewritten and the index is generated, before the app token
+# exists, so what it changes goes into the same pull request (a component that checks the wheel of the ontology at build
+# time updates what holds the wheel's hash there). Unset, no step is added and nothing changes.
+#   - It must be a regular file tracked by git with the executable bit (mode 100755; `git add --chmod=+x`): no absolute
+#     path, no `..`, no symlink, no submodule, no directory, no untracked file. The check runs before the rewrite (the
+#     job fails fast) and again right before the script runs. The script is run directly, so its shebang picks the
+#     interpreter. It runs at the root of the caller's checkout.
+#   - It receives, in the environment: ONTOLOGY_VERSION (the new version, e.g. 0.64.0), ONTOLOGY_IMAGE (the new image
+#     reference, `ghcr.io/barte-ai-services/platform-ontology:<v>@sha256:<d>`) and ONTOLOGY_WHEELS_DIR (the /wheels of
+#     the new image, copied to the runner). The job has already logged out of ghcr.io, so the script cannot pull.
+#   - It receives no token: not the job's github.token, not the registry's, not the app's (the app token does not exist
+#     yet), and the workflow gains no permission and no secret for it.
+#   - Only changes to files tracked by git go into the commit (`git add -u`): a file the script creates is not committed.
+#     A change under .github/workflows/ fails the job naming the file, as the app has no `workflows` permission.
+#   - It must not commit or switch branch: the pull request is built on the tip of the default branch. A non-zero exit
+#     fails the job and no pull request is opened.
+#   - Trust: the script is code of the caller's default branch, run on the runner before the app token. After it the
+#     step fails when the script wrote to GITHUB_ENV or GITHUB_PATH (they change the steps that follow), or changed the
+#     scripts of this workflow (.ontology-pin-bump/), the git config, hooks or info of the checkout, or the git config of
+#     the runner's user (what the push step runs and reads), and the push step runs git without hooks and python without
+#     user site or PYTHON* variables. A script that starts a background process, or edits the runner in a way not listed,
+#     is not contained: keep the script as trusted as the rest of the caller's workflows.
+#
 # Activation in the calling repository (.github/workflows/ontology-pin-bump.yml; pinned by SHA, as every action):
 #   on:
 #     schedule:
@@ -38,6 +62,7 @@ name: ontology-pin-bump
 #       with:
 #         path: .ontology   # optional, the folder of the contract (the default)
 #         exclude: ""       # optional, globs of tracked files not to rewrite
+#         post-rewrite-script: tools/ontology-pin-post-rewrite.sh   # optional, a tracked executable script of the caller
 #       secrets:
 #         app-private-key: ${{ secrets.ARGOS_APP_PRIVATE_KEY }}
 
@@ -50,6 +75,10 @@ on:
         default: ".ontology"
       exclude:
         description: "Globs, separated by space or line break, of tracked files the rewrite must not touch."
+        type: string
+        default: ""
+      post-rewrite-script:
+        description: "Optional. A tracked executable script of the calling repository (relative, no `..`), run after the rewrite and the index, before the app token; it receives ONTOLOGY_VERSION, ONTOLOGY_IMAGE and ONTOLOGY_WHEELS_DIR, and the tracked files it changes go into the same pull request."
         type: string
         default: ""
     secrets:
@@ -82,6 +111,14 @@ jobs:
           path: .ontology-pin-bump
           sparse-checkout: .github/scripts
           persist-credentials: false
+      - name: Validate the post-rewrite script of the caller
+        if: inputs.post-rewrite-script != ''
+        env:
+          POST_REWRITE_SCRIPT: ${{ inputs.post-rewrite-script }}
+        run: |
+          set -euo pipefail
+          python3 -E -s "$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_pin_bump.py" check-hook \
+            --root "$GITHUB_WORKSPACE" --script "$POST_REWRITE_SCRIPT" > /dev/null
       - name: Compare the pin with the latest published version and rewrite it
         id: bump
         env:
@@ -102,14 +139,57 @@ jobs:
         env:
           CONTRACT_PATH: ${{ inputs.path }}
           IMAGE: ${{ steps.bump.outputs.image }}
+          POST_REWRITE_SCRIPT: ${{ inputs.post-rewrite-script }}
         run: |
           set -euo pipefail
           conformance="$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_conformance.py"
           container=""
+          # the trap logs out of ghcr.io when this step ends: the caller's script runs in a later step, with no registry session
           trap '[ -z "$container" ] || docker rm "$container" > /dev/null; docker logout ghcr.io > /dev/null' EXIT
           container=$(docker create "$IMAGE" x)
           docker cp "$container:/ontology" "$RUNNER_TEMP/ontology"
+          if [ -n "$POST_REWRITE_SCRIPT" ]; then
+            docker cp "$container:/wheels" "$RUNNER_TEMP/wheels"
+          fi
           python3 "$conformance" index --ontology "$RUNNER_TEMP/ontology" --image "$IMAGE" --output "$GITHUB_WORKSPACE/$CONTRACT_PATH/index.json"
+      - name: Run the post-rewrite script of the caller
+        if: steps.bump.outputs.bump == 'true' && inputs.post-rewrite-script != ''
+        env:
+          POST_REWRITE_SCRIPT: ${{ inputs.post-rewrite-script }}
+          ONTOLOGY_VERSION: ${{ steps.bump.outputs.version }}
+          ONTOLOGY_IMAGE: ${{ steps.bump.outputs.image }}
+          ONTOLOGY_WHEELS_DIR: ${{ runner.temp }}/wheels
+        run: |
+          set -euo pipefail
+          # the script of the caller runs here with no token and no registry session; the app token is minted after it
+          script=$(python3 -E -s "$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_pin_bump.py" check-hook \
+            --root "$GITHUB_WORKSPACE" --script "$POST_REWRITE_SCRIPT")
+          # what the steps after this one run (the scripts of this workflow, git's config and hooks, the user's git config)
+          # must be the same after the script as before it; the check lives in this file, out of the script's reach
+          fingerprint() {
+            cd "$GITHUB_WORKSPACE"
+            { find .ontology-pin-bump/.github/scripts .git/config .git/hooks .git/info "$HOME/.gitconfig" "$HOME/.config/git" ! -type d -print0 2> /dev/null || true; } \
+              | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum
+          }
+          before=$(fingerprint)
+          cd "$GITHUB_WORKSPACE"
+          status=0
+          "./$script" || status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "::error::the post-rewrite script exited with status $status"
+          fi
+          for file in "$GITHUB_ENV" "$GITHUB_PATH"; do
+            if [ -s "$file" ]; then
+              : > "$file"
+              echo "::error::the post-rewrite script wrote to GITHUB_ENV or GITHUB_PATH, which would change the steps that follow"
+              status=1
+            fi
+          done
+          if [ "$(fingerprint)" != "$before" ]; then
+            echo "::error::the post-rewrite script changed the scripts of this workflow, the git config or hooks of the checkout, or the git config of the runner"
+            status=1
+          fi
+          exit "$status"
       - name: Token of the argos-by-ahrena app
         id: app
         if: steps.bump.outputs.bump == 'true'
@@ -128,5 +208,5 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
-          python3 "$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_pin_bump.py" open-pr \
+          python3 -E -s "$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_pin_bump.py" open-pr \
             --root "$GITHUB_WORKSPACE" --path "$CONTRACT_PATH" --repository "$REPOSITORY"

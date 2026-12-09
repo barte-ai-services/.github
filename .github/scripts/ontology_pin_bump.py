@@ -9,11 +9,14 @@ Stdlib only: ontology-pin-bump.yml runs this script, and ontology_conformance.py
     ontology_pin_bump.py open-pr --root DIR --repository OWNER/NAME [--path .ontology]
                                        commits the working tree as the app, force-pushes the fixed branch and opens or
                                        updates the one pull request (GH_TOKEN and APP_SLUG in the environment)
+    ontology_pin_bump.py check-hook --root DIR --script PATH
+                                       the caller's post-rewrite script (#126): a relative path, no `..`, a regular file
+                                       tracked by git with the executable bit (mode 100755); prints it normalized, else exit 2
 
 The registry token and the app token travel in the environment, never in argv. The app token reaches git through
 GIT_CONFIG_* variables and goes only to the forge.
 
-Exit codes: 0 done (or up to date), 1 a refusal (the pin is in a workflow file), 2 usage or a bad input.
+Exit codes: 0 done (or up to date), 1 a refusal (a workflow file would change), 2 usage or a bad input.
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ Opener = Callable[[Any], Any]
 BRANCH = "ci/ontology-pin-bump"
 ISSUE = "barte-ai-services/.github#89"
 WORKFLOWS_DIR = ".github/workflows/"
+EXECUTABLE_MODE = "100755"
 MANIFEST_ACCEPT = ", ".join(
     [
         "application/vnd.oci.image.index.v1+json",
@@ -131,15 +135,20 @@ def resolve_latest(ref: oc.ImageRef, token: str, user: str, opener: Opener) -> L
 # --- the rewrite --------------------------------------------------------------------------------------------------
 
 
-def tracked_files(root: Path) -> list[str]:
+def index_modes(root: Path) -> dict[str, str]:
+    """Every path of git's index with its mode: `100644` and `100755` files, `120000` symlinks, `160000` submodules."""
     out = subprocess.run(["git", "ls-files", "-z", "--stage"], cwd=root, capture_output=True, check=True).stdout
-    files = []
+    modes = {}
     for entry in out.split(b"\0"):
         meta, _, name = entry.partition(b"\t")
-        if not name or meta.split()[0] in (b"160000", b"120000"):  # submodules and symlinks hold no text of ours
-            continue
-        files.append(name.decode("utf-8", "surrogateescape"))
-    return files
+        if name:
+            modes[name.decode("utf-8", "surrogateescape")] = meta.split()[0].decode()
+    return modes
+
+
+def tracked_files(root: Path) -> list[str]:
+    # submodules and symlinks hold no text of ours
+    return [name for name, mode in index_modes(root).items() if mode not in ("160000", "120000")]
 
 
 def excluded(name: str, patterns: Sequence[str]) -> bool:
@@ -226,6 +235,32 @@ def bump(root: Path, contract: str, patterns: Sequence[str], token: str, user: s
     return Bump(pin.image, latest.image(old), latest.version, tuple(sorted(set(changed))))
 
 
+# --- the caller's script ------------------------------------------------------------------------------------------
+
+
+def check_hook_script(root: Path, script: str) -> str:
+    """#126/AC-4: the normalized path of a tracked, executable, regular file of the caller; anything else is refused.
+
+    It runs before any code of the caller's does, and again right before the script runs. The path is looked up by
+    name in git's index (no pathspec, so `*` and `?` match nothing), and the working tree must still hold that file.
+    """
+    if not script or os.path.isabs(script) or ".." in Path(script).parts:
+        raise oc.InputError("o script deve ser um caminho relativo, sem ..", script)
+    name = posixpath.normpath(script)
+    try:
+        mode = index_modes(root).get(name)
+    except (subprocess.CalledProcessError, OSError):
+        raise oc.InputError("não consegui ler o índice do git do chamador", "") from None
+    if mode is None:
+        raise oc.InputError("o script não é um arquivo rastreado pelo git do chamador", script)
+    if mode != EXECUTABLE_MODE:
+        raise oc.InputError("o script deve ser um arquivo regular executável (modo 100755 no git; use `git add --chmod=+x`)", f"{script} ({mode})")
+    path = root / name
+    if path.is_symlink() or not path.is_file() or path.resolve() != root.resolve() / name:
+        raise oc.InputError("o script não é um arquivo regular na árvore de trabalho", script)
+    return name
+
+
 # --- the pull request ---------------------------------------------------------------------------------------------
 
 
@@ -243,6 +278,13 @@ def body_for(old: oc.ImageRef, new: oc.ImageRef, files: Sequence[str]) -> str:
         f"Refs {ISSUE}\n\n"
         "Aberto pelo workflow ontology-pin-bump. O `index.json` foi gerado de novo a partir da imagem nova.\n"
     )
+
+
+def refuse_workflow_changes(files: Sequence[str]) -> None:
+    """#126/AC-3: the caller's script changed a workflow file; the app has no `workflows` permission, so its push would be rejected."""
+    blocked = [name for name in files if name.startswith(WORKFLOWS_DIR)]
+    if blocked:
+        raise Refusal("o script do chamador alterou arquivo de .github/workflows/, e o app que abre o PR não tem a permissão `workflows`", blocked)
 
 
 def api_call(opener: Opener, method: str, url: str, token: str, payload: Json | None = None) -> Any:  # reason: JSON from the forge (#91)
@@ -266,7 +308,8 @@ GitRunner = Callable[[list[str], Path, dict[str, str]], str]
 
 
 def default_git(args: list[str], cwd: Path, env: dict[str, str]) -> str:
-    result = subprocess.run(["git", *args], cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True)
+    # core.hooksPath: a hook planted in the checkout (by the caller's script, #126) must not run in the commit or the push
+    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True)
     if result.returncode != 0:
         # git's stderr names the remote and the refs, never the token (it travels in the environment)
         raise GitFailure("o git falhou", f"git {args[0]} ({result.stderr.strip()})")
@@ -304,6 +347,7 @@ def open_pull_request(
     files = sorted(line for line in git(["diff", "--cached", "--name-only"], root, clean).splitlines() if line)
     if not files:
         raise oc.InputError("não há nada para commitar", "")
+    refuse_workflow_changes(files)
     user = api_call(opener, "GET", f"{api}/users/{urllib.parse.quote(slug + '[bot]')}", token)
     email = f"{user['id']}+{slug}[bot]@users.noreply.github.com"
     identity = ["-c", f"user.name={slug}[bot]", "-c", f"user.email={email}"]
@@ -380,6 +424,11 @@ def command_open_pr(args: argparse.Namespace, opener: Opener, environ: Mapping[s
     return 0
 
 
+def command_check_hook(args: argparse.Namespace) -> int:
+    print(check_hook_script(args.root, args.script))
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = top.add_subparsers(dest="command", required=True)
@@ -390,6 +439,9 @@ def parser() -> argparse.ArgumentParser:
     sub.choices["rewrite"].add_argument("--exclude", default="")
     sub.choices["rewrite"].add_argument("--github-output", type=Path, default=None)
     sub.choices["open-pr"].add_argument("--repository", required=True)
+    hook = sub.add_parser("check-hook")
+    hook.add_argument("--root", type=Path, default=Path("."))
+    hook.add_argument("--script", required=True)
     return top
 
 
@@ -397,6 +449,8 @@ def main(argv: Sequence[str] | None = None, opener: Opener | None = None, env: d
     args = parser().parse_args(argv)
     environ = os.environ if env is None else env
     try:
+        if args.command == "check-hook":
+            return command_check_hook(args)
         if os.path.isabs(args.path) or ".." in Path(args.path).parts:
             raise oc.InputError("path deve ser relativo e sem ..", args.path)
         args.path = posixpath.normpath(args.path)
