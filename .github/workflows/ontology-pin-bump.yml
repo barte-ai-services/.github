@@ -34,7 +34,7 @@ name: ontology-pin-bump
 #     the new image, copied to the runner). The job has already logged out of ghcr.io, so the script cannot pull.
 #   - It receives no token: not the job's github.token, not the registry's, not the app's (the app token does not exist
 #     yet), and the workflow gains no permission and no secret for it.
-#   - Only changes to files tracked by git go into the commit (`git add -u`): a file the script creates is not committed.
+#   - Only changes to files tracked by git go into the commit (`git add -u`): a new file the script does not stage (`git add`) is not committed.
 #     A change under .github/workflows/ fails the job naming the file, as the app has no `workflows` permission.
 #   - It must not commit or switch branch: the pull request is built on the tip of the default branch. A non-zero exit
 #     fails the job and no pull request is opened.

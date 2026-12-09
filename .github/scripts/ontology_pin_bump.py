@@ -147,7 +147,7 @@ def index_modes(root: Path) -> dict[str, str]:
 
 
 def tracked_files(root: Path) -> list[str]:
-    # submodules and symlinks hold no text of ours
+    # #126: submodules and symlinks hold no text of ours
     return [name for name, mode in index_modes(root).items() if mode not in ("160000", "120000")]
 
 
@@ -235,7 +235,7 @@ def bump(root: Path, contract: str, patterns: Sequence[str], token: str, user: s
     return Bump(pin.image, latest.image(old), latest.version, tuple(sorted(set(changed))))
 
 
-# --- the caller's script ------------------------------------------------------------------------------------------
+# --- #126: the caller's script ------------------------------------------------------------------------------------
 
 
 def check_hook_script(root: Path, script: str) -> str:

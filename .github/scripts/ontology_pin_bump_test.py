@@ -193,7 +193,7 @@ class UpToDate(unittest.TestCase):
         names = [step.lstrip().splitlines()[0] for step in steps()[1:]]
         after_rewrite = steps()[1:][names.index("Compare the pin with the latest published version and rewrite it") + 1 :]
         for step in after_rewrite:
-            self.assertIn("if: steps.bump.outputs.bump == 'true'", step)  # the hook step adds `&& inputs.<input> != ''`
+            self.assertIn("if: steps.bump.outputs.bump == 'true'", step)  # #126: the hook step adds `&& inputs.<input> != ''`
         with component({"docs/a.md": f"sha256:{OLD_DIGEST}\n"}) as root:
             result = run_bump(root, registry)
             self.assertIsNone(result.new_image)
@@ -451,7 +451,7 @@ class PostRewriteChanges(unittest.TestCase):
         forge = FakeForge()
         with component({"src/generated.txt": "before\n", "src/gone.txt": "bye\n"}) as root:
             prepare_bumped(root)
-            (root / "src/generated.txt").write_text("after the script\n", encoding="utf-8")  # what the caller's script does
+            (root / "src/generated.txt").write_text("after the script\n", encoding="utf-8")  # #126: what the caller's script does
             (root / "src/gone.txt").unlink()
             (root / "src/created.txt").write_text("new and untracked\n", encoding="utf-8")
             open_pr(root, forge)
@@ -820,7 +820,7 @@ class WorkflowContract(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^      ([\w-]+):\n        description: \"The private key", WORKFLOW), ["app-private-key"])
         code = "\n".join(line for line in WORKFLOW.splitlines() if not line.lstrip().startswith("#"))
         self.assertEqual(code.count("${{ secrets."), 1)
-        self.assertEqual(code.count("permission-"), 2)  # the app token's contents and pull-requests, as before
+        self.assertEqual(code.count("permission-"), 2)  # #126: the app token's contents and pull-requests, as before
         self.assertEqual(len(re.findall(r"(?m)^ *permissions:", code)), 2)
 
     def test_the_registry_session_is_closed_before_the_hook_runs_and_the_wheels_are_copied_before_that(self) -> None:

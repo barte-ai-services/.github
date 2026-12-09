@@ -48,7 +48,7 @@ O `/wheels` só é copiado quando a entrada está preenchida. O script não rece
 **O que entra no PR.**
 
 - Só o que o script **muda em arquivo rastreado** entra no commit: o `open-pr` faz `git add -u`, então alteração e remoção de arquivo rastreado entram, e o PR lista cada um em "Arquivos alterados".
-- Arquivo **novo** que o script cria **não** entra (continua sem rastreio). Para um arquivo novo entrar, ele já precisa existir no repositório, mesmo que vazio.
+- Arquivo **novo** que o script cria e **não** adiciona ao índice (`git add`) **não** entra (continua sem rastreio). Para um arquivo novo entrar, o script o adiciona com `git add`, ou ele já existe no repositório, mesmo que vazio.
 - O script **não deve commitar nem trocar de branch**: o `open-pr` exige o `HEAD` na ponta da branch padrão, e recusa o bump quando ele não está lá.
 - Alterar arquivo de `.github/workflows/` faz o job falhar, nomeando o arquivo, pela mesma razão da seção acima: o app não tem a permissão `workflows` e o push dele seria rejeitado.
 - Saída diferente de zero falha o job e nenhum PR é aberto.
