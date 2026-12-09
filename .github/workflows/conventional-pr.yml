@@ -39,7 +39,7 @@ jobs:
     steps:
       - name: Valida título do PR
         id: lint
-        uses: amannn/action-semantic-pull-request@v5
+        uses: amannn/action-semantic-pull-request@0723387faaf9b38adef4775cd42cfd5155ed6017 # v5.5.3
         continue-on-error: ${{ inputs.mode == 'warn' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -71,10 +71,10 @@ jobs:
     name: commits (commitlint)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
       # O commitlint é instalado fora do checkout: na raiz de um monorepo pnpm, o `npm install` lê o
