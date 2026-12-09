@@ -345,7 +345,7 @@ jobs:
       HEAD: ${{ github.event.pull_request.head.sha }}
       HAS_APP_KEY: ${{ (inputs.environment != '' && secrets.ARGOS_APP_PRIVATE_KEY || inputs.environment == '' && secrets.argos-app-private-key || '') != '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
@@ -355,7 +355,7 @@ jobs:
         id: app
         if: vars.ARGOS_APP_ID != '' && env.HAS_APP_KEY == 'true'
         continue-on-error: true
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ vars.ARGOS_APP_ID }}
           private-key: ${{ inputs.environment != '' && secrets.ARGOS_APP_PRIVATE_KEY || inputs.environment == '' && secrets.argos-app-private-key || '' }}
@@ -367,7 +367,7 @@ jobs:
         id: push
         if: steps.app.outputs.token != '' && inputs.fix
         continue-on-error: true
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ vars.ARGOS_APP_ID }}
           private-key: ${{ inputs.environment != '' && secrets.ARGOS_APP_PRIVATE_KEY || inputs.environment == '' && secrets.argos-app-private-key || '' }}
