@@ -40,7 +40,7 @@ WORKFLOW = REPO / ".github" / "workflows" / "claude-settings-check.yml"
 SCRIPTS_TEST = REPO / ".github" / "workflows" / "scripts-test.yml"
 DOC = REPO / "docs" / "claude-settings.md"
 SHA = re.compile(r"[0-9a-f]{40}")
-# `repository: ahrenatechnology/ahrena-framework` followed by its `ref:` and the comment that names the version.
+# #118: the installer checkout is `repository: ahrenatechnology/ahrena-framework`, its `ref:`, and the comment naming the version.
 INSTALLER_REF = re.compile(r"repository: ahrenatechnology/ahrena-framework\n\s+ref: (\S+)(?: +# (.+))?")
 
 MINIMUM = {

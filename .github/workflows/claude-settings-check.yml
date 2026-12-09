@@ -9,13 +9,12 @@ name: claude-settings-check
 #
 # The check fails when a file is missing or invalid, when a marketplace is missing or points to another repository or
 # ref, when a plugin of the minimum set is missing or disabled, and when the directive is absent or stale (the
-# `install.py --check` of the installer of ahrena-framework, fetched at the commit the `ahrena` marketplace is pinned
-# to). Extra plugins and extra keys pass. Each problem is one `::error` line. The fix is
-# claude_settings_check.py --apply, then the installer.
+# `install.py --check` of the installer of ahrena-framework at its pin, #118). Extra plugins and extra keys pass. Each problem is
+# one `::error` line. The fix is claude_settings_check.py --apply, then the installer.
 #
-# The `ahrena` marketplace and this installer are pinned to one commit (#117, plan #118), the one agents/claude-settings.json
-# and agents/codex-config.toml declare; a test keeps them equal. Move the pin by hand, in every place at once:
-# docs/claude-settings.md says how.
+# #118: the `ahrena` marketplace and this installer are pinned to one commit, the one agents/claude-settings.json
+# #118: and agents/codex-config.toml declare; a test keeps them equal. Move the pin by hand, in every place at once;
+# #118: docs/claude-settings.md says how.
 #
 # The script and the sources come from this repository's `ref` (main by default), by a second checkout, so a fix
 # to the minimum set reaches every caller without a pin to move. This repository's own ci.yml passes its own commit as

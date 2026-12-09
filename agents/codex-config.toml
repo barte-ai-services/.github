@@ -6,9 +6,9 @@
 # The area plugins `barte-*@barte` go into a repository's config only when the plugin has a `.codex-plugin/plugin.json`
 # in barte-ai-services/barte-forge; the minimum below all have one.
 
-# Pinned to a commit of ahrena-framework (barte-ai-services/.github#117): its hooks and agents run in every session.
-# b68b90f292a491f504ab79354c8d2924ff753ad4 = head of main on 2026-12-08, "docs(engineering): describe build layers as up to four (#402)".
-# Move it together with agents/claude-settings.json and the installer in the workflows: docs/claude-settings.md.
+# #117: pinned to a commit of ahrena-framework (barte-ai-services/.github#117); its hooks and agents run in every session.
+# #118: b68b90f292a491f504ab79354c8d2924ff753ad4 = head of main on 2026-12-08, "docs(engineering): describe build layers as up to four (#402)".
+# #118: move it together with agents/claude-settings.json and the installer in the workflows; docs/claude-settings.md.
 [marketplaces.ahrena]
 source_type = "git"
 source = "https://github.com/ahrenatechnology/ahrena-framework.git"
