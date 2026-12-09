@@ -12,9 +12,10 @@ name: claude-settings-check
 # `install.py --check` of the installer of ahrena-framework at its pin, #118). Extra plugins and extra keys pass. Each problem is
 # one `::error` line. The fix is claude_settings_check.py --apply, then the installer.
 #
-# #118: the `ahrena` marketplace and this installer are pinned to one commit, the one agents/claude-settings.json
-# #118: and agents/codex-config.toml declare; a test keeps them equal. Move the pin by hand, in every place at once;
-# #118: docs/claude-settings.md says how.
+# #118: the `ahrena` catalog (marketplace.json) and this installer are pinned to one commit, the one agents/claude-settings.json
+# #118: and agents/codex-config.toml declare; a test keeps them equal. The plugin code is not pinned: the catalog's entries
+# #118: are `git-subdir` and follow main with no `sha`, so it tracks ahrena-framework main (docs/claude-settings.md). Move the pin
+# #118: by hand, in every place at once; the doc says how.
 #
 # The script and the sources come from this repository's `ref` (main by default), by a second checkout, so a fix
 # to the minimum set reaches every caller without a pin to move. This repository's own ci.yml passes its own commit as

@@ -5,9 +5,10 @@ The script cases are offline. The directive cases run the real installer of ahre
 AHRENA_INSTALLER (the scripts-test job fetches it at the pinned commit of the `ahrena` marketplace); without it they
 skip locally and fail under CI.
 
-The `ahrena` marketplace and the installer are pinned to one commit of ahrenatechnology/ahrena-framework
+The `ahrena` catalog and the installer are pinned to one commit of ahrenatechnology/ahrena-framework
 (barte-ai-services/.github#117, plan #118): the source of the minimum set declares it, the two workflows fetch the
-installer at it, and a test keeps the three in step. `barte` stays on main.
+installer at it, and a test keeps the three in step. The plugin code is not pinned: the catalog's entries are
+`git-subdir` with `ref: main`. `barte` stays on main.
 
     python3 -m unittest discover -s .github/scripts -p claude_settings_check_test.py -v
 """
@@ -656,6 +657,30 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn("barte-ai-services/barte-forge", doc)
         self.assertNotIn("`main` é obrigatória", doc)
         self.assertNotRegex(doc, r"outra ref\b")
+
+    def test_the_doc_says_the_pin_fixes_the_catalog_and_not_the_plugin_code(self) -> None:
+        # #118/AC-4, #117/AC-4: the catalog at the pin declares every plugin as `git-subdir` with `ref: main` and no
+        # `sha`, so the pin holds the catalog and the installer, and the plugin code still follows ahrena-framework main.
+        doc = DOC.read_text(encoding="utf-8")
+        self.assertIn("marketplace.json", doc)
+        self.assertIn("git-subdir", doc)
+        self.assertRegex(doc, r"(?s)código dos plugins.{0,200}segue a `main` do `ahrena-framework`")
+        self.assertRegex(doc, r"(?s)Codex.{0,300}não foi verificado")
+        self.assertIn("até o catálogo fixar as próprias entradas", doc)
+        for overclaim in (
+            "a org inteira roda o mesmo código de terceiros",
+            "qualquer commit novo dela passaria a rodar em\ntoda sessão",
+            "o mesmo vale para os plugins que ele liga",
+        ):
+            self.assertNotIn(overclaim, doc)
+
+    def test_no_comment_says_the_pin_fixes_the_hooks_and_agents(self) -> None:
+        # #118/AC-4: the comments beside the pin say what it holds; the installer in the scripts-test header is at the pin.
+        codex = CODEX_SOURCE.read_text(encoding="utf-8")
+        self.assertNotIn("its hooks and agents run in every session", codex)
+        self.assertIn("git-subdir", codex)
+        self.assertIn("plugin code", codex)
+        self.assertNotIn("installer of ahrena-framework main", SCRIPTS_TEST.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,10 @@
 # The area plugins `barte-*@barte` go into a repository's config only when the plugin has a `.codex-plugin/plugin.json`
 # in barte-ai-services/barte-forge; the minimum below all have one.
 
-# #117: pinned to a commit of ahrena-framework (barte-ai-services/.github#117); its hooks and agents run in every session.
+# #117: the catalog (.claude-plugin/marketplace.json) is pinned to a commit of ahrena-framework (barte-ai-services/.github#117).
+# #117: The plugin code (hooks, agents, skills) is not: the catalog's entries are `git-subdir` with `ref: main` and no `sha`, so
+# #117: plugin code follows ahrena-framework main until the catalog pins its own entries. Whether Codex resolves a git
+# #117: marketplace's plugin entries from the pinned checkout is not verified.
 # #118: b68b90f292a491f504ab79354c8d2924ff753ad4 = head of main on 2026-12-08, "docs(engineering): describe build layers as up to four (#402)".
 # #118: move it together with agents/claude-settings.json and the installer in the workflows; docs/claude-settings.md.
 [marketplaces.ahrena]

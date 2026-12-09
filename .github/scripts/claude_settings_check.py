@@ -13,8 +13,8 @@ Stdlib only (Python 3.11+ for tomllib). A repository carries four things, one se
     claude_settings_check.py --apply [--root .] [--source-dir agents]    add what is missing, then run the installer
 
 A marketplace of the source must be declared with the same source, repo and ref, and every plugin the source enables
-must be enabled. The ref is whatever the source declares: the `ahrena` marketplace is pinned to a commit there
-(barte-ai-services/.github#117) and `barte` is on main, and the script knows neither; a bump is a change to the source.
+must be enabled. The ref is whatever the source declares: the `ahrena` catalog is pinned to a commit there
+(barte-ai-services/.github#117; the plugin code is not, it follows ahrena-framework main) and `barte` is on main, and the script knows neither; a bump is a change to the source.
 Extra plugins, extra tables and extra keys pass. `--apply` is idempotent and add-only: it never flips a disabled plugin,
 never rewrites an entry that exists (but for a missing `ref` on the same Claude repository, which gets the source's
 ref), keeps every other key and its order, and appends the missing Codex tables as text after the existing ones. It does

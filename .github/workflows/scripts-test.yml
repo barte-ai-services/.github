@@ -17,7 +17,7 @@ name: scripts-test
 #     only merges the base, the workflow's contract and the check run step against a fake gh), offline;
 #   - argos.yml, #112: every job declares its permissions, and only `verdict` has `checks: write`, offline;
 #   - claude-settings-check.yml, #87: the script, the cases and the workflow's contract; the directive cases run the
-#     installer of ahrena-framework main, fetched by a sparse checkout.
+#     installer of ahrena-framework at its pinned commit (#118), fetched by a sparse checkout.
 on:
   pull_request:
     paths:

@@ -3,8 +3,9 @@
 Todo repositório da org traz a agência do Ahrena e o Forge da Barte para o Claude Code e para o Codex
 (`barte-ai-services/.github#86`, plano `#87`). As fontes únicas são `agents/claude-settings.json` e
 `agents/codex-config.toml`, neste repositório, e o workflow reutilizável `claude-settings-check.yml` recusa o PR de
-quem não as traz. O marketplace `ahrena` e o instalador da agência ficam fixados num commit (`barte-ai-services/.github#117`,
-plano `#118`), descrito em [O pin do `ahrena`](#o-pin-do-ahrena).
+quem não as traz. O catálogo do marketplace `ahrena` e o instalador da agência ficam fixados num commit
+(`barte-ai-services/.github#117`, plano `#118`). O código dos plugins ainda não: ele segue a `main` do `ahrena-framework`.
+O que o pin fixa e o que deixa solto está em [O pin do `ahrena`](#o-pin-do-ahrena).
 
 ## As quatro coisas de cada repositório
 
@@ -45,15 +46,30 @@ Plugins ligados em todo repositório, nos dois:
 
 ## O pin do `ahrena`
 
-O marketplace `ahrena` vem de outra organização (`ahrenatechnology`), e os plugins dele trazem hooks e agentes que rodam
-no Claude Code e no Codex de quem trabalha no repositório. Com `ref: main`, qualquer commit novo dela passaria a rodar em
-toda sessão da org sem que ninguém o visse num PR. Por isso o `ahrena` fica num commit, e subir esse commit é uma decisão
-revista num PR, como já é com o `argos.yml` e os jobs `ontology-*`. O `barte` é nosso (`barte-ai-services/barte-forge`) e
-continua em `main`.
+O marketplace `ahrena` vem de outra organização (`ahrenatechnology`), e os plugins dele trazem hooks, agentes e skills que
+rodam no Claude Code e no Codex de quem trabalha no repositório. Com `ref: main`, o catálogo mudaria sem que ninguém o
+visse num PR. Por isso o `ahrena` fica num commit, e subir esse commit é uma decisão revista num PR, como já é com o
+`argos.yml` e os jobs `ontology-*`. O `barte` é nosso (`barte-ai-services/barte-forge`) e continua em `main`.
 
 **A ref atual do `ahrena`:** `b68b90f292a491f504ab79354c8d2924ff753ad4`, a ponta da `main` do `ahrena-framework` em 2026-12-08
 (`docs(engineering): describe build layers as up to four (#402)`). O repositório não tem tag nem release, por isso o pin é
 um SHA.
+
+### O que o pin fixa e o que ele não fixa
+
+O pin fixa **o catálogo**, o `.claude-plugin/marketplace.json` do `ahrena-framework`, e **o instalador** (`install.py`),
+os dois em `b68b90f`. Ele **não fixa o código dos plugins** (hooks, agentes e skills). Nesse commit, o catálogo declara
+os 25 plugins como `{"source": "git-subdir", "url": "https://github.com/ahrenatechnology/ahrena-framework.git", "path": "...", "ref": "main"}`,
+sem `sha`. Uma entrada de plugin com origem remota própria pode atualizar por conta própria, mesmo num marketplace
+fixado. Então o código dos plugins segue a `main` do `ahrena-framework`: um commit novo dela chega ao Claude Code de quem
+trabalha na org sem passar por um PR daqui.
+
+Isso vale até o catálogo fixar as próprias entradas, com caminhos relativos como origem ou com um `sha` por entrada.
+Depois disso, subir este pin também fixa o código. A fixação das entradas é do `ahrena-framework`, e a issue `#117` continua
+aberta por causa dela.
+
+No Codex, se ele resolve as entradas de um marketplace git a partir do checkout fixado, ou segue a `ref` de cada entrada,
+não foi verificado. Não tome o `ref` do `.codex/config.toml` como garantia de que o código dos plugins ficou fixo.
 
 Um só commit vale para quatro lugares, e eles andam juntos:
 
@@ -79,7 +95,8 @@ acrescentando: escreve a ref da fonte quando o `ahrena` não tem nenhuma e nunca
 
 1. Escolha o commit novo da `main` do `ahrena-framework` e leia o que mudou desde o atual (`gh api
    repos/ahrenatechnology/ahrena-framework/compare/<atual>...<novo> -q '.commits[].commit.message'`). O pin existe para que
-   alguém leia isso antes.
+   alguém leia isso antes. Enquanto as entradas do catálogo seguem a `main`, esse diff mostra o catálogo e o instalador
+   que passam a valer, e não o código dos plugins que vai rodar.
 2. Troque o SHA em todos os lugares de uma vez, a partir da raiz deste repositório:
 
    ```bash
@@ -189,7 +206,8 @@ codex plugin list
 ```
 
 O `list` mostra cada plugin do mínimo como instalado e habilitado. O Codex lê o `.claude-plugin/marketplace.json` de cada
-marketplace, e cada plugin traz o seu `.codex-plugin/plugin.json`.
+marketplace, e cada plugin traz o seu `.codex-plugin/plugin.json`. Que o `ref` do marketplace fixe também o código dos
+plugins no Codex não foi verificado (veja [O que o pin fixa e o que ele não fixa](#o-que-o-pin-fixa-e-o-que-ele-não-fixa)).
 
 ## Entradas do workflow
 
@@ -210,6 +228,6 @@ O instalador vem do commit fixado do `ahrena-framework` (o do `ahrena` nas fonte
 
 **O instalador declara o `ahrena` sem `ref`. Isso reprova?** Reprova no check. O `--apply` acrescenta a ref da fonte (o SHA fixado) ao `ahrena` que tem o mesmo repositório e nenhum `ref`, e o instalador depois aceita a entrada como está.
 
-**Por que o check baixa o instalador de um commit e não da `main`?** Porque o instalador é código de outra organização que roda no CI de todo repositório, e o mesmo vale para os plugins que ele liga. O custo é que uma diretiva nova da Athena só chega quando o pin sobe. O instalador e o `ahrena` andam no mesmo commit, para que a diretiva que o check cobra seja a do marketplace que o repositório carrega.
+**Por que o check baixa o instalador de um commit e não da `main`?** Porque o instalador é código de outra organização que roda no CI de todo repositório, e um commit fixo o torna revisável num PR. O custo é que uma diretiva nova da Athena só chega quando o pin sobe. O instalador e o catálogo do `ahrena` andam no mesmo commit, para que a diretiva que o check cobra seja a do catálogo que o repositório carrega. Isso não fixa o código dos plugins que o instalador liga: esse segue a `main` do `ahrena-framework` até o catálogo fixar as próprias entradas.
 
-**Posso fixar o `ahrena` num SHA diferente do da fonte?** Não. O check compara por igualdade com a fonte, então outro SHA reprova, e o pin único é o ponto: a org inteira roda o mesmo código de terceiros, revisto num PR.
+**Posso fixar o `ahrena` num SHA diferente do da fonte?** Não. O check compara por igualdade com a fonte, então outro SHA reprova, e o pin único é o ponto: a org inteira carrega o mesmo catálogo e o mesmo instalador, revistos num PR. O código dos plugins ainda não tem essa garantia: ele segue a `main` do `ahrena-framework` até o catálogo fixar as próprias entradas.
