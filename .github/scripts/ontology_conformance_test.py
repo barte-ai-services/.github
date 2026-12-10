@@ -18,6 +18,7 @@ import tempfile
 import unittest
 import urllib.error
 from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -778,6 +779,229 @@ class Registry(unittest.TestCase):
             code, _, err = run(["lag", "--version-file", str(root / "version.yml")])
         self.assertEqual(code, 2)
         self.assertIn("REGISTRY_TOKEN", err)
+
+
+MANIFEST_DIGEST = "sha256:" + "b" * 64
+CONFIG_DIGEST = "sha256:" + "c" * 64
+
+
+class DatesFake:
+    """How long ago a tag came out, as the registry would say it; it records which tags were asked for."""
+
+    def __init__(self, hours: dict[str, float]) -> None:
+        self.hours = hours
+        self.asked: list[str] = []
+
+    def __call__(self, tag: str) -> timedelta:
+        self.asked.append(tag)
+        return timedelta(hours=self.hours[tag])
+
+
+class LagByTime(unittest.TestCase):
+    """#139: the lag is the time since the oldest release the pin has not adopted, not a count of versions."""
+
+    TAGS = ["0.4.0", "0.5.0", "0.6.0", "0.6.1", "latest", "sha-abc"]
+
+    def test_a_pin_behind_several_releases_all_inside_the_window_passes(self) -> None:
+        """#139/AC-1: a burst of releases inside the window does not turn the main red."""
+        dates = DatesFake({"0.5.0": 3, "0.6.0": 2, "0.6.1": 1})
+        self.assertIsNone(oc.time_lag_problem("0.4.0", self.TAGS, 24, dates))
+        self.assertEqual(dates.asked, ["0.5.0"])
+
+    def test_a_pin_behind_a_release_published_before_the_window_is_refused_with_the_full_message(self) -> None:
+        """#139/AC-1: the oldest missing release decides, however recent the newer ones are."""
+        dates = DatesFake({"0.5.0": 30.25, "0.6.0": 2, "0.6.1": 1})
+        problem = oc.time_lag_problem("0.4.0", self.TAGS, 24, dates)
+        assert problem is not None
+        for piece in ("0.4.0", "0.5.0", "30 h 15 min", "24 h", "max_lag_hours", ".ontology/version.yml"):
+            self.assertIn(piece, problem)
+
+    def test_a_release_published_exactly_at_the_window_is_still_accepted(self) -> None:
+        """#139/AC-1: only more than the window is refused."""
+        self.assertIsNone(oc.time_lag_problem("0.4.0", self.TAGS, 24, DatesFake({"0.5.0": 24})))
+
+    def test_a_pin_on_another_major_is_refused_inside_the_window_and_without_a_date(self) -> None:
+        """#139/AC-1: a different major is refused as before, and costs no registry call."""
+        dates = DatesFake({})
+        problem = oc.time_lag_problem("1.9.0", [*self.TAGS], 24, dates)
+        assert problem is not None
+        self.assertIn("major", problem)
+        self.assertEqual(dates.asked, [])
+
+    def test_a_pin_already_at_the_latest_passes_without_a_date(self) -> None:
+        """#139/AC-1: nothing newer, nothing to date."""
+        dates = DatesFake({})
+        self.assertIsNone(oc.time_lag_problem("0.6.1", self.TAGS, 0, dates))
+        self.assertEqual(dates.asked, [])
+
+    def test_a_window_of_zero_refuses_any_release_the_pin_has_not_adopted(self) -> None:
+        """#139/AC-1"""
+        self.assertIsNotNone(oc.time_lag_problem("0.6.0", self.TAGS, 0, DatesFake({"0.6.1": 0.5})))
+
+    def test_an_age_is_written_in_hours_and_minutes(self) -> None:
+        """#139/AC-1"""
+        self.assertEqual(oc.format_age(timedelta(hours=30, minutes=15)), "30 h 15 min")
+        self.assertEqual(oc.format_age(timedelta(hours=2)), "2 h")
+        self.assertEqual(oc.format_age(timedelta(minutes=45)), "45 min")
+
+    def test_the_window_comes_from_max_lag_hours_and_defaults_to_24(self) -> None:
+        """#139/AC-1"""
+        self.assertEqual(oc.read_version(f"image: {IMAGE}\nmax_lag_hours: 6\n").max_lag_hours, 6)
+        self.assertEqual(oc.read_version(f"image: {IMAGE}\n").max_lag_hours, 24)
+
+    def test_a_version_file_with_only_max_lag_keeps_counting_versions(self) -> None:
+        """#139/AC-2"""
+        pin = oc.read_version(f"image: {IMAGE}\nmax_lag: 1\n")
+        self.assertEqual((pin.max_lag, pin.max_lag_hours), (1, None))
+
+    def test_the_time_window_wins_when_both_keys_are_present(self) -> None:
+        """#139/AC-2: the precedence is the time window."""
+        pin = oc.read_version(f"image: {IMAGE}\nmax_lag: 5\nmax_lag_hours: 12\n")
+        self.assertEqual(pin.max_lag_hours, 12)
+
+    def test_a_window_that_is_not_a_whole_number_of_hours_is_a_bad_input(self) -> None:
+        """#139/AC-1"""
+        for value in ("-1", "1.5", "true", "soon"):
+            with self.subTest(value=value), self.assertRaises(oc.InputError):
+                oc.read_version(f"image: {IMAGE}\nmax_lag_hours: {value}\n")
+
+    def run_lag(self, version: str, hours: dict[str, float] | None = None) -> tuple[int, str, str]:
+        files = {"version.yml": version, "tags.json": json.dumps(self.TAGS)}
+        if hours is not None:
+            files["dates.json"] = json.dumps({tag: (datetime.now(timezone.utc) - timedelta(hours=age)).isoformat() for tag, age in hours.items()})
+        with tree(files) as root:
+            argv = ["lag", "--version-file", str(root / "version.yml"), "--tags-file", str(root / "tags.json")]
+            if hours is not None:
+                argv += ["--dates-file", str(root / "dates.json")]
+            return run(argv)
+
+    def test_the_subcommand_refuses_a_pin_behind_a_release_older_than_the_window(self) -> None:
+        """#139/AC-1: the dates are injected, the real clock decides the age."""
+        stale: dict[str, float] = {"0.5.0": 48}
+        code, out, _ = self.run_lag(f"image: {IMAGE}\nmax_lag_hours: 24\n", stale)
+        self.assertEqual(code, 1)
+        self.assertIn("0.5.0", out)
+        self.assertIn("48 h", out)
+
+    def test_the_subcommand_passes_a_pin_behind_releases_inside_the_window(self) -> None:
+        """#139/AC-1"""
+        code, _, _ = self.run_lag(f"image: {IMAGE}\n", {"0.5.0": 2, "0.6.0": 1})
+        self.assertEqual(code, 0)
+
+    def test_the_subcommand_with_the_window_wins_over_a_generous_max_lag(self) -> None:
+        """#139/AC-2: max_lag 5 would pass, the 24 h window refuses."""
+        code, _, _ = self.run_lag(f"image: {IMAGE}\nmax_lag: 5\nmax_lag_hours: 24\n", {"0.5.0": 48})
+        self.assertEqual(code, 1)
+
+    def test_a_version_file_with_only_max_lag_needs_no_date_and_behaves_as_before(self) -> None:
+        """#139/AC-2: no dates file, no registry, the count of versions decides."""
+        code, out, _ = self.run_lag(f"image: {IMAGE}\nmax_lag: 1\n")
+        self.assertEqual(code, 1)
+        self.assertIn("max_lag", out)
+        self.assertNotIn("max_lag_hours", out)
+        ok, _, _ = self.run_lag(f"image: {IMAGE}\nmax_lag: 2\n")
+        self.assertEqual(ok, 0)
+
+    def test_a_missing_date_for_the_oldest_release_is_a_bad_input_not_a_pass(self) -> None:
+        """#139/AC-1"""
+        code, _, err = self.run_lag(f"image: {IMAGE}\n", {"0.6.0": 1})
+        self.assertEqual(code, 2)
+        self.assertIn("0.5.0", err)
+
+
+class ReleaseDate(unittest.TestCase):
+    """#139/AC-3: the date is the `created` of the image config in ghcr.io, read with the token the check already has."""
+
+    # reason: the fake opener stands in for urllib's `urlopen`, and the requests are urllib Requests (#139)
+    def opener(self, manifest: Json, created: object = "2026-12-09T10:00:00Z") -> tuple[Any, list[Any]]:
+        # reason: urllib Requests, recorded for the assertions (#139)
+        requests: list[Any] = []
+
+        # reason: a fake of urllib's opener, called with a Request (#139)
+        def opener(request: Any) -> FakeResponse:
+            requests.append(request)
+            url = request.full_url
+            if "/token" in url:
+                return FakeResponse({"token": "bearer-xyz"})
+            if "/blobs/" in url:
+                return FakeResponse({"created": created})
+            if url.endswith(f"/manifests/{MANIFEST_DIGEST}"):
+                return FakeResponse({"config": {"digest": CONFIG_DIGEST}})
+            return FakeResponse(manifest)
+
+        return opener, requests
+
+    # reason: the opener is the fake of `opener` above (#139)
+    def fetch(self, opener: Any, tag: str = "0.5.0") -> datetime:
+        ref = oc.parse_image(IMAGE)
+        return oc.fetch_created(ref, tag, oc.registry_bearer(ref, "job-token", "octocat", opener), opener)
+
+    def test_the_date_is_the_created_of_the_config_blob_of_the_tag_manifest(self) -> None:
+        """#139/AC-3"""
+        opener, requests = self.opener({"config": {"digest": CONFIG_DIGEST}})
+        self.assertEqual(self.fetch(opener), datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc))
+        urls = [request.full_url for request in requests]
+        self.assertTrue(urls[1].endswith("/v2/barte-ai-services/platform-ontology/manifests/0.5.0"))
+        self.assertTrue(urls[2].endswith(f"/v2/barte-ai-services/platform-ontology/blobs/{CONFIG_DIGEST}"))
+
+    def test_an_index_manifest_is_followed_one_step_to_its_first_manifest(self) -> None:
+        """#139/AC-3"""
+        opener, requests = self.opener({"manifests": [{"digest": MANIFEST_DIGEST}]})
+        self.fetch(opener)
+        self.assertTrue(requests[2].full_url.endswith(f"/manifests/{MANIFEST_DIGEST}"))
+
+    def test_the_token_is_never_in_an_url_and_never_follows_a_redirect(self) -> None:
+        """#139/AC-3: no new secret, no token in an argument or a URL, and no copy of the header to another host."""
+        opener, requests = self.opener({"config": {"digest": CONFIG_DIGEST}})
+        self.fetch(opener)
+        for request in requests:
+            with self.subTest(url=request.full_url):
+                self.assertNotIn("job-token", request.full_url)
+                self.assertIn("Authorization", request.unredirected_hdrs)
+                self.assertNotIn("Authorization", request.headers)
+
+    def test_a_nanosecond_timestamp_from_the_builder_is_read(self) -> None:
+        """#139/AC-3"""
+        opener, _ = self.opener({"config": {"digest": CONFIG_DIGEST}}, "2026-12-09T10:00:00.123456789Z")
+        self.assertEqual(self.fetch(opener).hour, 10)
+
+    def test_a_config_without_a_valid_created_is_a_bad_input(self) -> None:
+        """#139/AC-3"""
+        for created in (None, "yesterday", 5):
+            opener, _ = self.opener({"config": {"digest": CONFIG_DIGEST}}, created)
+            with self.subTest(created=created), self.assertRaises(oc.InputError):
+                self.fetch(opener)
+
+    def test_a_config_digest_that_is_not_a_sha256_never_reaches_a_url(self) -> None:
+        """#139/AC-3"""
+        opener, requests = self.opener({"config": {"digest": "../../evil"}})
+        with self.assertRaises(oc.InputError):
+            self.fetch(opener)
+        self.assertEqual(len(requests), 2)
+
+    def test_a_registry_failure_says_the_status_and_not_the_body_or_the_token(self) -> None:
+        """#139/AC-3"""
+        # reason: a fake of urllib's opener, called with a Request (#139)
+        def opener(request: Any) -> FakeResponse:
+            raise urllib.error.HTTPError(request.full_url, 404, "secret-reason", None, io.BytesIO(b"secret-body"))  # type: ignore[arg-type]
+
+        with self.assertRaises(oc.InputError) as caught:
+            oc.fetch_created(oc.parse_image(IMAGE), "0.5.0", "bearer-xyz", opener)
+        self.assertIn("404", caught.exception.annotation())
+        self.assertNotIn("secret", caught.exception.annotation())
+        self.assertNotIn("bearer-xyz", caught.exception.annotation())
+
+    def test_the_workflow_still_gives_the_lag_step_only_the_job_token(self) -> None:
+        """#139/AC-3: no secret is added to the reusable workflow."""
+        self.assertNotIn("secrets.", WORKFLOW)
+        self.assertIn("REGISTRY_TOKEN: ${{ github.token }}", WORKFLOW)
+
+
+class LagDocs(unittest.TestCase):
+    def test_the_doc_says_the_window_replaces_the_count_and_which_key_wins(self) -> None:
+        """#139/AC-2"""
+        for piece in ("max_lag_hours", "janela", "descontinuado", "vence"):
+            self.assertIn(piece, DOC)
 
 
 class ImageAndOutput(unittest.TestCase):
