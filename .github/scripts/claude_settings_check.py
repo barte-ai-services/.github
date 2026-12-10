@@ -13,10 +13,15 @@ Stdlib only (Python 3.11+ for tomllib). A repository carries four things, one se
     claude_settings_check.py --apply [--root .] [--source-dir agents]    add what is missing, then run the installer
 
 A marketplace of the source must be declared with the same source, repo and ref, and every plugin the source enables
-must be enabled. Extra plugins, extra tables and extra keys pass. `--apply` is idempotent and add-only: it never
-flips a disabled plugin, never rewrites an entry that exists (but for a missing `ref` on the same Claude repository),
-keeps every other key and its order, and appends the missing Codex tables as text after the existing ones. It does
-not write CLAUDE.md or AGENTS.md: the Ahrena installer (installing-the-agency/scripts/install.py) does, after it.
+must be enabled. The ref is whatever the source declares: the `ahrena` catalog is pinned to a commit there
+(barte-ai-services/.github#117; the plugin code is not, it follows ahrena-framework main) and `barte` is on main, and the script knows neither; a bump is a change to the source.
+Extra plugins, extra tables and extra keys pass. `--apply` is idempotent: it never flips a disabled plugin, keeps every
+other key and its order, and appends the missing Codex tables as text after the existing ones. The one entry it rewrites is
+the `ref` of a marketplace of the source that has the same repository (Codex: the same source_type and source): a missing
+Claude `ref` is added, a different one is moved to the source's (barte-ai-services/.github#118), so a bump of the pin is one
+`--apply` per repository. A marketplace of another repository or source is left as is, and stays a failure. In the Codex
+file only the value of that `ref` line changes. It does not write CLAUDE.md or AGENTS.md: the Ahrena installer
+(installing-the-agency/scripts/install.py) does, after it.
 
 Exit codes: 0 conforms (or applied), 1 a refusal, 2 a bad source.
 """
@@ -25,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import tomllib
 from collections.abc import Sequence
@@ -135,6 +141,20 @@ def check(root: Path, settings_rel: str, claude_source: Doc, codex_source: Doc) 
     return found
 
 
+def align_claude_market(market: str, have: object, wanted: Doc) -> list[str]:
+    """Brings the `ref` of a declared marketplace to the source's when its source and repo are the source's; says what was done or left."""
+    have_source = section(have, "source") if isinstance(have, dict) else {}
+    wanted_source = section(wanted, "source")
+    same = all(have_source.get(f) == wanted_source.get(f) for f in ("source", "repo"))
+    if same and "ref" in wanted_source and have_source.get("ref") != wanted_source["ref"]:
+        note = f"moved marketplace {market} ref {have_source['ref']!r} to {wanted_source['ref']!r}" if "ref" in have_source else f"added ref {wanted_source['ref']} to marketplace {market}"
+        have_source["ref"] = wanted_source["ref"]
+        return [note]
+    if any(have_source.get(f) != wanted_source.get(f) for f in CLAUDE_MARKET_FIELDS):
+        return [f"marketplace {market} is declared differently; left as is"]
+    return []
+
+
 def merge_claude(settings: Doc, source: Doc) -> tuple[Doc, list[str]]:
     """The settings with what is missing added, and what was done or left."""
     merged = json.loads(json.dumps(settings))
@@ -148,14 +168,7 @@ def merge_claude(settings: Doc, source: Doc) -> tuple[Doc, list[str]]:
             markets[market] = json.loads(json.dumps(wanted))
             notes.append(f"added marketplace {market}")
             continue
-        have_source = section(have, "source") if isinstance(have, dict) else {}
-        wanted_source = section(wanted, "source")
-        same = all(have_source.get(f) == wanted_source.get(f) for f in ("source", "repo"))
-        if same and "ref" not in have_source:
-            have_source["ref"] = wanted_source["ref"]
-            notes.append(f"added ref {wanted_source['ref']} to marketplace {market}")
-        elif any(have_source.get(f) != wanted_source.get(f) for f in CLAUDE_MARKET_FIELDS):
-            notes.append(f"marketplace {market} is declared differently; left as is")
+        notes += align_claude_market(market, have, wanted)
     enabled = merged.setdefault("enabledPlugins", {})
     if not isinstance(enabled, dict):
         raise ValueError("enabledPlugins is not an object")
@@ -173,8 +186,46 @@ def toml_table(header: str, values: Doc) -> str:
     return "\n".join(lines) + "\n"
 
 
+def codex_ref_line(text: str, market: str) -> re.Match[str] | None:
+    """The `ref = "..."` line of the table `[marketplaces.<market>]` (bare or quoted key), or None when the text does not spell it so."""
+    name = re.escape(market)
+    header = re.search(rf"^\[[ \t]*marketplaces[ \t]*\.[ \t]*(?:{name}|\"{name}\"|'{name}')[ \t]*\][ \t]*(?:#.*)?$", text, re.MULTILINE)
+    if header is None:
+        return None
+    following = re.search(r"^\[", text[header.end():], re.MULTILINE)
+    end = header.end() + following.start() if following else len(text)
+    return re.compile(r"^([ \t]*ref[ \t]*=[ \t]*)([\"'])(.*?)\2", re.MULTILINE).search(text, header.end(), end)
+
+
+def move_codex_ref(text: str, market: str, ref: str) -> str | None:
+    """The text with the value of the market's `ref` line replaced, or None unless that is the only change the parser sees."""
+    line = codex_ref_line(text, market)
+    if line is None:
+        return None
+    moved = text[: line.start(3)] + ref + text[line.end(3):]
+    expected = tomllib.loads(text)
+    expected["marketplaces"][market]["ref"] = ref
+    try:
+        return moved if tomllib.loads(moved) == expected else None
+    except tomllib.TOMLDecodeError:
+        return None
+
+
+def align_codex_market(text: str, market: str, wanted: Doc) -> tuple[str, list[str]]:
+    """Moves the `ref` of a declared marketplace to the source's when its source_type and source are the source's; says what was done or left."""
+    have = section(section(tomllib.loads(text), "marketplaces"), market)
+    if all(have.get(f) == wanted.get(f) for f in CODEX_MARKET_FIELDS):
+        return text, []
+    same = all(have.get(f) == wanted.get(f) for f in ("source_type", "source"))
+    if same and "ref" in have and "ref" in wanted:
+        moved = move_codex_ref(text, market, wanted["ref"])
+        if moved is not None:
+            return moved, [f"moved marketplace {market} ref {have['ref']!r} to {wanted['ref']!r}"]
+    return text, [f"marketplace {market} is declared differently; left as is"]
+
+
 def merge_codex(text: str, source: Doc) -> tuple[str, list[str]]:
-    """The config text with the missing tables appended after the existing ones. Nothing existing is rewritten."""
+    """The config text with each differing marketplace ref moved to the source's, and the missing tables appended after the existing ones."""
     config = tomllib.loads(text)
     notes: list[str] = []
     additions: list[str] = []
@@ -183,8 +234,9 @@ def merge_codex(text: str, source: Doc) -> tuple[str, list[str]]:
         if market not in markets:
             additions.append(toml_table(f"marketplaces.{market}", wanted))
             notes.append(f"added marketplace {market}")
-        elif any(section(markets, market).get(f) != wanted.get(f) for f in CODEX_MARKET_FIELDS):
-            notes.append(f"marketplace {market} is declared differently; left as is")
+        else:
+            text, found = align_codex_market(text, market, wanted)
+            notes += found
     plugins = section(config, "plugins")
     for plugin in minimum(source, section(source, "plugins"), "enabled"):
         if plugin not in plugins:

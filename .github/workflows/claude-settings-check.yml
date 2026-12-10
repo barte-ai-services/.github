@@ -9,8 +9,13 @@ name: claude-settings-check
 #
 # The check fails when a file is missing or invalid, when a marketplace is missing or points to another repository or
 # ref, when a plugin of the minimum set is missing or disabled, and when the directive is absent or stale (the
-# `install.py --check` of the installer of ahrena-framework main). Extra plugins and extra keys pass. Each problem is
+# `install.py --check` of the installer of ahrena-framework at its pin, #118). Extra plugins and extra keys pass. Each problem is
 # one `::error` line. The fix is claude_settings_check.py --apply, then the installer.
+#
+# #118: the `ahrena` catalog (marketplace.json) and this installer are pinned to one commit, the one agents/claude-settings.json
+# #118: and agents/codex-config.toml declare; a test keeps them equal. The plugin code is not pinned: the catalog's entries
+# #118: are `git-subdir` and follow main with no `sha`, so it tracks ahrena-framework main (docs/claude-settings.md). Move the pin
+# #118: by hand, in every place at once; the doc says how.
 #
 # The script and the sources come from this repository's `ref` (main by default), by a second checkout, so a fix
 # to the minimum set reaches every caller without a pin to move. This repository's own ci.yml passes its own commit as
@@ -66,7 +71,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: ahrenatechnology/ahrena-framework
-          ref: main
+          ref: b68b90f292a491f504ab79354c8d2924ff753ad4 # main 2026-12-08, #402
           path: .ahrena-framework
           sparse-checkout: engineering/development/skills/installing-the-agency
           sparse-checkout-cone-mode: true

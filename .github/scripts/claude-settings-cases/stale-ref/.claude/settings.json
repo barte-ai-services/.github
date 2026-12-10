@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/claude-code-settings.json",
+  "extraKnownMarketplaces": {
+    "mine": {
+      "source": {
+        "source": "github",
+        "repo": "me/plugins",
+        "ref": "v2"
+      }
+    },
+    "ahrena": {
+      "source": {
+        "source": "github",
+        "ref": "0123456789abcdef0123456789abcdef01234567",
+        "repo": "ahrenatechnology/ahrena-framework"
+      }
+    },
+    "barte": {
+      "source": {
+        "source": "github",
+        "repo": "barte-ai-services/barte-forge",
+        "ref": "v0"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "ahrena-foundation@ahrena": true,
+    "ahrena-contributing@ahrena": true,
+    "ahrena-engineering-fundamentals@ahrena": true,
+    "ahrena-engineering-development@ahrena": true,
+    "ahrena-engineering-delivery@ahrena": true,
+    "ahrena-engineering-code-review@ahrena": true,
+    "ahrena-engineering-quality@ahrena": true,
+    "ahrena-engineering-security@ahrena": true,
+    "barte-ontology@barte": true
+  },
+  "permissions": {
+    "allow": [
+      "Bash(make check)"
+    ]
+  }
+}
