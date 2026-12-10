@@ -659,8 +659,7 @@ class RepositoryTest(unittest.TestCase):
         self.assertNotRegex(doc, r"outra ref\b")
 
     def test_the_doc_says_the_pin_fixes_the_catalog_and_not_the_plugin_code(self) -> None:
-        # #118/AC-4, #117/AC-4: the catalog at the pin declares every plugin as `git-subdir` with `ref: main` and no
-        # `sha`, so the pin holds the catalog and the installer, and the plugin code still follows ahrena-framework main.
+        # #118/AC-4, #117/AC-4: the catalog at the pin is `git-subdir` with `ref: main` and no `sha`; the pin holds the catalog and the installer, not the plugin code.
         doc = DOC.read_text(encoding="utf-8")
         self.assertIn("marketplace.json", doc)
         self.assertIn("git-subdir", doc)
