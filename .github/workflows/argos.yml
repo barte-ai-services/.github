@@ -1257,6 +1257,7 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
           ARGOS_RESULT: ${{ contains(fromJSON('["failure", "cancelled"]'), inputs.pipeline-result) && inputs.pipeline-result || needs.review.result }}
           VERDICT_REASON_FILE: ${{ runner.temp }}/argos-verdict-reason.txt
+          VERDICT_STATE_FILE: ${{ runner.temp }}/argos-verdict-state.txt
         run: python3 -I "$RUNNER_TEMP/argos-verdict-bin/argos_verdict.py"
       # The check the ruleset requires, named exactly argos/verdict (a reusable job would show up as
       # `<caller job> / verdict`). It runs after a failed, cancelled or skipped step too, and then it is failure.
@@ -1268,6 +1269,7 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
           DECIDE_OUTCOME: ${{ steps.decide.outcome }}
           REASON_FILE: ${{ runner.temp }}/argos-verdict-reason.txt
+          STATE_FILE: ${{ runner.temp }}/argos-verdict-state.txt
         run: |
           set -euo pipefail
           conclusion=failure
@@ -1278,6 +1280,18 @@ jobs:
           fi
           if [ -s "$REASON_FILE" ]; then
             reason="$(head -n1 "$REASON_FILE" | cut -c1-1000)"
+          fi
+          # argos:hold (#135): the script exits 0 and says `pending`; the check run stays in progress, with no
+          # conclusion, which GitHub shows as pending and a required check does not let merge.
+          if [ "$conclusion" = success ] && [ -s "$STATE_FILE" ] && [ "$(head -n1 "$STATE_FILE")" = pending ]; then
+            gh api -X POST "repos/$REPO/check-runs" \
+              -f name=argos/verdict \
+              -f head_sha="$HEAD" \
+              -f status=in_progress \
+              -f output[title]="argos/verdict: pending" \
+              -f output[summary]="$reason"
+            echo "argos/verdict: pending: $reason"
+            exit 0
           fi
           gh api -X POST "repos/$REPO/check-runs" \
             -f name=argos/verdict \
