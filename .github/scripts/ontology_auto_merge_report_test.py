@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-# Test doubles carry whatever JSON the forge would return, so the shape is only known where a test reads it.
+# Test doubles carry whatever JSON the forge would return, so the shape is only known where a test reads it. (#130)
 Value = Any
 Json = dict[str, Value]
 
@@ -65,7 +65,7 @@ class Report(unittest.TestCase):
         self.assertNotIn(SEARCH, fake.paths())
 
     def test_it_only_reads(self) -> None:
-        # it reports; it changes nothing
+        # it reports; it changes nothing (#130)
         fake = FakeGitHub(TOKEN, routes({"brain": False}))
         invoke(["--org", "barte-ai-services"], fake)
         self.assertEqual(fake.writes(), [])

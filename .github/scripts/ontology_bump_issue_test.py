@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-# Test doubles carry whatever JSON the forge would return, so the shape is only known where a test reads it.
+# Test doubles carry whatever JSON the forge would return, so the shape is only known where a test reads it. (#130)
 Value = Any
 Json = dict[str, Value]
 
@@ -24,7 +24,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 
-import ontology_bump_forge as bf  # noqa: E402  (after the path insert)
+import ontology_bump_alert as ab  # noqa: E402  (after the path insert)
+import ontology_bump_forge as bf  # noqa: E402
 import ontology_bump_issue as bi  # noqa: E402
 from ontology_bump_alert import LABEL  # noqa: E402
 from ontology_bump_alert_test import FakeGitHub  # noqa: E402
@@ -81,14 +82,13 @@ class ParseEvent(unittest.TestCase):
         self.assertEqual((got.kind, got.component, got.version, got.head, got.url), ("red", "brain", "0.72.0", HEAD, URL))
 
     def test_a_payload_that_is_not_data_of_ours_is_refused(self) -> None:
-        # the dispatch is data: whoever can write the repository can send it
+        # the dispatch is data: whoever can write the repository can send it (#130)
         bad = [
             ("ontology-bump-red", "not json"),
             ("ontology-bump-red", json.dumps(payload(component="Bad Name"))),
             ("ontology-bump-red", json.dumps(payload(component="a-->b"))),
             ("ontology-bump-red", json.dumps(payload(head="zz"))),
             ("ontology-bump-red", json.dumps(payload(version="1;rm"))),
-            ("ontology-bump-red", json.dumps(payload(url="https://evil.example/x"))),
             ("ontology-bump-red", json.dumps(payload(pr_url="javascript:alert(1)"))),
             ("something-else", json.dumps(payload())),
         ]
@@ -98,6 +98,14 @@ class ParseEvent(unittest.TestCase):
                     bi.parse_event(event_type, text)
                 self.assertEqual(type(raised.exception), bi.EventError)
 
+    def test_a_link_that_is_not_github_is_dropped_and_the_red_is_kept(self) -> None:
+        # #130/REL-4: the red counts without the link
+        self.assertEqual(event(url="https://evil.example/x").url, "")
+
+    def test_a_red_with_no_pr_link_is_still_refused(self) -> None:
+        with self.assertRaises(bi.EventError):
+            event(pr_url="")
+
     def test_the_check_name_is_made_safe_for_markdown(self) -> None:
         got = event(check="ci`\n<!-- x --> [a](b)")
         for bad in ("`", "\n", "<", "[", "]"):
@@ -105,6 +113,24 @@ class ParseEvent(unittest.TestCase):
 
 
 class Red(unittest.TestCase):
+    def test_a_failed_status_with_no_target_url_is_counted_from_the_alert_to_the_issue(self) -> None:
+        # #130/REL-4: the alert sends url="" for it; the red must still file and count
+        statuses = [{"context": "legacy-ci", "state": "failure", "target_url": None}]
+        judgment = ab.judge(ab.checks_of([], statuses), frozenset())
+        plan = ab.Plan("red", True, 7, HEAD, "brain", "0.72.0", PR_URL, None, judgment.failed)
+        sender = FakeGitHub(TOKEN, {"POST /repos/barte-ai-services/platform-ontology/dispatches": None})
+        ab.dispatch(bf.Forge(TOKEN, sender), plan)
+        sent = sender.calls[0][2]
+        self.assertEqual(sent["client_payload"]["url"], "")
+        got = bi.parse_event(sent["event_type"], json.dumps(sent["client_payload"]))
+        client, fake = forge([])
+        self.assertEqual(bi.track_red(client, got), "#77: red 1 of brain")
+        created = next(body for method, path, body in fake.calls if method == "POST" and path == ISSUES)
+        comment = next(body for method, path, body in fake.calls if path == f"{ISSUES}/77/comments")
+        for text in (created["body"], comment["body"]):
+            self.assertIn("`legacy-ci`", text)
+            self.assertNotIn("](", text.replace(f"({PR_URL})", ""))
+
     def test_the_first_red_of_a_component_creates_the_issue_with_the_component_the_version_and_the_link(self) -> None:
         # #130/AC-2
         client, fake = forge([])
@@ -240,7 +266,7 @@ class WorkflowContract(unittest.TestCase):
         self.assertEqual(len(blocks), 2)
         for _, body in blocks:
             self.assertEqual(sorted(line.strip() for line in body.strip().splitlines()), ["contents: read", "issues: write"])
-        self.assertNotRegex(WORKFLOW, r"(?m)^    secrets:")  # no secret and no key: the token is the workflow's own
+        self.assertNotRegex(WORKFLOW, r"(?m)^    secrets:")  # no secret and no key: the token is the workflow's own (#130)
         self.assertNotIn("create-github-app-token", WORKFLOW)
 
     def test_every_action_is_pinned_by_a_40_hex_sha_with_its_tag(self) -> None:

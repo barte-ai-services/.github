@@ -59,13 +59,13 @@ class AlertError(Exception):
 @dataclass(frozen=True)
 class Check:
     name: str
-    state: str  # red, ok, pending or other (cancelled, stale, action_required: neither red nor green)
+    state: str  # red, ok, pending or other (cancelled, stale, action_required: neither red nor green) (#130)
     url: str
 
 
 @dataclass(frozen=True)
 class Judgment:
-    state: str  # red, green or pending
+    state: str  # red, green or pending (#130)
     failed: tuple[Check, ...]
 
 
@@ -87,7 +87,7 @@ class Facts:
 
 @dataclass(frozen=True)
 class Decision:
-    kind: str  # red, green or none
+    kind: str  # red, green or none (#130)
     dispatch: bool
 
 
@@ -119,7 +119,7 @@ def plan_from_json(text: str) -> Plan:
     return plan
 
 
-# --- the texts ----------------------------------------------------------------------------------------------------
+# --- the texts (#130) -----------------------------------------------------------------------------------------
 
 
 def sanitize(text: object, limit: int = 80) -> str:
@@ -139,7 +139,7 @@ def version_of(title: str) -> str:
 
 def link(check: Check) -> str:
     name = sanitize(check.name)
-    return f"[{name}]({check.url})" if check.url else name
+    return f"[`{name}`]({check.url})" if check.url else f"`{name}`"
 
 
 def render_comment(plan: Plan) -> str:
@@ -157,7 +157,7 @@ def render_comment(plan: Plan) -> str:
     return f"{marker}**Resolvido:** o bump da ontologia para {plan.version} não está mais vermelho (`{short}`).\n"
 
 
-# --- the checks ---------------------------------------------------------------------------------------------------
+# --- the checks (#130) ----------------------------------------------------------------------------------------
 
 
 def checks_of(runs: Sequence[Json], statuses: Sequence[Json]) -> list[Check]:
@@ -190,7 +190,7 @@ def judge(checks: Sequence[Check], required: frozenset[str]) -> Judgment:
     return Judgment("green" if settled else "pending", ())
 
 
-# --- the decision -------------------------------------------------------------------------------------------------
+# --- the decision (#130) --------------------------------------------------------------------------------------
 
 
 def reported_in(comments: Sequence[Json], slug: str) -> Reported | None:
@@ -222,7 +222,7 @@ def judge_pull(read: bf.Forge, repository: str, pull: Json) -> Judgment:
     statuses = read.call("GET", f"/repos/{repository}/commits/{sha}/status").get("statuses", [])
     try:
         rules = read.call("GET", f"/repos/{repository}/rules/branches/{bf.quote(base)}")
-    except bf.ForgeError:  # no ruleset, or not readable: every check counts
+    except bf.ForgeError:  # no ruleset, or not readable: every check counts (#130)
         rules = []
     return judge(checks_of(runs, statuses), required_contexts(rules))
 
@@ -244,7 +244,7 @@ def build_plan(read: bf.Forge, app: bf.Forge, repository: str, slug: str) -> Pla
     )  # fmt: skip
 
 
-# --- the writes ---------------------------------------------------------------------------------------------------
+# --- the writes (#130) ----------------------------------------------------------------------------------------
 
 
 def dispatch(forge: bf.Forge, plan: Plan) -> None:
@@ -270,7 +270,7 @@ def ensure_label(app: bf.Forge, repository: str) -> None:
     try:
         app.call("POST", f"/repos/{repository}/labels", {"name": LABEL, "color": LABEL_COLOR, "description": "O bump da ontologia está vermelho: uma pessoa corrige"})
     except bf.ForgeError as error:
-        if error.status != 422:  # 422: the label exists
+        if error.status != 422:  # 422: the label exists (#130)
             raise
 
 
@@ -285,11 +285,11 @@ def mark(app: bf.Forge, repository: str, plan: Plan) -> None:
     try:
         app.call("DELETE", f"/repos/{repository}/issues/{plan.pr}/labels/{bf.quote(LABEL)}")
     except bf.ForgeError as error:
-        if error.status != 404:  # 404: the label is already gone
+        if error.status != 404:  # 404: the label is already gone (#130)
             raise
 
 
-# --- the commands -------------------------------------------------------------------------------------------------
+# --- the commands (#130) --------------------------------------------------------------------------------------
 
 
 def need(environ: Mapping[str, str], name: str) -> str:

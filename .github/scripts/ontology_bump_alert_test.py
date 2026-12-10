@@ -19,7 +19,7 @@ import urllib.error
 from pathlib import Path
 from typing import Any
 
-# Test doubles carry whatever JSON the forge would return, so the shape is only known where a test reads it.
+# Test doubles carry whatever JSON the forge would return, so the shape is only known where a test reads it (#130).
 Value = Any
 Json = dict[str, Value]
 
@@ -71,8 +71,9 @@ class FakeGitHub:
         self.token, self.routes = token, routes or {}
         self.calls: list[tuple[str, str, Value]] = []
 
-    # reason: a fake of urllib's opener, called with a Request (#130)
-    def __call__(self, request: Value) -> FakeResponse:
+    # reason: a fake of urllib's opener, called with a Request and a timeout (#130)
+    def __call__(self, request: Value, *, timeout: float) -> FakeResponse:
+        assert timeout > 0
         parts = re.match(r"https://api\.github\.com([^?]*)(?:\?(.*))?$", request.full_url)
         assert parts, request.full_url
         method, path, query = request.get_method(), parts.group(1), parts.group(2) or ""
@@ -194,6 +195,15 @@ class Texts(unittest.TestCase):
         self.assertEqual(ab.safe_url("https://github.com/x y"), "")
         self.assertEqual(ab.safe_url(None), "")
 
+    def test_a_check_with_no_github_link_is_a_code_span_so_a_url_in_its_name_is_not_a_link(self) -> None:
+        # #130/INP-5: a name such as these would autolink as bare Markdown
+        for name in ("see https://evil.example/fix", "see www.evil.example/fix"):
+            with self.subTest(name=name):
+                self.assertEqual(ab.link(ab.Check(name, "red", "")), f"`{ab.sanitize(name)}`")
+
+    def test_a_check_with_a_github_link_is_a_link_whose_text_is_a_code_span(self) -> None:
+        self.assertEqual(ab.link(ab.Check("ci", "red", RUN_URL)), f"[`ci`]({RUN_URL})")
+
     def test_the_version_is_read_from_the_title_the_bump_writes(self) -> None:
         self.assertEqual(ab.version_of("ci: bump platform-ontology to 0.72.0"), "0.72.0")
         self.assertEqual(ab.version_of("ci: bump platform-ontology to 0.72.0 <script>"), "desconhecida")
@@ -305,7 +315,7 @@ class Comment(unittest.TestCase):
         plan = ab.Plan("red", True, 7, HEAD, "brain", "0.72.0", PR_URL, None, (ab.Check("ci", "red", RUN_URL), ab.Check("lint", "red", RUN_URL)))
         text = ab.render_comment(plan)
         self.assertEqual(text.split("\n", 1)[0], f"<!-- ontology-bump-alert state=red head={HEAD} -->")
-        self.assertEqual([f"[ci]({RUN_URL})" in text, f"[lint]({RUN_URL})" in text, "0.72.0" in text], [True, True, True])
+        self.assertEqual([f"[`ci`]({RUN_URL})" in text, f"[`lint`]({RUN_URL})" in text, "0.72.0" in text], [True, True, True])
 
     def test_it_is_never_taken_for_a_verdict_of_the_argos(self) -> None:
         plan = ab.Plan("red", True, 7, HEAD, "brain", "0.72.0", PR_URL, None, (ab.Check("ci", "red", RUN_URL),))
@@ -442,7 +452,7 @@ class BumpPullRequestSelection(unittest.TestCase):
     """#130/AC-1: the herald (auto-merge.yml) chooses the bump pull request, by the rule of argos-verdict.jq, on real comments."""
 
     def test_a_bump_pr_with_the_ci_argos_approve_on_its_head_is_chosen(self) -> None:
-        # guild#393: author argos-by-ahrena[bot], branch ci/ontology-pin-bump; the comment is the one the CI Argos published
+        # guild#393, for #130: author argos-by-ahrena[bot], branch ci/ontology-pin-bump; the comment is the one the CI Argos published
         case = selection_input("bump-pr-ci-approve-on-head")
         self.assertEqual([c["user"]["login"] for c in case["comments"]], [BOT])
         self.assertTrue(case["comments"][0]["body"].startswith("<!-- ahrena-review -->\n"))
@@ -454,7 +464,7 @@ class BumpPullRequestSelection(unittest.TestCase):
         self.assertTrue(selects(case).startswith("approve CI"))
 
     def test_a_bump_pr_the_ci_argos_asked_changes_on_is_not_chosen(self) -> None:
-        # tessera#600
+        # tessera#600, for #130
         self.assertTrue(selects(selection_input("bump-pr-ci-request-changes-on-head")).startswith("wait request_changes"))
 
     def test_a_push_after_the_approve_is_not_chosen_unless_it_only_merges_the_base(self) -> None:
@@ -502,10 +512,10 @@ class WorkflowContract(unittest.TestCase):
         self.assertEqual(len(steps), 2)
         caller, target = steps
         self.assertIn("permission-pull-requests: write", caller)
-        self.assertNotIn("repositories:", caller)  # the action's default is the current repository only
+        self.assertNotIn("repositories:", caller)  # the action's default is the current repository only (#130)
         self.assertNotIn("permission-contents", caller)
         self.assertIn("repositories: platform-ontology", target)
-        self.assertIn("permission-contents: write", target)  # repository_dispatch asks for it
+        self.assertIn("permission-contents: write", target)  # repository_dispatch asks for it (#130)
         self.assertNotIn("permission-pull-requests", target)
 
     def test_each_token_enters_only_the_step_that_uses_it_and_by_env(self) -> None:
@@ -513,7 +523,7 @@ class WorkflowContract(unittest.TestCase):
         self.assertEqual(WORKFLOW.count("steps.target.outputs.token"), 1)
         dispatch = WORKFLOW.split("DISPATCH_TOKEN: ${{ steps.target.outputs.token }}", 1)[0].rsplit("- name:", 1)[1]
         self.assertIn("Tell the platform-ontology", dispatch)
-        self.assertEqual(WORKFLOW.count("steps.app.outputs.token"), 2)  # the plan step (reads the PR) and the mark step (writes the label and the comment)
+        self.assertEqual(WORKFLOW.count("steps.app.outputs.token"), 2)  # the plan step (reads the PR) and the mark step (writes the label and the comment) (#130)
         self.assertEqual(WORKFLOW.count("READ_TOKEN: ${{ github.token }}"), 1)
         for match in re.finditer(r"(?ms)^\s+run:\s*[|>]?-?\s*\n?(.*?)(?=^\s+(?:- |[\w-]+:)|\Z)", WORKFLOW):
             with self.subTest(run=match.group(1)[:40]):
@@ -521,7 +531,7 @@ class WorkflowContract(unittest.TestCase):
         self.assertNotRegex(WORKFLOW, r"(--token|x-access-token|--header|-H )")
 
     def test_the_dispatch_step_runs_only_when_the_plan_asks_for_it(self) -> None:
-        self.assertEqual(WORKFLOW.count("steps.plan.outputs.dispatch == 'true'"), 2)  # the target token and the dispatch
+        self.assertEqual(WORKFLOW.count("steps.plan.outputs.dispatch == 'true'"), 2)  # the target token and the dispatch (#130)
         self.assertIn("steps.plan.outputs.kind != 'none'", WORKFLOW)
 
     def test_it_runs_the_scripts_of_this_repository_at_the_commit_the_caller_pinned(self) -> None:

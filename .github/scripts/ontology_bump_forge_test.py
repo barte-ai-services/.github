@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE))
 import ontology_bump_forge as bf  # noqa: E402  (after the path insert)
 from ontology_bump_alert_test import APP_TOKEN, FakeGitHub, FakeResponse  # noqa: E402
 
-# Test doubles carry whatever JSON the forge would return.
+# Test doubles carry whatever JSON the forge would return (#130).
 Value = Any
 
 
@@ -24,10 +24,12 @@ class FullPages:
 
     def __init__(self) -> None:
         self.requested: list[str] = []
+        self.timeouts: list[float] = []
 
-    # reason: a fake of urllib's opener, called with a Request (#130)
-    def __call__(self, request: Value) -> Value:
+    # reason: a fake of urllib's opener, called with a Request and a timeout (#130)
+    def __call__(self, request: Value, *, timeout: float) -> Value:
         self.requested.append(request.full_url)
+        self.timeouts.append(timeout)
         return FakeResponse(list(range(bf.PAGE_SIZE)))
 
 
@@ -45,7 +47,7 @@ class Call(unittest.TestCase):
         self.assertEqual((str(raised.exception), raised.exception.status), ("GET /repos/o/r (403)", 403))
 
     def test_a_network_failure_has_no_status_and_does_not_show_the_reason(self) -> None:
-        def broken(_: Value) -> Value:
+        def broken(_: Value, *, timeout: float) -> Value:
             raise urllib.error.URLError("dns failed for host-with-detail")
 
         with self.assertRaises(bf.ForgeError) as raised:
@@ -72,6 +74,15 @@ class Pages(unittest.TestCase):
         items = bf.Forge(APP_TOKEN, opener).pages("/x")
         self.assertEqual(len(opener.requested), bf.MAX_PAGES)
         self.assertEqual(len(items) <= bf.MAX_PAGES * bf.PAGE_SIZE, True)
+
+
+class Timeout(unittest.TestCase):
+    def test_every_call_to_the_forge_has_a_timeout(self) -> None:
+        # #130/REL-1: a hung connection must not hold the job until the runner kills it
+        opener = FullPages()
+        bf.Forge(APP_TOKEN, opener).call("GET", "/x")
+        self.assertEqual(opener.timeouts, [bf.TIMEOUT])
+        self.assertEqual(0 < bf.TIMEOUT <= 60, True)
 
 
 class Quote(unittest.TestCase):

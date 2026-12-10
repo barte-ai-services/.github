@@ -66,12 +66,17 @@ def parse_event(event_type: str, text: str) -> Event:
     if not valid or not isinstance(version, str) or not (VERSION.fullmatch(version) or version == UNKNOWN_VERSION):
         raise EventError("the payload of the dispatch is not one of ours")
     pr_url, url = safe_url(data.get("pr_url")), safe_url(data.get("url"))
-    if kind == "red" and (not pr_url or not url):
+    if kind == "red" and not pr_url:
         raise EventError("the payload of the dispatch is not one of ours")
     return Event(str(kind), component, version, head, pr_url, sanitize(data.get("check", "")), url)
 
 
-# --- the issue ----------------------------------------------------------------------------------------------------
+# --- the issue (#130) -----------------------------------------------------------------------------------------
+
+
+def check_text(event: Event) -> str:
+    """The failed check as Markdown: a link when it has one, else the name as a code span (a name is never bare text)."""
+    return f"[`{event.check}`]({event.url})" if event.url else f"`{event.check}`"
 
 
 def title_for(component: str) -> str:
@@ -129,7 +134,7 @@ def comment_for(event: Event, counter: Counter) -> str:
     short = event.head[:7]
     if event.kind == "green":
         return f"Verde: o bump da ontologia para {event.version} passou em `{short}` ({event.pr_url}). Issue fechada."
-    return f"Vermelho {counter.count}: versão {event.version}, `{short}`, [{event.check}]({event.url}) ({event.pr_url})."
+    return f"Vermelho {counter.count}: versão {event.version}, `{short}`, {check_text(event)} ({event.pr_url})."
 
 
 def track_red(forge: bf.Forge, event: Event) -> str:
@@ -138,7 +143,7 @@ def track_red(forge: bf.Forge, event: Event) -> str:
     if issue and issue["state"] == "open" and before.last == event.head:
         return f"#{issue['number']}: this red was already counted"
     after = Counter(before.count + 1, event.head)
-    body = render_body(event, after, f"[{event.check}]({event.url})", resolved=False)
+    body = render_body(event, after, check_text(event), resolved=False)
     if issue:
         forge.call("PATCH", f"/repos/{TARGET}/issues/{issue['number']}", {"state": "open", "title": title_for(event.component), "body": body})
         number = issue["number"]

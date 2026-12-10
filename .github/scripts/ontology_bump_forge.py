@@ -15,11 +15,12 @@ from typing import Any
 
 API = "https://api.github.com"
 PAGE_SIZE = 100
-MAX_PAGES = 5  # a bounded read: the alert never loops on a long list
+MAX_PAGES = 5  # a bounded read: the alert never loops on a long list (#130)
+TIMEOUT = 30  # seconds a call waits on the forge before it fails (#130)
 
-# reason: the opener is urllib's `urlopen` or a test fake; both are called with a Request and return a context manager (#130)
-Opener = Callable[[Any], Any]
-# A JSON document from the forge: its shape is checked where each field is read.
+# reason: the opener is urllib's `urlopen` or a test fake; both are called with a Request and a timeout and return a context manager (#130)
+Opener = Callable[..., Any]
+# A JSON document from the forge: its shape is checked where each field is read (#130).
 Json = Any
 
 
@@ -47,7 +48,7 @@ class Forge:
         if data is not None:
             request.add_header("Content-Type", "application/json")
         try:
-            with self._opener(request) as response:
+            with self._opener(request, timeout=TIMEOUT) as response:
                 raw = response.read()
             return json.loads(raw) if raw else None
         except urllib.error.HTTPError as error:
