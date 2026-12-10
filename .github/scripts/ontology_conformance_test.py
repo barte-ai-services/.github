@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -1158,3 +1160,124 @@ class Docs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+LEGACY_SUMMARY = "### Atraso da versão fixada\n\nA versão 0.5.0 está dentro do atraso aceito (max_lag 1).\n"
+
+
+class LagLogOnPass(unittest.TestCase):
+    """#145: a passing `lag` under `max_lag_hours` shows what it measured, to stdout and to the job summary."""
+
+    TAGS = ["0.4.0", "0.5.0", "0.6.0", "0.6.1", "latest"]
+
+    # reason: the opener fake is called with a urllib Request and returns a FakeResponse (#145)
+    def registry(self, manifest: Json, created: str) -> tuple[Any, list[str]]:
+        urls: list[str] = []
+
+        # reason: a fake of urllib's opener, called with a Request (#145)
+        def opener(request: Any) -> FakeResponse:
+            urls.append(request.full_url)
+            if "/token" in request.full_url:
+                return FakeResponse({"token": "bearer-xyz"})
+            if "/tags/list" in request.full_url:
+                return FakeResponse({"tags": self.TAGS})
+            if "/blobs/" in request.full_url:
+                return FakeResponse({"created": created})
+            if request.full_url.endswith(f"/manifests/{MANIFEST_DIGEST}"):
+                return FakeResponse({"config": {"digest": CONFIG_DIGEST}})
+            return FakeResponse(manifest)
+
+        return opener, urls
+
+    def run_injected(self, version: str, created: dict[str, str] | None = None) -> tuple[int, str, str, str]:
+        files = {"version.yml": version, "tags.json": json.dumps(self.TAGS)}
+        if created is not None:
+            files["dates.json"] = json.dumps(created)
+        with tree(files) as root:
+            argv = ["lag", "--version-file", str(root / "version.yml"), "--tags-file", str(root / "tags.json"), "--summary", str(root / "s.md")]
+            if created is not None:
+                argv += ["--dates-file", str(root / "dates.json")]
+            code, out, err = run(argv)
+            return code, out, err, (root / "s.md").read_text(encoding="utf-8")
+
+    def two_hours_ago(self) -> str:
+        return (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def test_a_pass_under_the_window_logs_the_release_its_created_its_age_and_the_window(self) -> None:
+        """#145/AC-1: the same text goes to stdout and to the summary."""
+        created = self.two_hours_ago()
+        code, out, _, summary = self.run_injected(f"image: {IMAGE}\nmax_lag_hours: 24\n", {"0.5.0": created})
+        self.assertEqual(code, 0)
+        for text in (out, summary):
+            with self.subTest(text=text[:20]):
+                self.assertIn("versão fixada: 0.4.0", text)
+                self.assertIn("release mais antiga que falta: 0.5.0", text)
+                self.assertIn(f"created (ghcr.io, UTC): {created}", text)
+                self.assertRegex(text, r"idade: 2 h( \d+ min)?\n")
+                self.assertIn("janela: 24 h", text)
+        self.assertIn("A versão 0.4.0 está dentro do atraso aceito", summary)
+
+    def test_a_pin_at_the_latest_says_so_and_reads_no_date(self) -> None:
+        """#145/AC-2: no dates file is given, so a date read would be an input error."""
+        code, out, _, summary = self.run_injected(f"image: {IMAGE.replace('0.4.0', '0.6.1')}\nmax_lag_hours: 24\n")
+        self.assertEqual(code, 0)
+        for text in (out, summary):
+            self.assertIn("já é a última release publicada", text)
+            self.assertIn("nenhuma data foi lida", text)
+            self.assertNotIn("created", text)
+
+    def test_the_max_lag_only_output_is_byte_identical_to_the_one_before(self) -> None:
+        """#145/AC-3: the strings of the count-of-versions path, as they were before this change."""
+        _, out, _, summary = self.run_injected(f"image: {IMAGE.replace('0.4.0', '0.5.0')}\nmax_lag: 1\n")
+        self.assertEqual(out, "")
+        self.assertEqual(summary, LEGACY_SUMMARY)
+
+    def test_a_refusal_keeps_its_output_and_adds_no_passing_log(self) -> None:
+        """#145/AC-1: the passing log is for a pass only."""
+        code, out, _, summary = self.run_injected(f"image: {IMAGE}\nmax_lag_hours: 24\n", {"0.5.0": "2020-01-01T00:00:00Z"})
+        self.assertEqual(code, 1)
+        self.assertTrue(out.startswith("recusa: "))
+        self.assertNotIn("release mais antiga que falta", summary)
+
+    def test_a_run_against_the_registry_logs_no_token_header_or_body(self) -> None:
+        """#145/AC-1: the whole path, the registry faked at the opener; nothing the registry or the env gave is printed."""
+        opener, _ = self.registry({"config": {"digest": CONFIG_DIGEST}}, self.two_hours_ago())
+        with tree({"version.yml": f"image: {IMAGE}\nmax_lag_hours: 24\n"}) as root:
+            argv = ["lag", "--version-file", str(root / "version.yml"), "--summary", str(root / "s.md")]
+            with mock.patch.dict(os.environ, {"REGISTRY_TOKEN": "job-token"}), mock.patch.object(oc, "registry_opener", opener):
+                code, out, err = run(argv)
+            summary = (root / "s.md").read_text(encoding="utf-8")
+        self.assertEqual(code, 0)
+        self.assertIn("release mais antiga que falta: 0.5.0", out)
+        for secret in ("job-token", "bearer-xyz", "Authorization", "Bearer", "Basic", CONFIG_DIGEST):
+            for text in (out, err, summary):
+                self.assertNotIn(secret, text)
+
+    def test_a_pin_at_the_latest_makes_no_manifest_request_against_the_registry(self) -> None:
+        """#145/AC-2"""
+        opener, urls = self.registry({"config": {"digest": CONFIG_DIGEST}}, self.two_hours_ago())
+        with tree({"version.yml": f"image: {IMAGE.replace('0.4.0', '0.6.1')}\n"}) as root:
+            with mock.patch.dict(os.environ, {"REGISTRY_TOKEN": "job-token"}), mock.patch.object(oc, "registry_opener", opener):
+                code, _, _ = run(["lag", "--version-file", str(root / "version.yml")])
+        self.assertEqual(code, 0)
+        self.assertEqual([url for url in urls if "/manifests/" in url or "/blobs/" in url], [])
+
+    def test_an_empty_image_index_is_a_registry_error_with_exit_2(self) -> None:
+        """#145: `manifests[0]` of an empty index was an IndexError that escaped as a traceback."""
+        opener, _ = self.registry({"manifests": []}, self.two_hours_ago())
+        with self.assertRaises(oc.InputError) as caught:
+            oc.fetch_created(oc.parse_image(IMAGE), "0.5.0", "bearer-xyz", opener)
+        self.assertIn("IndexError", caught.exception.annotation())
+        with tree({"version.yml": f"image: {IMAGE}\n"}) as root:
+            with mock.patch.dict(os.environ, {"REGISTRY_TOKEN": "job-token"}), mock.patch.object(oc, "registry_opener", opener):
+                code, _, err = run(["lag", "--version-file", str(root / "version.yml")])
+        self.assertEqual(code, 2)
+        self.assertNotIn("Traceback", err)
+
+    def test_an_age_just_past_the_window_never_prints_as_the_window(self) -> None:
+        """#145: 24 h and 30 s used to print "24 h" against a window of 24 h."""
+        self.assertEqual(oc.format_age(timedelta(hours=24, seconds=30)), "24 h 1 min")
+        self.assertEqual(oc.format_age(timedelta(hours=24)), "24 h")
+        problem = oc.time_lag_problem("0.4.0", self.TAGS, 24, DatesFake({"0.5.0": 24 + 30 / 3600}))
+        assert problem is not None
+        self.assertIn("há 24 h 1 min", problem)

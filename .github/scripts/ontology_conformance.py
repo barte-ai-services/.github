@@ -617,7 +617,8 @@ def oldest_missing(current: tuple[int, int, int], tags: Sequence[str]) -> str | 
 
 
 def format_age(age: timedelta) -> str:
-    minutes = int(age.total_seconds() // 60)
+    """The age in hours and minutes, rounded up to the minute, so an age past the window never prints as the window (#145)."""
+    minutes = -(-age // timedelta(minutes=1))
     hours, rest = divmod(minutes, 60)
     return " ".join(part for part in (f"{hours} h" if hours else "", f"{rest} min" if rest or not hours else "") if part)
 
@@ -657,7 +658,7 @@ def registry_errors(ref: ImageRef, what: str) -> Iterator[None]:
     """A failure of the registry says the HTTP code or the exception class, never the body or the text."""
     try:
         yield
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
         cause = error.code if isinstance(error, urllib.error.HTTPError) else type(error).__name__
         raise InputError(what, f"{ref.repository} ({cause})") from None
 
@@ -885,18 +886,60 @@ def injected_date(dates: Json, tag: str) -> datetime:
     return parse_created(dates[tag], tag)
 
 
+def iso_utc(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def passing_lag_details(pinned: str, window_hours: int, oldest: str | None, measured: tuple[datetime, timedelta] | None) -> str:
+    """(#145/AC-1, AC-2) What the passing time check measured: the `created` and the age of the oldest release, if there is one."""
+    if oldest is None or measured is None:
+        return f"A versão fixada {pinned} já é a última release publicada: nenhuma data foi lida no ghcr.io."
+    created, age = measured
+    return "\n".join(
+        (
+            f"- versão fixada: {pinned}",
+            f"- release mais antiga que falta: {oldest}",
+            f"- created (ghcr.io, UTC): {iso_utc(created)}",
+            f"- idade: {format_age(age)}",
+            f"- janela: {window_hours} h",
+        )
+    )
+
+
+def time_lag_outcome(window: int, ref: ImageRef, tags: Sequence[str], created_of: Callable[[str], datetime]) -> tuple[str | None, str]:
+    """The problem of the time window (None when it passes) and the text to log on a pass (#145)."""
+    read: dict[str, datetime] = {}
+    now = datetime.now(timezone.utc)
+
+    def age_of(tag: str) -> timedelta:
+        read[tag] = created_of(tag)
+        return now - read[tag]
+
+    problem = time_lag_problem(ref.tag, tags, window, age_of)
+    if problem is not None:
+        return problem, ""
+    oldest = oldest_missing(lag_versions(ref.tag, tags)[0], tags)
+    measured = None if oldest is None else (read[oldest], now - read[oldest])
+    return None, passing_lag_details(ref.tag, window, oldest, measured)
+
+
 def command_lag(args: argparse.Namespace) -> int:
     pin = read_version(read_text(args.version_file))
     ref = parse_image(pin.image)
     tags, created_of = lag_sources(args, ref)
+    details = ""
     if pin.max_lag_hours is None:
         problem = lag_problem(ref.tag, tags, pin.max_lag)
         accepted = f"max_lag {pin.max_lag}"
     else:
-        problem = time_lag_problem(ref.tag, tags, pin.max_lag_hours, lambda tag: datetime.now(timezone.utc) - created_of(tag))
+        problem, details = time_lag_outcome(pin.max_lag_hours, ref, tags, created_of)
         accepted = f"janela de {pin.max_lag_hours} h, max_lag_hours"
     if problem is None:
-        append_summary(args.summary, f"### Atraso da versão fixada\n\nA versão {ref.tag} está dentro do atraso aceito ({accepted}).")
+        # (#145/AC-3) the `max_lag`-only path has no details, so it prints nothing and its summary is what it was
+        text = f"### Atraso da versão fixada\n\nA versão {ref.tag} está dentro do atraso aceito ({accepted})."
+        append_summary(args.summary, f"{text}\n\n{details}" if details else text)
+        if details:
+            print(details)
         return 0
     refusal = Refusal(".ontology/version.yml", 0, "lag", "subir a versão e o digest", problem, problem)
     return report("Atraso da versão fixada", [refusal], "", args.summary)
