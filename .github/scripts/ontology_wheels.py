@@ -18,14 +18,14 @@ from pathlib import Path
 
 import ontology_conformance as oc
 
-# the names the ontology goes by: the wheel `platform_ontology-<v>-...`, the sdist, the requirement, the image
+# #129: the names the ontology goes by: the wheel `platform_ontology-<v>-...`, the sdist, the requirement, the image
 NAME = r"platform[-_.]ontology"
-VERSION_END = r"(?![0-9A-Za-z]|\.\d)"  # `0.4.0` is not the start of `0.4.01`, `0.4.0rc1` or `0.4.0.1`
+VERSION_END = r"(?![0-9A-Za-z]|\.\d)"  # #129: `0.4.0` is not the start of `0.4.01`, `0.4.0rc1` or `0.4.0.1`
 WHEEL = re.compile(r"(?:(?P<dir>.+)/)?platform_ontology-(?P<version>[^-/]+)-(?P<tags>[^/]+)\.whl")
 REPLACEMENT_MODE = "100644"
 LOCK_NAME = "uv.lock"
 PACKAGE = "platform-ontology"
-# `--branch v0.4.0`, `-b v0.4.0`, `checkout v0.4.0`, `...platform-ontology.git@v0.4.0`, `.../tree/v0.4.0`
+# #129: `--branch v0.4.0`, `-b v0.4.0`, `checkout v0.4.0`, `...platform-ontology.git@v0.4.0`, `.../tree/v0.4.0`
 REF_PREFIX = r"(?:(?:--branch|--tag)(?:=|\s+)|-b\s+|\bcheckout\s+|@|/)"
 LOGICAL_LINE = re.compile(r"(?:[^\n]|(?<=\\)\n)+")
 REPOSITORY = re.compile(r"(?<![\w-])platform-ontology(?![\w-])", re.IGNORECASE)
@@ -60,7 +60,7 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-# --- the version, in text -----------------------------------------------------------------------------------------
+# --- #129: the version, in text -----------------------------------------------------------------------------------
 
 
 def rewrite_versions(text: str, versions: Versions) -> str:
@@ -71,7 +71,7 @@ def rewrite_versions(text: str, versions: Versions) -> str:
     old = re.escape(versions.old) + VERSION_END
     named = re.compile(rf"(?<![\w-])(?P<head>{NAME}(?:-|\s*===?\s*|:)){old}", re.IGNORECASE)
     text = named.sub(lambda match: match["head"] + versions.new, text)
-    locked = re.compile(rf'(?mi)^(?P<head>name = "{NAME}"\r?\nversion = ")' + re.escape(versions.old) + '"')  # the entry of a uv.lock
+    locked = re.compile(rf'(?mi)^(?P<head>name = "{NAME}"\r?\nversion = ")' + re.escape(versions.old) + '"')  # #129: the entry of a uv.lock
     text = locked.sub(lambda match: f'{match["head"]}{versions.new}"', text)
     cloned = re.compile(rf"(?P<head>{REF_PREFIX})v{old}")
     return LOGICAL_LINE.sub(lambda line: clone_refs(line[0], cloned, versions), text)
@@ -84,7 +84,7 @@ def clone_refs(line: str, cloned: re.Pattern[str], versions: Versions) -> str:
     return cloned.sub(lambda match: f"{match['head']}v{versions.new}", line)
 
 
-# --- the wheel tracked in git -------------------------------------------------------------------------------------
+# --- #129: the wheel tracked in git -------------------------------------------------------------------------------
 
 
 def image_wheel(wheels_dir: Path, version: str, tags: str | None = None) -> Path:
@@ -169,7 +169,7 @@ def allowed_replacements(created: Mapping[str, str], deleted: Collection[str]) -
     return {name for folder, names in gained.items() if len(names) <= lost.get(folder, 0) for name in names}
 
 
-# --- the lock -----------------------------------------------------------------------------------------------------
+# --- #129: the lock -----------------------------------------------------------------------------------------------
 
 
 def lock_targets(root: Path, names: Sequence[str]) -> list[LockTarget]:
