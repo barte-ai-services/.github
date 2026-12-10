@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import io
+import itertools
 import json
 import os
 import re
@@ -1008,13 +1009,12 @@ class ValidateStep(unittest.TestCase):
     def test_an_unknown_default_branch_fails_closed(self) -> None:
         # #126/AC-5: an empty answer from the API, or a lookup that fails, refuses every ref, and names neither the ref nor the failure
         with hook_workspace_with("#!/bin/sh\nexit 0\n") as root:
-            for answer in ("", None):
-                for ref in ("refs/heads/", "refs/heads/main", ""):
-                    with self.subTest(answer=answer, ref=ref):
-                        result = run_validate_step(root, ref=ref, default_branch=answer)
-                        self.assertNotEqual(result.returncode, 0)
-                        self.assertIn("::error::", result.stdout + result.stderr)
-                        self.assertNotIn("gh-failure-text-must-not-leak", result.stdout + result.stderr)
+            for answer, ref in itertools.product(("", None), ("refs/heads/", "refs/heads/main", "")):
+                with self.subTest(answer=answer, ref=ref):
+                    result = run_validate_step(root, ref=ref, default_branch=answer)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("::error::", result.stdout + result.stderr)
+                    self.assertNotIn("gh-failure-text-must-not-leak", result.stdout + result.stderr)
             result = run_validate_step(root, ref="refs/heads/secret-name", default_branch=None)
             self.assertNotIn("secret-name", result.stdout + result.stderr)
 
@@ -1204,7 +1204,7 @@ class WorkflowContract(unittest.TestCase):
         hook = step_text(HOOK_STEP)
         for text in ("github.token", "GH_TOKEN"):
             self.assertNotIn(text, hook)
-        self.assertNotIn("GH_TOKEN", run_block(step_text(VALIDATE_STEP)).replace("unset GH_TOKEN", ""))  # no value of it is written in the run
+        self.assertNotIn("GH_TOKEN", run_block(step_text(VALIDATE_STEP)).replace("unset GH_TOKEN", ""))  # #126/AC-5: no value of it is written in the run
 
     def test_the_workflow_gains_no_secret_and_no_permission(self) -> None:
         # #126/AC-5
