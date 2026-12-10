@@ -10,6 +10,9 @@ name: scripts-test
 #   - ontology-conformance.yml, #80: the script, the cases and the workflow's contract, offline;
 #   - ontology-pin-bump.yml, #91: the script (registry and forge fakes, temporary git repositories) and the workflow's contract, offline;
 #     #129: the wheel, the lock (the real uv, offline) and the mentions of the version, with their unit tests in ontology_wheels_test.py;
+#   - ontology-bump-alert.yml and ontology-bump-issue.yml, #130: the alert of a red bump (the plan, the label and the comment,
+#     the dispatch, the issue per component and its counter), the report of the callers without auto-merge, the workflows'
+#     contracts and the herald's selection of a bump pull request on real comments (argos-verdict.jq), offline;
 #   - argos.yml, #81: the script of the skill packs (the marketplace, the tarball, the lenses) and the workflow's contract, offline;
 #   - argos.yml, #93: the diff of the PR as a read-only file and the managed CLAUDE.md that points to it, offline;
 #   - argos.yml, #100: the hold only with a published opinion (the condition and the script), and, for the helpers it
@@ -33,6 +36,8 @@ on:
       - ".github/workflows/dependency-audit.yml"
       - ".github/workflows/handbook-check.yml"
       - ".github/workflows/ontology-check.yml"
+      - ".github/workflows/ontology-bump-alert.yml"
+      - ".github/workflows/ontology-bump-issue.yml"
       - ".github/workflows/ontology-conformance.yml"
       - ".github/workflows/ontology-pin-bump.yml"
       - ".github/workflows/scripts-test.yml"
@@ -125,6 +130,21 @@ jobs:
           ONTOLOGY_PIN_BUMP_REQUIRE_UV: "1"
         run: python3 -m unittest discover -s .github/scripts -p ontology_pin_bump_test.py -v
       - run: python3 -m unittest discover -s .github/scripts -p ontology_wheels_test.py -v
+
+  ontology-bump-alert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      # the four files share the forge fake of the first, and the first runs argos-verdict.jq, which needs jq (ubuntu-latest has it)
+      - run: python3 -m unittest discover -s .github/scripts -p ontology_bump_alert_test.py -v
+      - run: python3 -m unittest discover -s .github/scripts -p ontology_bump_issue_test.py -v
+      - run: python3 -m unittest discover -s .github/scripts -p ontology_auto_merge_report_test.py -v
+      - run: python3 -m unittest discover -s .github/scripts -p ontology_bump_forge_test.py -v
 
   agents-block:
     runs-on: ubuntu-latest

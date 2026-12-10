@@ -1,0 +1,22 @@
+{
+  "pr": 393,
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "app": "argos-by-ahrena[bot]",
+  "writers": [
+    "fernandoseguim"
+  ],
+  "labels": [
+    "task",
+    "dependencies"
+  ],
+  "comments": [
+    {
+      "body": "<!-- ahrena-review -->\n## Ahrena · Code Review\n\n**Verdict:** `approve`  ·  **Decisor:** `auto_merge: risco=low, auto_merge=0.97, regressão=0.05`\n\n🔴 **0** bloqueantes · 🟡 **0** warnings\n\n**Checagens determinísticas:** 10 de 10 verdes\n\n**Lentes (router do framework):** 3 rodaram · 13 não selecionadas\n**Detectores:** `check-backstage-language.py` · 0 candidato(s)\n**Execução:** não permitida (o projeto não declarou nenhum comando de teste para o review); o que precisava rodar ficou unchecked\n\n<details><summary>Parecer completo</summary>\n\n## Parecer da review — PR #393\n\n**Natureza da mudança.** Bump da ontologia fixada de `platform-ontology` 0.63.0 → 0.71.0, em quatro arquivos coerentes entre si: `.ontology/version.yml` (imagem OCI), `.ontology/index.json` (versão + digest), `packages/config-py/pyproject.toml` (pin + path do wheel) e `uv.lock` (versão, path e hash do wheel). Diff íntegro — termina limpo, sem marca `[DIFF TRUNCADO`; os 4 arquivos do `pr.stat` aparecem inteiros.\n\n**Lentes selecionadas pelo router**\n\n- **reviewing-secrets** — Nenhuma credencial nas linhas adicionadas. Os `sha256:` são digests de artefato (imagem OCI e wheel), não segredos. Limpo.\n- **reviewing-supply-chain** — A imagem está presa por digest (`version.yml:1`, `@sha256:3db7da87…`). O wheel está preso por hash no lockfile (`uv.lock:1865`, `sha256:0be9149a…`). O digest de `version.yml` e o de `index.json:3` batem (`3db7da87…`). O wheel não está versionado no repo (`.ontology/wheels/` vazio/ignorado, materializado no build) — esperado, e o check `python`/`compose` provou a resolução. Pin íntegro; sem script de instalação (wheel `py3-none-any`). Nada a apontar.\n- **reviewing-diffs** — Todas as referências de versão nos arquivos de config/lock são `0.71.0`, consistentes. As ocorrências restantes de `0.63.0` estão apenas em ADRs (`0012`, `0013`), que registram fato histórico e, por regra do AGENTS.md («um ADR antigo não é reescrito»), foram corretamente deixadas intactas. Sem achado.\n\n**Lentes extras (pedidas fora do router)**\n\n- **argos-skill-packs:reviewing-ontology-alignment** — `surfaces.yml` não mudou. Os objetos que as superfícies citam (`core.agent`, `core.tool_binding` em `guild-pack-v1`) existem no índice 0.71.0 (`index.json:24,132`). Nenhum conceito novo foi introduzido numa superfície congelada, e nenhum objeto citado foi removido. A consistência do índice com a imagem fixada é justamente o que o check `ontology-conformance` (success) garante. Sem achado.\n- **argos-skill-packs:reviewing-ontology-principles** — **Não se aplica**: esta lente avalia mudanças ao próprio repositório `platform-ontology` (arquivos sob `ontology/`, `src/platform_ontology/`, ADRs de lá). Este é o repositório consumidor (Guild), que apenas consome a ontologia pela imagem fixada.\n\n**Lentes não selecionadas** (não selecionada ≠ limpa; não as rodei): reviewing-go, reviewing-observability, reviewing-python, reviewing-reliability, reviewing-rust, reviewing-access, reviewing-model-use, reviewing-sensitive-data, reviewing-untrusted-input, reviewing-typescript, reviewing-artifacts, detecting-contract-breaks, reviewing-prompts.\n\n**Passo 5 (execução).** Não há condição pendente que exija rodar comando: a resolução do wheel/hash e a consistência do índice com a imagem já foram provadas pelos checks determinísticos (`python`, `compose`, `ontology-conformance`, todos success). Nenhum achado unchecked.\n\nMudança mecânica, consistente e corretamente presa por digest/hash. Nada bloqueia.\n\nVerdict: approve\n\n```findings\n[]\n```\n\n</details>\n\n<sub>commit 174847c23c884ab3e62c9edc9293d954474c88b2 · modo comment</sub>\n",
+      "created_at": "2026-12-10T04:48:21Z",
+      "updated_at": "2026-12-10T13:35:50Z",
+      "user": {
+        "login": "argos-by-ahrena[bot]"
+      }
+    }
+  ]
+}

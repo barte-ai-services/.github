@@ -1,0 +1,60 @@
+name: ontology-bump-issue
+
+# Reusable, for the platform-ontology: the issue per component of a red ontology bump (barte-ai-services/.github#130; ADR-0060).
+# ontology-bump-alert.yml, in every component, sends `repository_dispatch` (`ontology-bump-red` or `ontology-bump-green`) here,
+# because the argos-by-ahrena app that runs there has no `issues` permission. This workflow files the issue with its own token:
+#   - red: one issue per component, found by label and body, never duplicated; the counter `Vermelhos contados` goes up by one
+#     for each new red head, the component, the version and the link of the failed check are rewritten, and a closed issue is
+#     reopened. The same head sent twice counts once;
+#   - green: the open issue of the component is closed; the counter stays for the next red.
+# The payload is data: every field is checked by a pattern before it is written (ontology_bump_issue.py).
+#
+# Activation in the platform-ontology (.github/workflows/ontology-bump-issue.yml; pinned by SHA, as every action):
+#   on:
+#     repository_dispatch:
+#       types: [ontology-bump-red, ontology-bump-green]
+#   permissions: {}
+#   jobs:
+#     issue:
+#       permissions:
+#         contents: read
+#         issues: write
+#       uses: barte-ai-services/.github/.github/workflows/ontology-bump-issue.yml@<sha> # <date or tag>
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  issue:
+    name: issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # one run per component at a time, so two reds of the same component do not open two issues
+    concurrency:
+      group: ontology-bump-issue-${{ github.event.client_payload.component }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout this workflow's scripts at its own commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ontology-bump-issue
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: File, count or close the issue of the component
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_TYPE: ${{ github.event.action }}
+          PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+        run: |
+          set -euo pipefail
+          python3 -E -s "$GITHUB_WORKSPACE/.ontology-bump-issue/.github/scripts/ontology_bump_issue.py"

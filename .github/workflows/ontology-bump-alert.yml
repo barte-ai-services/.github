@@ -1,0 +1,127 @@
+name: ontology-bump-alert
+
+# Reusable: the red alert of the ontology bump pull request (barte-ai-services/.github#130, parent #128; ADR-0060 of the platform-ontology).
+# The pull request that ontology-pin-bump.yml opens (branch `ci/ontology-pin-bump`) is merged by the herald (auto-merge.yml, every
+# five minutes) when the Argos approved its head. A bump that goes red must not sit open in silence, and no agent fixes it: a
+# person is told, and every red is counted.
+#
+# Each run reads the bump pull request of the calling repository and its required checks (the rulesets of the base branch; every
+# check when they cannot be read):
+#   - a required check failed: the pull request gets the label `ontology-bump:red` and one comment with the link of the failed
+#     check (the same comment is updated, never repeated), and the platform-ontology is told by `repository_dispatch`
+#     (ontology-bump-issue.yml there files one issue per component, counts the red, and closes it on the next green);
+#   - the checks passed after a red, or the bump was merged: the label goes, the comment says it was resolved, and the
+#     platform-ontology is told, which closes the issue.
+# The comment is the acknowledgement of the run: a red head already reported is not sent again, so a run every ten minutes
+# counts a red once. It never enables auto-merge: the herald does, and it turns it off on a pull request that has no Argos approve.
+#
+# Why a job run on the caller's schedule, and not `workflow_run` or `check_suite`: a reusable workflow cannot declare a trigger, so
+# either one would be a second workflow in every caller, and the checks of a repository come from several workflows (ci, argos,
+# ontology-conformance, each with its own name) and from the ruleset. One job that reads the ruleset's required checks is one place
+# that knows which red matters. The price is the schedule: the alert arrives at most one period after the red check, so the
+# caller runs this every ten minutes (the bump itself stays hourly).
+#
+# Three tokens, each in the step that needs it and always by the environment, never by argument:
+#   - github.token, read-only (checks and statuses): reads the checks of the head;
+#   - the argos-by-ahrena app token for this repository only, with `pull-requests: write`: reads the pull request and its
+#     comments, writes the label and the comment;
+#   - the argos-by-ahrena app token for the platform-ontology only, with `contents: write` (what `repository_dispatch`
+#     requires), minted only when the plan asks for a dispatch. The app has no `issues` permission, so it cannot file the issue
+#     itself: the platform-ontology does, with its own token.
+#
+# Activation in the calling repository (.github/workflows/ontology-bump-alert.yml; pinned by SHA, as every action):
+#   on:
+#     schedule:
+#       - cron: "*/10 * * * *"
+#     workflow_dispatch:
+#   permissions: {}
+#   concurrency:
+#     group: ontology-bump-alert
+#     cancel-in-progress: false
+#   jobs:
+#     alert:
+#       permissions:
+#         contents: read
+#         checks: read
+#         statuses: read
+#       uses: barte-ai-services/.github/.github/workflows/ontology-bump-alert.yml@<sha> # <date or tag>
+#       secrets:
+#         app-private-key: ${{ secrets.ARGOS_APP_PRIVATE_KEY }}
+
+on:
+  workflow_call:
+    secrets:
+      app-private-key:
+        description: "The private key of the argos-by-ahrena app: the caller passes secrets.ARGOS_APP_PRIVATE_KEY."
+        required: true
+
+permissions:
+  contents: read
+  checks: read
+  statuses: read
+
+jobs:
+  alert:
+    name: alert
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+      statuses: read
+    steps:
+      - name: Checkout this workflow's scripts at its own commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ontology-bump-alert
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Token of the argos-by-ahrena app for this repository
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.ARGOS_APP_ID }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-pull-requests: write
+      - name: Read the bump pull request and decide
+        id: plan
+        env:
+          READ_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          REPOSITORY: ${{ github.repository }}
+          PLAN_FILE: ${{ runner.temp }}/ontology-bump-alert.json
+        run: |
+          set -euo pipefail
+          python3 -E -s "$GITHUB_WORKSPACE/.ontology-bump-alert/.github/scripts/ontology_bump_alert.py" plan \
+            --repository "$REPOSITORY" --plan-file "$PLAN_FILE" --github-output "$GITHUB_OUTPUT"
+      - name: Token of the argos-by-ahrena app for the platform-ontology
+        id: target
+        if: steps.plan.outputs.dispatch == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.ARGOS_APP_ID }}
+          private-key: ${{ secrets.app-private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: platform-ontology
+          permission-contents: write
+      - name: Tell the platform-ontology
+        if: steps.plan.outputs.dispatch == 'true'
+        env:
+          DISPATCH_TOKEN: ${{ steps.target.outputs.token }}
+          PLAN_FILE: ${{ runner.temp }}/ontology-bump-alert.json
+        run: |
+          set -euo pipefail
+          python3 -E -s "$GITHUB_WORKSPACE/.ontology-bump-alert/.github/scripts/ontology_bump_alert.py" dispatch --plan-file "$PLAN_FILE"
+      - name: Label and comment on the bump pull request
+        if: steps.plan.outputs.kind != 'none'
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          PLAN_FILE: ${{ runner.temp }}/ontology-bump-alert.json
+        run: |
+          set -euo pipefail
+          python3 -E -s "$GITHUB_WORKSPACE/.ontology-bump-alert/.github/scripts/ontology_bump_alert.py" mark \
+            --repository "$REPOSITORY" --plan-file "$PLAN_FILE"

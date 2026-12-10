@@ -1,0 +1,17 @@
+{
+  "pr": 600,
+  "head": "26eeb39971421c362ca5aacb6a9987c05c8e4607",
+  "app": "argos-by-ahrena[bot]",
+  "writers": [],
+  "labels": [],
+  "comments": [
+    {
+      "user": {
+        "login": "argos-by-ahrena[bot]"
+      },
+      "body": "<!-- ahrena-review -->\n## Ahrena · Code Review\n\n**Verdict:** `request_changes`  ·  **Decisor:** `hold_for_human: checagem vermelha: check, claude-settings / claude-settings, integration — o Erodos está desligado (fix), a correção fica com uma pessoa.`\n\n🔴 **7** bloqueantes · 🟡 **3** warnings\n\n**Checagens determinísticas:** 4 de 7 verdes · 🔴 3 vermelhas\n- 🔴 [check](https://github.com/barte-ai-services/tessera/actions/runs/48561698171/job/149205480318)\n- 🔴 [claude-settings / claude-settings](https://github.com/barte-ai-services/tessera/actions/runs/48561698171/job/149205480402)\n- 🔴 [integration](https://github.com/barte-ai-services/tessera/actions/runs/48561698171/job/149205480431)\n\n**Lentes (router do framework):** 3 rodaram · 13 não selecionadas\n**Detectores:** `check-backstage-language.py` · 0 candidato(s)\n**Execução:** não permitida (o projeto não declarou nenhum comando de teste para o review); o que precisava rodar ficou unchecked\n\n| | Achado | Onde | Tipo | Regra |\n|:--:|---|---|:--:|---|\n| 🔴 | check (vitest) vermelha: ontology-pin.test.ts falha — bump para 0.72.0 incompleto (wheel e pin sites ainda em 0.63.0) | `apps/keycloak-config/test/ontology-pin.test.ts:46` | o quê | `check` |\n| 🔴 | integration vermelha: build falha — o sha256 confere /wheels/platform_ontology-0.63.0-...whl, que a imagem 0.72.0 não traz | `apps/keycloak-config/Dockerfile:44` | o quê | `integration` |\n| 🔴 | claude-settings / claude-settings vermelha: causa não aparece neste diff (o PR não toca .claude/); provavelmente alheia ou pré-existente | — | o quê | `claude-settings / claude-settings` |\n| 🔴 | Hash do wheel não atualizado: pin sha256 c02daa... e nome 0.63.0 enquanto o FROM já puxa 0.72.0 — cadeia de verificação por hash quebrada | `apps/keycloak-config/Dockerfile:44` | o quê | `ahrena-engineering-security:skills/reviewing-supply-chain/SKILL.md` |\n| 🔴 | uv pip install ainda instala o wheel platform_ontology-0.63.0 | `apps/keycloak-config/Dockerfile:50` | o quê | `ahrena-engineering-security:skills/reviewing-supply-chain/SKILL.md` |\n| 🟡 | Hash do requirements.txt não revisado no bump; o comentário (l.35) exige mudar 'os dois hashes juntos' | `apps/keycloak-config/Dockerfile:45` | o quê | `ahrena-engineering-security:skills/reviewing-supply-chain/SKILL.md` |\n| 🔴 | NOTICE: texto 'platform-ontology 0.63.0 package' contradiz o digest 0.72.0 atualizado logo abaixo (l.74) | `NOTICE:71` | o quê | `skills/reviewing-diffs/SKILL.md` |\n| 🔴 | Bump não estendido aos pin sites fora do diff (ci.yml:91, loader cli.mjs:24, config-base.md, ontology-roles.sh, vocabulary.md:69/79) exigidos por PIN_SITES e AC-4 | `apps/keycloak-config/loader/platform-ontology-cli.mjs:24` | o quê | `skills/reviewing-diffs/SKILL.md` |\n| 🟡 | Comentários do Dockerfile ainda citam a 0.63.0 | `apps/keycloak-config/Dockerfile:31` | como | `skills/reviewing-diffs/SKILL.md` |\n| 🟡 | Autenticidade do novo digest/hash 0.72.0 não verificável neste review (exige pull/build; execução não permitida) | `apps/keycloak-config/Dockerfile:37` | o quê | `ahrena-engineering-security:skills/reviewing-supply-chain/SKILL.md` |\n\n<sub>commit 26eeb39971421c362ca5aacb6a9987c05c8e4607 · modo comment</sub>\n",
+      "created_at": "2026-12-10T04:50:54Z",
+      "updated_at": "2026-12-10T14:05:51Z"
+    }
+  ]
+}
