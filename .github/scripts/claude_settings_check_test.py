@@ -389,7 +389,7 @@ class CheckTest(unittest.TestCase):
              "wrong-repo", "wrong-ref", "plugin-missing", "plugin-off", "plugin-invalid-value",
              "codex-missing", "codex-invalid-toml", "codex-no-ahrena", "codex-no-barte", "codex-wrong-source",
              "codex-wrong-ref", "codex-plugin-missing", "codex-plugin-off", "codex-plugin-invalid-value",
-             "no-claude-md", "no-agents-md", "directive-absent", "directive-stale"},
+             "no-claude-md", "no-agents-md", "directive-absent", "directive-stale", "stale-ref"},
         )
 
 
@@ -504,8 +504,8 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(settings["extraKnownMarketplaces"]["ahrena"]["source"]["ref"], pin())
         self.assertEqual(config["marketplaces"]["ahrena"]["ref"], pin())
 
-    def test_apply_leaves_an_ahrena_ref_that_is_not_the_pin(self) -> None:
-        # #118/AC-2, #117/AC-2: add-only; a floating ref a repository declared is for its owner to move, and the check names it.
+    def test_apply_moves_an_ahrena_ref_that_is_not_the_pin(self) -> None:
+        # #118: a floating ref on the same repository is brought to the source's, in both files, and the check then passes.
         floating = {"extraKnownMarketplaces": {"ahrena": {"source": {"source": "github", "repo": "ahrenatechnology/ahrena-framework", "ref": "main"}}}}
         self.settings.parent.mkdir()
         self.settings.write_text(json.dumps(floating), encoding="utf-8")
@@ -513,9 +513,9 @@ class ApplyTest(unittest.TestCase):
         self.config.write_text('[marketplaces.ahrena]\nsource_type = "git"\nsource = "https://github.com/ahrenatechnology/ahrena-framework.git"\nref = "main"\n', encoding="utf-8")
         code, text = self.apply()
         self.assertEqual(code, 0, text)
-        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8"))["extraKnownMarketplaces"]["ahrena"], floating["extraKnownMarketplaces"]["ahrena"])
-        self.assertEqual(tomllib.loads(self.config.read_text(encoding="utf-8"))["marketplaces"]["ahrena"]["ref"], "main")
-        self.assertEqual(self.check(), 1)
+        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8"))["extraKnownMarketplaces"]["ahrena"]["source"]["ref"], pin())
+        self.assertEqual(tomllib.loads(self.config.read_text(encoding="utf-8"))["marketplaces"]["ahrena"]["ref"], pin())
+        self.assertEqual(self.check(), 0)
 
     def test_apply_adds_the_missing_ref_to_the_ahrena_marketplace_the_installer_wrote(self) -> None:
         # #86/AC-1, #118/AC-2: the installer declares `ahrena` without a ref; the check wants the pin.
@@ -551,6 +551,123 @@ class ApplyTest(unittest.TestCase):
         (self.root / "CLAUDE.md").unlink()
         self.apply()
         self.assertFalse((self.root / "CLAUDE.md").exists())
+
+
+class RefRewriteTest(unittest.TestCase):
+    """`--apply` brings a declared ref forward to the source's (barte-ai-services/.github#118): a rollout is one `--apply` per repository."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "repo"
+        shutil.copytree(CASES / "stale-ref", self.root)
+        self.settings = self.root / ".claude" / "settings.json"
+        self.config = self.root / ".codex" / "config.toml"
+        self.before = (self.settings.read_text(encoding="utf-8"), self.config.read_text(encoding="utf-8"))
+
+    def apply(self, root: Path | None = None) -> tuple[int, str]:
+        return call("--apply", "--root", str(root or self.root), "--source-dir", str(REPO / "agents"))
+
+    def check(self, root: Path | None = None) -> tuple[int, list[str]]:
+        code, text = call("--root", str(root or self.root), "--source-dir", str(REPO / "agents"))
+        return code, [line for line in text.splitlines() if line.startswith("::error")]
+
+    def test_the_check_refuses_each_stale_ref_and_writes_nothing(self) -> None:
+        # #118: without --apply a differing ref is a failure, one line per marketplace and file.
+        code, errors = self.check()
+        self.assertEqual(code, 1, errors)
+        self.assertEqual(len(errors), 4, errors)
+        self.assertEqual((self.settings.read_text(encoding="utf-8"), self.config.read_text(encoding="utf-8")), self.before)
+
+    def test_apply_moves_each_stale_ref_to_the_source_and_the_check_passes(self) -> None:
+        # #118: both marketplaces of the source, in the Claude JSON and in the Codex TOML.
+        code, text = self.apply()
+        self.assertEqual(code, 0, text)
+        settings = json.loads(self.settings.read_text(encoding="utf-8"))["extraKnownMarketplaces"]
+        config = tomllib.loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual((settings["ahrena"]["source"]["ref"], settings["barte"]["source"]["ref"]), (pin(), "main"))
+        self.assertEqual((config["marketplaces"]["ahrena"]["ref"], config["marketplaces"]["barte"]["ref"]), (pin(), "main"))
+        self.assertIn("moved marketplace ahrena ref '0123456789abcdef0123456789abcdef01234567' to " + repr(pin()), text)
+        self.assertEqual(self.check(), (0, []))
+
+    def test_apply_changes_only_the_ref_values_and_keeps_every_other_key_and_line(self) -> None:
+        # #118: JSON key order and the other entries stay; the TOML is edited as text, so comments and the neighbours stay.
+        self.apply()
+        expected = json.loads(self.before[0])
+        expected["extraKnownMarketplaces"]["ahrena"]["source"]["ref"] = pin()
+        expected["extraKnownMarketplaces"]["barte"]["source"]["ref"] = "main"
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), json.dumps(expected, indent=2) + "\n")
+        self.assertEqual(list(json.loads(self.settings.read_text(encoding="utf-8"))["extraKnownMarketplaces"]["ahrena"]["source"]), ["source", "ref", "repo"])
+        moved = self.before[1].replace('ref = "main"   # follows the branch', f'ref = "{pin()}"   # follows the branch').replace("ref = 'v0'", "ref = 'main'")
+        self.assertNotEqual(moved, self.before[1])
+        self.assertEqual(self.config.read_text(encoding="utf-8"), moved)
+
+    def test_a_second_apply_after_the_rewrite_changes_nothing(self) -> None:
+        # #118: idempotent.
+        self.apply()
+        after = (self.settings.read_bytes(), self.config.read_bytes())
+        code, text = self.apply()
+        self.assertEqual(code, 0, text)
+        self.assertEqual((self.settings.read_bytes(), self.config.read_bytes()), after)
+        self.assertIn("nothing to change", text)
+
+    def test_the_wrong_ref_cases_pass_once_applied(self) -> None:
+        # #118: the cases the check refuses (#118/AC-2) are the ones a single --apply repairs.
+        for case in ("wrong-ref", "codex-wrong-ref"):
+            with self.subTest(case=case):
+                root = Path(self.tmp.name) / case
+                shutil.copytree(CASES / case, root)
+                self.assertEqual(self.check(root)[0], 1)
+                code, text = self.apply(root)
+                self.assertEqual(code, 0, text)
+                self.assertEqual(self.check(root), (0, []))
+
+    def test_apply_moves_no_ref_when_the_repository_or_the_source_differs(self) -> None:
+        # #118: conservative; another repository, another source or another source type is the repository's own and stays a failure.
+        claude = {"source": "github", "repo": "barte-ai-services/barte-forge", "ref": "v1"}
+        codex = {"source_type": "git", "source": "https://github.com/barte-ai-services/barte-forge.git", "ref": "v1"}
+        for field, value in (("repo", "someone/else"), ("source", "git")):
+            with self.subTest(file="claude", field=field):
+                self.settings.write_text(json.dumps({"extraKnownMarketplaces": {"barte": {"source": {**claude, field: value}}}}), encoding="utf-8")
+                self.apply()
+                kept = json.loads(self.settings.read_text(encoding="utf-8"))["extraKnownMarketplaces"]["barte"]["source"]
+                self.assertEqual(kept, {**claude, field: value})
+                self.assertEqual(self.check()[0], 1)
+        for field, value in (("source", "https://github.com/someone/else.git"), ("source_type", "https")):
+            with self.subTest(file="codex", field=field):
+                table = "[marketplaces.barte]\n" + "".join(f'{key} = "{val}"\n' for key, val in {**codex, field: value}.items())
+                self.config.write_text(table, encoding="utf-8")
+                self.apply()
+                self.assertTrue(self.config.read_text(encoding="utf-8").startswith(table))
+                self.assertEqual(tomllib.loads(self.config.read_text(encoding="utf-8"))["marketplaces"]["barte"], {**codex, field: value})
+                self.assertEqual(self.check()[0], 1)
+
+    def test_apply_leaves_a_codex_ref_it_cannot_find_as_a_line_of_its_table(self) -> None:
+        # #118: an inline table has no `ref` line to edit; the text is not guessed at, the note says so and the check still fails.
+        inline = '[marketplaces]\nahrena = { source_type = "git", source = "https://github.com/ahrenatechnology/ahrena-framework.git", ref = "main" }\n'
+        self.config.write_text(inline, encoding="utf-8")
+        code, text = self.apply()
+        self.assertEqual(code, 0, text)
+        self.assertTrue(self.config.read_text(encoding="utf-8").startswith(inline))
+        self.assertEqual(tomllib.loads(self.config.read_text(encoding="utf-8"))["marketplaces"]["ahrena"]["ref"], "main")
+        self.assertIn("marketplace ahrena is declared differently; left as is", text)
+        self.assertEqual(self.check()[0], 1)
+
+    def test_apply_moves_a_ref_under_a_quoted_header_and_still_appends_what_is_missing(self) -> None:
+        # #118: the header and its comment stay, the ref moves, and the tables the file lacks are appended after.
+        head = '[marketplaces."ahrena"]  # the catalog\nsource_type = "git"\nsource = "https://github.com/ahrenatechnology/ahrena-framework.git"\n'
+        self.config.write_text(head + 'ref = "main"\n', encoding="utf-8")
+        code, text = self.apply()
+        self.assertEqual(code, 0, text)
+        self.assertTrue(self.config.read_text(encoding="utf-8").startswith(head + f'ref = "{pin()}"\n'))
+        self.assertEqual(self.check(), (0, []))
+
+    def test_the_module_docstring_no_longer_says_an_existing_entry_is_never_rewritten(self) -> None:
+        # #118: the header describes what --apply does with a ref.
+        doc = claude_settings_check.__doc__ or ""
+        self.assertNotIn("never rewrites an entry that exists", doc)
+        self.assertNotIn("add-only", doc)
+        self.assertIn("moved to the source's", doc)
 
 
 class WorkflowTest(unittest.TestCase):
