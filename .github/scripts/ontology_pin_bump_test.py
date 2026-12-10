@@ -11,8 +11,12 @@ from __future__ import annotations
 import base64
 import contextlib
 import io
+import itertools
 import json
+import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,6 +45,35 @@ SCRIPTS_TEST = (REPO / ".github" / "workflows" / "scripts-test.yml").read_text(e
 DOC_PATH = REPO / "docs" / "ontology-pin-bump.md"
 DOC = DOC_PATH.read_text(encoding="utf-8") if DOC_PATH.exists() else ""
 APP_TOKEN = "app-token-secret"
+INPUT = "post-rewrite-script"
+REWRITE_JOB = "rewrite"
+OPEN_PR_JOB = "open-pr"
+VALIDATE_STEP = "Validate the post-rewrite script of the caller"
+HOOK_STEP = "Run the post-rewrite script of the caller"
+PATCH_STEP = "Write the patch of the tracked files"
+UPLOAD_STEP = "Upload the patch"
+DOWNLOAD_STEP = "Download the patch"
+APPLY_STEP = "Validate and apply the patch"
+APP_STEP = "Token of the argos-by-ahrena app"
+OPEN_PR_STEP = "Open or update the pull request"
+ARTIFACT = "ontology-pin-bump-patch"
+UPLOAD_ACTION = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2"
+DOWNLOAD_ACTION = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2"
+
+
+def temp_dir_runs_scripts() -> bool:
+    """The tests below execute scripts they write to the temp dir; some sandboxes mount it noexec (set TMPDIR then)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = Path(tmp) / "probe.sh"
+        probe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        probe.chmod(0o755)
+        try:
+            return subprocess.run([str(probe)], capture_output=True).returncode == 0
+        except PermissionError:
+            return False
+
+
+RUNS_SCRIPTS = unittest.skipUnless(temp_dir_runs_scripts(), "the temp dir is mounted noexec: set TMPDIR to a folder that runs scripts")
 
 
 class FakeResponse:
@@ -134,12 +167,68 @@ def run_bump(root: Path, registry: FakeRegistry, exclude: str = "") -> pb.Bump:
     return pb.bump(root, ".ontology", pb.split_globs(exclude), "job-token", "octocat", registry)
 
 
+def add_file(root: Path, name: str, content: str = "#!/bin/sh\nexit 0\n", executable: bool = True) -> None:
+    """Track a regular file of the caller, executable by default (git mode 100755)."""
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755 if executable else 0o644)
+    git(root, "add", name)
+    git(root, "commit", "-m", f"add {name}")
+
+
+def jobs() -> dict[str, str]:
+    """The text of each job of the workflow, by id, in file order."""
+    if "\njobs:\n" not in WORKFLOW:
+        return {}
+    parts = re.split(r"(?m)^  ([\w-]+):\n", WORKFLOW.split("\njobs:\n", 1)[1])
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
+
+
+def job_text(job: str) -> str:
+    try:
+        return jobs()[job]
+    except KeyError:
+        raise AssertionError(f"no job named {job!r}") from None
+
+
+def steps(job: str) -> list[str]:
+    """The text of each step of the job, in order (the first element is the job's keys)."""
+    return job_text(job).split("\n      - name:")
+
+
+def step_names(job: str) -> list[str]:
+    return [step.lstrip().splitlines()[0] for step in steps(job)[1:]]
+
+
+def step_text(name: str) -> str:
+    for job in jobs():
+        for step in steps(job)[1:]:
+            if step.lstrip().startswith(name):
+                return step
+    raise AssertionError(f"no step named {name!r}")
+
+
+def step_env(step: str) -> dict[str, str]:
+    block = re.search(r"(?ms)^        env:\n((?:          .+\n)+)", step + "\n")
+    return dict(re.findall(r"(?m)^          ([\w-]+): (.*)$", block.group(1))) if block else {}
+
+
+def run_block(step: str) -> str:
+    body = step.split("        run: |\n", 1)[1]
+    return "\n".join(line[10:] for line in body.splitlines())
+
+
 class UpToDate(unittest.TestCase):
     def test_a_pin_on_the_latest_version_changes_nothing_and_the_workflow_gates_the_pr_on_bump(self) -> None:
-        # #91/AC-1: no file changes, and every step after the rewrite (the forge ones) runs only on bump == 'true'
+        # #91/AC-1 and #126/AC-1: no file changes; every step after the rewrite runs only on bump == 'true', and the job that
+        # opens the pull request (and holds the app key) is skipped unless the first one reports a bump (#126)
         registry = FakeRegistry(["0.3.0", "0.4.0", "latest"])
-        for step in WORKFLOW.split("\n      - name:")[4:]:
-            self.assertIn("if: steps.bump.outputs.bump == 'true'", step)
+        names = step_names(REWRITE_JOB)
+        after_rewrite = steps(REWRITE_JOB)[1:][names.index("Compare the pin with the latest published version and rewrite it") + 1 :]
+        for step in after_rewrite:
+            self.assertIn("if: steps.bump.outputs.bump == 'true'", step)  # #126: the hook step adds `&& inputs.<input> != ''`
+        self.assertIn("    if: needs.rewrite.outputs.bump == 'true'\n", job_text(OPEN_PR_JOB))
         with component({"docs/a.md": f"sha256:{OLD_DIGEST}\n"}) as root:
             result = run_bump(root, registry)
             self.assertIsNone(result.new_image)
@@ -391,6 +480,561 @@ class Paths(unittest.TestCase):
                 self.assertEqual(pb.main(["rewrite", "--path", value], FakeRegistry([]), env={"REGISTRY_TOKEN": "t"}), 2)
 
 
+class PostRewriteChanges(unittest.TestCase):
+    def test_a_tracked_file_the_script_changed_is_in_the_commit_and_the_pr_body_but_a_new_file_is_not(self) -> None:
+        # #126/AC-3
+        forge = FakeForge()
+        with component({"src/generated.txt": "before\n", "src/gone.txt": "bye\n"}) as root:
+            prepare_bumped(root)
+            (root / "src/generated.txt").write_text("after the script\n", encoding="utf-8")  # #126: what the caller's script does
+            (root / "src/gone.txt").unlink()
+            (root / "src/created.txt").write_text("new and untracked\n", encoding="utf-8")
+            open_pr(root, forge)
+            remote = Path(git(root, "remote", "get-url", "origin").strip())
+            files = git(remote, "diff", "--name-only", "main", "ci/ontology-pin-bump").split()
+        self.assertEqual(sorted(files), [".ontology/index.json", ".ontology/version.yml", "src/generated.txt", "src/gone.txt"])
+        (_, _, body), = forge.writes()
+        for name in ("src/generated.txt", "src/gone.txt"):
+            self.assertIn(f"- `{name}`", body["body"])
+        self.assertNotIn("src/created.txt", body["body"])
+
+    def test_without_a_script_the_commit_holds_only_what_it_holds_today(self) -> None:
+        # #126/AC-1
+        with component({"src/other.txt": "x\n"}) as root:
+            prepare_bumped(root)
+            open_pr(root, FakeForge())
+            remote = Path(git(root, "remote", "get-url", "origin").strip())
+            files = git(remote, "diff", "--name-only", "main", "ci/ontology-pin-bump").split()
+        self.assertEqual(sorted(files), [".ontology/index.json", ".ontology/version.yml"])
+
+    def test_a_change_under_workflows_is_refused_naming_the_file_and_nothing_is_pushed(self) -> None:
+        # #126/AC-3 and AC-6: the app has no `workflows` permission, so its push would fail; say it before
+        forge = FakeForge()
+        with component({".github/workflows/ci.yml": "on: push\n"}) as root:
+            remote = Path(git(root, "remote", "get-url", "origin").strip())
+            prepare_bumped(root)
+            (root / ".github/workflows/ci.yml").write_text("on: pull_request\n", encoding="utf-8")
+            with self.assertRaises(pb.Refusal) as caught:
+                open_pr(root, forge)
+            self.assertEqual(git(remote, "branch", "--list", "ci/ontology-pin-bump").strip(), "")
+        self.assertEqual(caught.exception.files, [".github/workflows/ci.yml"])
+        self.assertEqual(forge.writes(), [])
+
+
+@RUNS_SCRIPTS
+class PlantedGitHook(unittest.TestCase):
+    def test_a_git_hook_planted_in_the_checkout_does_not_run_during_the_commit_and_the_push(self) -> None:
+        # #126/AC-5: defense in depth, the caller's script runs before the push credential exists
+        with component({}) as root:
+            prepare_bumped(root)
+            marker = root.parent / "hook-ran"
+            for hook in ("pre-commit", "commit-msg", "pre-push", "post-commit"):
+                path = root / ".git" / "hooks" / hook
+                path.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n", encoding="utf-8")
+                path.chmod(0o755)
+            open_pr(root, FakeForge())
+            self.assertFalse(marker.exists())
+
+
+def staged_tree(root: Path) -> str:
+    """The tree `open-pr` would commit: the tracked changes plus the contract's index.json."""
+    git(root, "add", "-u", "--", ".")
+    git(root, "add", "--", ".ontology/index.json")
+    return git(root, "write-tree").strip()
+
+
+@contextlib.contextmanager
+def fresh_clone(root: Path) -> Iterator[Path]:
+    """What the second job has: a new checkout of the same commit, with none of the first job's changes."""
+    with tempfile.TemporaryDirectory() as tmp:
+        clone = Path(tmp) / "work"
+        subprocess.run(["git", "clone", "-q", git(root, "remote", "get-url", "origin").strip(), str(clone)], check=True, capture_output=True)
+        git(clone, "config", "user.name", "t")
+        git(clone, "config", "user.email", "t@t")
+        yield clone
+
+
+SCRIPT_FILES = {
+    "src/generated.txt": "before\n",
+    "src/gone.txt": "bye\n",
+    "src/crlf.txt": "one\r\ntwo\r\n",
+    "src/blob.bin": "a\x00b\n",
+    "tools/run.sh": "#!/bin/sh\n",
+}
+
+
+def run_caller_script(root: Path) -> None:
+    """What a post-rewrite script of the caller does to the checkout."""
+    (root / "src/generated.txt").write_text("after the script\n", encoding="utf-8")
+    (root / "src/gone.txt").unlink()
+    (root / "src/crlf.txt").write_text("one\r\ntwo changed\r\n", encoding="utf-8")
+    (root / "src/blob.bin").write_text("a\x00c\n", encoding="utf-8")
+    (root / "tools/run.sh").chmod(0o755)
+    (root / "src/untracked.txt").write_text("new and never staged\n", encoding="utf-8")
+
+
+def head(root: Path) -> str:
+    return git(root, "rev-parse", "HEAD").strip()
+
+
+class PatchHandoff(unittest.TestCase):
+    """The first job writes the diff of the tracked files; the second validates it and applies it to a fresh checkout."""
+
+    def test_the_patch_rebuilds_in_a_fresh_checkout_the_tree_the_commit_would_hold(self) -> None:
+        # #126/AC-3: line endings, a binary file, a removal and a mode change travel in the patch
+        expected = [".ontology/index.json", ".ontology/version.yml", "src/blob.bin", "src/crlf.txt", "src/generated.txt", "src/gone.txt", "tools/run.sh"]
+        with component(SCRIPT_FILES) as root, tempfile.TemporaryDirectory() as tmp:
+            prepare_bumped(root)
+            run_caller_script(root)
+            patch = Path(tmp) / "bump.patch"
+            self.assertEqual(pb.make_patch(root, ".ontology", head(root), patch), expected)
+            tree = staged_tree(root)
+            with fresh_clone(root) as clone:
+                self.assertEqual(pb.apply_patch(clone, ".ontology", patch), expected)
+                self.assertEqual(staged_tree(clone), tree)
+                self.assertFalse((clone / "src/untracked.txt").exists())
+
+    def test_the_commit_and_the_pull_request_are_the_ones_the_single_job_opened(self) -> None:
+        # #126/AC-1 and AC-3: same files, same title, same body
+        single, split = FakeForge(), FakeForge()
+        with component(SCRIPT_FILES) as root, tempfile.TemporaryDirectory() as tmp:
+            prepare_bumped(root)
+            run_caller_script(root)
+            patch = Path(tmp) / "bump.patch"
+            pb.make_patch(root, ".ontology", head(root), patch)
+            open_pr(root, single)
+            remote = Path(git(root, "remote", "get-url", "origin").strip())
+            tip = git(remote, "rev-parse", "ci/ontology-pin-bump")
+            with fresh_clone(root) as clone:
+                pb.apply_patch(clone, ".ontology", patch)
+                open_pr(clone, split)
+            self.assertEqual(git(remote, "rev-parse", "ci/ontology-pin-bump"), tip)  # the same tree: no new push (#126)
+        self.assertEqual(single.writes(), split.writes())
+
+    def test_a_patch_without_a_caller_script_holds_the_two_files_of_today(self) -> None:
+        # #126/AC-1
+        with component({"src/other.txt": "x\n"}) as root, tempfile.TemporaryDirectory() as tmp:
+            prepare_bumped(root)
+            patch = Path(tmp) / "bump.patch"
+            self.assertEqual(pb.make_patch(root, ".ontology", head(root), patch), [".ontology/index.json", ".ontology/version.yml"])
+
+    def test_the_index_may_be_new_even_when_the_commit_does_not_track_it(self) -> None:
+        # #126/AC-3: open-pr adds it by name, so the patch may create it
+        with component({}) as root, tempfile.TemporaryDirectory() as tmp:
+            git(root, "rm", "-q", ".ontology/index.json")
+            git(root, "commit", "-m", "untrack the index")
+            git(root, "push", "origin", "main")
+            prepare_bumped(root)
+            patch = Path(tmp) / "bump.patch"
+            self.assertEqual(pb.make_patch(root, ".ontology", head(root), patch), [".ontology/index.json", ".ontology/version.yml"])
+            with fresh_clone(root) as clone:
+                self.assertEqual(pb.apply_patch(clone, ".ontology", patch), [".ontology/index.json", ".ontology/version.yml"])
+                self.assertEqual((clone / ".ontology/index.json").read_text(encoding="utf-8"), '{"version": "0.5.0"}\n')
+
+    def test_a_workflow_file_is_refused_naming_it_by_the_first_job_and_again_by_the_second(self) -> None:
+        # #126/AC-3 and AC-6: the app has no `workflows` permission
+        with component({".github/workflows/ci.yml": "on: push\n"}) as root, tempfile.TemporaryDirectory() as tmp:
+            prepare_bumped(root)
+            (root / ".github/workflows/ci.yml").write_text("on: pull_request\n", encoding="utf-8")
+            patch = Path(tmp) / "bump.patch"
+            with self.assertRaises(pb.Refusal) as first:
+                pb.make_patch(root, ".ontology", head(root), patch)
+            self.assertEqual(first.exception.files, [".github/workflows/ci.yml"])
+            self.assertFalse(patch.exists())
+            # a patch the first job did not write (an artifact is data of the caller's job) (#126)
+            patch.write_text(git(root, "diff", "--binary", "--full-index", "HEAD"), encoding="utf-8")
+            with fresh_clone(root) as clone, self.assertRaises(pb.Refusal) as second:
+                pb.apply_patch(clone, ".ontology", patch)
+            self.assertEqual(second.exception.files, [".github/workflows/ci.yml"])
+
+    def test_a_file_the_commit_does_not_track_is_refused_even_when_the_script_staged_it(self) -> None:
+        # #126/AC-3: the second job applies only changes to files tracked at the commit it checked out
+        with component({}) as root, tempfile.TemporaryDirectory() as tmp:
+            prepare_bumped(root)
+            (root / "src").mkdir()
+            (root / "src/created.txt").write_text("staged by the script\n", encoding="utf-8")
+            git(root, "add", "src/created.txt")
+            patch = Path(tmp) / "bump.patch"
+            pb.make_patch(root, ".ontology", head(root), patch)
+            with fresh_clone(root) as clone:
+                with self.assertRaises(pb.Refusal) as caught:
+                    pb.apply_patch(clone, ".ontology", patch)
+                self.assertEqual(caught.exception.files, ["src/created.txt"])
+                self.assertEqual(git(clone, "status", "--porcelain"), "")
+
+    def test_a_symlink_or_a_submodule_is_refused(self) -> None:
+        # #126/AC-3: the tree the script left may hold anything; a link is not a text file of the caller
+        for kind in ("symlink", "submodule", "symlink over a tracked file"):
+            with self.subTest(kind=kind), component({"src/generated.txt": "before\n"}) as root, tempfile.TemporaryDirectory() as tmp:
+                prepare_bumped(root)
+                if kind == "symlink":
+                    os.symlink("/etc/passwd", root / "src/link")
+                    git(root, "add", "src/link")
+                elif kind == "submodule":
+                    (root / "deps/sub").mkdir(parents=True)  # a nested repository: `add -u` would drop a gitlink with no folder (#126)
+                    git(root / "deps/sub", "init", "-q", "-b", "main")
+                    git(root / "deps/sub", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+                    git(root, "add", "deps/sub")
+                else:
+                    (root / "src/generated.txt").unlink()
+                    os.symlink("/etc/passwd", root / "src/generated.txt")
+                patch = Path(tmp) / "bump.patch"
+                pb.make_patch(root, ".ontology", head(root), patch)
+                with fresh_clone(root) as clone, self.assertRaises(pb.Refusal):
+                    pb.apply_patch(clone, ".ontology", patch)
+
+    def test_a_patch_aimed_outside_the_checkout_or_into_git_is_refused_and_nothing_is_written(self) -> None:
+        # #126/AC-5: the artifact is data of a job that ran the caller's code
+        header = "new file mode 100644\nindex 0000000..e69de29\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1 @@\n+x\n"
+        crafted = {
+            "parent": f"diff --git a/../evil.txt b/../evil.txt\n{header.format('../evil.txt')}",
+            "git dir": f"diff --git a/.git/hooks/pre-commit b/.git/hooks/pre-commit\n{header.format('.git/hooks/pre-commit')}",
+            "absolute": f"diff --git a//tmp/evil.txt b//tmp/evil.txt\n{header.format('/tmp/evil.txt')}",
+        }
+        for label, text in crafted.items():
+            with self.subTest(patch=label), component({}) as root, fresh_clone(root) as clone, tempfile.TemporaryDirectory() as tmp:
+                patch = Path(tmp) / "bump.patch"
+                patch.write_text(text, encoding="utf-8")
+                with self.assertRaises((pb.Refusal, oc.InputError)):
+                    pb.apply_patch(clone, ".ontology", patch)
+                self.assertFalse((clone.parent / "evil.txt").exists())
+                self.assertFalse((clone / ".git/hooks/pre-commit").exists())
+                self.assertEqual(git(clone, "status", "--porcelain"), "")
+
+    def test_a_rename_is_judged_by_both_of_its_paths(self) -> None:
+        # #126/AC-3: a rename into .github/workflows/ must not slip past a check on one path only
+        text = "diff --git a/.ontology/version.yml b/.github/workflows/x.yml\nsimilarity index 100%\nrename from .ontology/version.yml\nrename to .github/workflows/x.yml\n"
+        with component({}) as root, fresh_clone(root) as clone, tempfile.TemporaryDirectory() as tmp:
+            patch = Path(tmp) / "bump.patch"
+            patch.write_text(text, encoding="utf-8")
+            with self.assertRaises(pb.Refusal) as caught:
+                pb.apply_patch(clone, ".ontology", patch)
+            self.assertIn(".github/workflows/x.yml", caught.exception.files)
+            self.assertEqual(git(clone, "status", "--porcelain"), "")
+
+    def assert_refused_and_untouched(self, clone: Path, patch: Path, text: str) -> None:
+        before = git(clone, "status", "--porcelain")
+        patch.write_text(text, encoding="utf-8")
+        with self.assertRaises(oc.InputError):
+            pb.apply_patch(clone, ".ontology", patch)
+        self.assertEqual(git(clone, "status", "--porcelain"), before)
+
+    def test_an_empty_garbage_or_stale_patch_is_refused_and_leaves_the_tree_alone(self) -> None:
+        # #126/AC-3
+        with component(SCRIPT_FILES) as root, tempfile.TemporaryDirectory() as tmp, fresh_clone(root) as clone:
+            prepare_bumped(root)
+            run_caller_script(root)
+            good = Path(tmp) / "good.patch"
+            pb.make_patch(root, ".ontology", head(root), good)
+            (clone / "src/generated.txt").write_text("diverged\n", encoding="utf-8")
+            for label, text in {"empty": "", "garbage": "not a patch\n", "stale": good.read_text(encoding="utf-8")}.items():
+                with self.subTest(patch=label):
+                    self.assert_refused_and_untouched(clone, Path(tmp) / f"{label}.patch", text)
+            self.assertEqual((clone / "src/gone.txt").read_text(encoding="utf-8"), "bye\n")
+
+    def test_a_script_that_committed_or_left_the_commit_is_refused(self) -> None:
+        # #126/AC-2: the pull request is built on the commit the run checked out
+        with component({}) as root, tempfile.TemporaryDirectory() as tmp:
+            prepare_bumped(root)
+            base = head(root)
+            git(root, "commit", "-a", "-m", "committed by the script")
+            with self.assertRaises(oc.InputError):
+                pb.make_patch(root, ".ontology", base, Path(tmp) / "bump.patch")
+
+    def test_a_refused_name_with_a_line_break_cannot_start_another_workflow_command(self) -> None:
+        # #126/AC-5: the names come from a patch of a job that ran the caller's code, and the refusal is printed to the log
+        with component({}) as root, tempfile.TemporaryDirectory() as tmp:
+            prepare_bumped(root)
+            (root / "evil\n::stop-commands::x").write_text("x\n", encoding="utf-8")
+            git(root, "add", "-A", "--", "evil*")
+            patch = Path(tmp) / "bump.patch"
+            pb.make_patch(root, ".ontology", head(root), patch)
+            err = io.StringIO()
+            with fresh_clone(root) as clone, contextlib.redirect_stderr(err):
+                self.assertEqual(pb.main(["apply-patch", "--root", str(clone), "--path", ".ontology", "--patch", str(patch)], env={}), 1)
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertIn("evil", err.getvalue())
+
+    def test_the_commands_exit_0_on_a_clean_patch_1_on_a_refusal_and_2_on_a_bad_input(self) -> None:
+        # #126/AC-3 and AC-5
+        with component({".github/workflows/ci.yml": "on: push\n"}) as root, tempfile.TemporaryDirectory() as tmp:
+            prepare_bumped(root)
+            patch = Path(tmp) / "bump.patch"
+            out, err = io.StringIO(), io.StringIO()
+            args = ["--root", str(root), "--path", "./.ontology/"]
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(pb.main(["make-patch", *args, "--base", head(root), "--output", str(patch)], env={}), 0)
+            self.assertIn(".ontology/version.yml", out.getvalue())
+            with fresh_clone(root) as clone, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(pb.main(["apply-patch", "--root", str(clone), "--path", ".ontology", "--patch", str(patch)], env={}), 0)
+            (root / ".github/workflows/ci.yml").write_text("on: pull_request\n", encoding="utf-8")
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(pb.main(["make-patch", *args, "--base", head(root), "--output", str(Path(tmp) / "x.patch")], env={}), 1)
+            self.assertIn(".github/workflows/ci.yml", err.getvalue())
+            with fresh_clone(root) as clone, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(pb.main(["apply-patch", "--root", str(clone), "--path", ".ontology", "--patch", str(Path(tmp) / "missing.patch")], env={}), 2)
+                self.assertEqual(pb.main(["apply-patch", "--root", str(clone), "--path", "../x", "--patch", str(patch)], env={}), 2)
+
+
+class PostRewriteScriptPath(unittest.TestCase):
+    def test_a_tracked_executable_regular_file_is_accepted_and_returned_normalized(self) -> None:
+        # #126/AC-4
+        with component({}) as root:
+            add_file(root, "tools/post.sh")
+            for value in ("tools/post.sh", "./tools/post.sh", "tools//post.sh", "tools/./post.sh"):
+                with self.subTest(script=value):
+                    self.assertEqual(pb.check_hook_script(root, value), "tools/post.sh")
+
+    def test_an_absolute_path_or_one_with_a_parent_segment_is_refused(self) -> None:
+        # #126/AC-4
+        with component({}) as root:
+            add_file(root, "tools/post.sh")
+            for value in ("", "/etc/passwd", f"{root}/tools/post.sh", "../x", "tools/../tools/post.sh", "tools/.."):
+                with self.subTest(script=value), self.assertRaises(oc.InputError):
+                    pb.check_hook_script(root, value)
+
+    def test_a_path_that_is_not_a_tracked_regular_executable_file_is_refused(self) -> None:
+        # #126/AC-4: missing, untracked, a directory, a symlink, a submodule, not executable
+        with component({"tools/readme.md": "x\n"}) as root:
+            add_file(root, "tools/plain.sh", executable=False)
+            (root / "tools/untracked.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (root / "tools/untracked.sh").chmod(0o755)
+            os.symlink("plain.sh", root / "tools/link.sh")
+            git(root, "add", "tools/link.sh")
+            git(root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},tools/sub")
+            git(root, "commit", "-m", "link and submodule")
+            for value in ("tools/missing.sh", "tools/untracked.sh", "tools", "tools/link.sh", "tools/sub", "tools/plain.sh", "tools/*.sh", "tools/p?ain.sh"):
+                with self.subTest(script=value), self.assertRaises(oc.InputError):
+                    pb.check_hook_script(root, value)
+
+    def test_a_tracked_executable_that_is_a_symlink_in_the_working_tree_is_refused(self) -> None:
+        # #126/AC-4: the index says 100755, the tree holds something else
+        with component({}) as root:
+            add_file(root, "tools/post.sh")
+            (root / "tools/post.sh").unlink()
+            os.symlink("/bin/true", root / "tools/post.sh")
+            with self.assertRaises(oc.InputError):
+                pb.check_hook_script(root, "tools/post.sh")
+
+    def test_a_checkout_without_git_is_refused(self) -> None:
+        # #126/AC-4
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(oc.InputError):
+            pb.check_hook_script(Path(tmp), "tools/post.sh")
+
+    def test_the_command_exits_2_on_a_bad_path_and_prints_the_good_one(self) -> None:
+        # #126/AC-4
+        with component({}) as root:
+            add_file(root, "tools/post.sh")
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(pb.main(["check-hook", "--root", str(root), "--script", "./tools/post.sh"], env={}), 0)
+            self.assertEqual(out.getvalue(), "tools/post.sh\n")
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(pb.main(["check-hook", "--root", str(root), "--script", "../tools/post.sh"], env={}), 2)
+            self.assertIn("::error::", err.getvalue())
+
+
+@contextlib.contextmanager
+def hook_workspace() -> Iterator[Path]:
+    """A caller checkout with the scripts of this repository beside it, as the workflow's second checkout leaves them."""
+    with component({}) as root:
+        scripts = root / ".ontology-pin-bump/.github/scripts"
+        scripts.mkdir(parents=True)
+        for module in ("ontology_pin_bump.py", "ontology_conformance.py"):
+            shutil.copy(HERE / module, scripts / module)
+        yield root
+
+
+@contextlib.contextmanager
+def hook_workspace_with(body: str) -> Iterator[Path]:
+    """The same, with `tools/post.sh` tracked and executable."""
+    with hook_workspace() as root:
+        add_file(root, "tools/post.sh", body)
+        yield root
+
+
+def run_step(name: str, root: Path, **extra: str) -> subprocess.CompletedProcess[str]:
+    """The `run:` of a step, as the runner's `bash -e` runs it, with the env the step declares (from a foreign cwd)."""
+    tmp = root.parent
+    for folder in ("home", "temp"):
+        (tmp / folder).mkdir(exist_ok=True)
+    for file in ("github-env", "github-path"):
+        (tmp / file).write_text("", encoding="utf-8")
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp / "home"),
+        "GITHUB_WORKSPACE": str(root),
+        "RUNNER_TEMP": str(tmp / "temp"),
+        "GITHUB_ENV": str(tmp / "github-env"),
+        "GITHUB_PATH": str(tmp / "github-path"),
+        **extra,
+    }
+    return subprocess.run(["bash", "-e", "-c", run_block(step_text(name))], cwd=tmp, env=env, capture_output=True, text=True)
+
+
+def run_hook_step(root: Path, script: str = "tools/post.sh") -> subprocess.CompletedProcess[str]:
+    return run_step(
+        HOOK_STEP,
+        root,
+        POST_REWRITE_SCRIPT=script,
+        ONTOLOGY_VERSION="0.5.0",
+        ONTOLOGY_IMAGE=NEW_IMAGE,
+        ONTOLOGY_WHEELS_DIR=str(root.parent / "temp" / "wheels"),
+    )
+
+
+def fake_gh(tmp: Path, answer: str | None) -> None:
+    """A `gh` on the PATH that logs its arguments and whether GH_TOKEN reached it, and answers like `--jq .default_branch`.
+
+    `answer` is the branch it prints; None makes it fail with a message that must never reach the step's output."""
+    (tmp / "bin").mkdir(exist_ok=True)
+    body = "exit 1" if answer is None else f"printf '%s\\n' {shlex.quote(answer)}"
+    (tmp / "bin/gh").write_text(
+        "#!/bin/sh\n"
+        f'printf \'%s\\n\' "$@" > {shlex.quote(str(tmp / "gh-args.txt"))}\n'
+        f'printf \'%s\' "${{GH_TOKEN:+set}}" > {shlex.quote(str(tmp / "gh-token.txt"))}\n'
+        'echo "gh-failure-text-must-not-leak" >&2\n'
+        f"{body}\n",
+        encoding="utf-8",
+    )
+    (tmp / "bin/gh").chmod(0o755)
+
+
+def run_validate_step(
+    root: Path, script: str = "tools/post.sh", ref: str = "refs/heads/main", default_branch: str | None = "main"
+) -> subprocess.CompletedProcess[str]:
+    """The step with the default branch as the REST API answers it (None: the lookup fails). The payload carries no repository, as on `schedule`."""
+    fake_gh(root.parent, default_branch)
+    return run_step(
+        VALIDATE_STEP,
+        root,
+        PATH=f"{root.parent / 'bin'}{os.pathsep}{os.environ['PATH']}",
+        GH_TOKEN="fake-token-value",
+        GITHUB_REPOSITORY="barte-ai-services/caller",
+        POST_REWRITE_SCRIPT=script,
+        CALLER_REF=ref,
+    )
+
+
+DUMP = '#!/bin/sh\n{ pwd; printf "%s\\n" "$ONTOLOGY_VERSION" "$ONTOLOGY_IMAGE" "$ONTOLOGY_WHEELS_DIR"; env; } > "$PWD/hook-out.txt"\n'
+
+
+@RUNS_SCRIPTS
+class HookStep(unittest.TestCase):
+    """The hook step's `run:` executed for real: the script runs at the checkout root with the three values and no token."""
+
+    def test_the_script_runs_at_the_checkout_root_with_the_version_the_image_and_the_wheels_dir(self) -> None:
+        # #126/AC-2
+        with hook_workspace_with(DUMP + "echo changed >> .ontology/version.yml\n") as root:
+            result = run_hook_step(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = (root / "hook-out.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(Path(lines[0]).resolve(), root.resolve())
+            self.assertEqual(lines[1:4], ["0.5.0", NEW_IMAGE, str(root.parent / "temp" / "wheels")])
+            self.assertIn("changed", (root / ".ontology/version.yml").read_text(encoding="utf-8"))
+
+    def test_the_script_environment_carries_no_token_and_no_key(self) -> None:
+        # #126/AC-5
+        with hook_workspace_with(DUMP) as root:
+            self.assertEqual(run_hook_step(root).returncode, 0)
+            keys = {line.split("=", 1)[0] for line in (root / "hook-out.txt").read_text(encoding="utf-8").splitlines() if "=" in line}
+        self.assertFalse({"GH_TOKEN", "GITHUB_TOKEN", "REGISTRY_TOKEN", "APP_SLUG"} & keys)
+        self.assertFalse([key for key in keys if "TOKEN" in key or "PRIVATE_KEY" in key or "SECRET" in key])
+
+    def test_a_bad_path_fails_before_the_script_runs(self) -> None:
+        # #126/AC-4: untracked, absolute, with `..`, a directory: nothing of the caller's runs
+        with hook_workspace() as root:
+            (root / "tools").mkdir()
+            (root / "tools/post.sh").write_text("#!/bin/sh\ntouch ran\n", encoding="utf-8")
+            (root / "tools/post.sh").chmod(0o755)
+            for value in ("tools/post.sh", "/bin/true", "../x", "tools"):
+                with self.subTest(script=value):
+                    self.assertNotEqual(run_hook_step(root, value).returncode, 0)
+                    self.assertFalse((root / "ran").exists())
+
+    def test_a_script_that_exits_non_zero_fails_the_step(self) -> None:
+        # #126/AC-2: no PR then
+        with hook_workspace_with("#!/bin/sh\nexit 3\n") as root:
+            self.assertNotEqual(run_hook_step(root).returncode, 0)
+
+    def test_a_script_that_only_changes_tracked_files_and_adds_files_passes(self) -> None:
+        # #126/AC-3
+        with hook_workspace_with('#!/bin/sh\necho x > new.txt\necho y >> .ontology/index.json\n') as root:
+            result = run_hook_step(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("M .ontology/index.json", git(root, "status", "--porcelain"))
+
+
+@RUNS_SCRIPTS
+class ValidateStep(unittest.TestCase):
+    """The validate step's `run:` executed for real: the script is checked, and with it the branch the run is on."""
+
+    def test_a_run_on_the_default_branch_passes(self) -> None:
+        # #126/AC-4
+        with hook_workspace_with("#!/bin/sh\ntouch ran\n") as root:
+            result = run_validate_step(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((root / "ran").exists())  # the step checks the script, it does not run it (#126)
+
+    def test_a_run_on_any_other_ref_is_refused_before_the_script_is_looked_at(self) -> None:
+        # #126/AC-5: the script is code of the caller's default branch; a branch, a tag or a pull request ref is not
+        with hook_workspace_with("#!/bin/sh\nexit 0\n") as root:
+            for ref in ("refs/heads/feature", "refs/heads/main2", "refs/heads/mai", "refs/tags/main", "refs/pull/7/merge", "main", ""):
+                with self.subTest(ref=ref):
+                    result = run_validate_step(root, ref=ref)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("::error::", result.stdout + result.stderr)
+
+    def test_the_default_branch_is_read_from_the_api_with_the_job_token(self) -> None:
+        # #126/AC-5: the payload of a `schedule` run has no repository, so the branch comes from REST, read-only
+        with hook_workspace_with("#!/bin/sh\nexit 0\n") as root:
+            result = run_validate_step(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root.parent / "gh-args.txt").read_text(encoding="utf-8").split(), ["api", "repos/barte-ai-services/caller", "--jq", ".default_branch"])
+            self.assertEqual((root.parent / "gh-token.txt").read_text(encoding="utf-8"), "set")
+
+    def test_a_scheduled_run_on_the_default_branch_passes_without_any_repository_payload(self) -> None:
+        # #126/AC-5: no DEFAULT_BRANCH in the environment at all; the API answers `main`
+        with hook_workspace_with("#!/bin/sh\nexit 0\n") as root:
+            result = run_validate_step(root, ref="refs/heads/main", default_branch="main")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("DEFAULT_BRANCH", step_text(VALIDATE_STEP))
+
+    def test_a_default_branch_that_is_not_main_is_honoured(self) -> None:
+        # #126/AC-5
+        with hook_workspace_with("#!/bin/sh\nexit 0\n") as root:
+            self.assertEqual(run_validate_step(root, ref="refs/heads/trunk", default_branch="trunk").returncode, 0)
+            self.assertNotEqual(run_validate_step(root, ref="refs/heads/main", default_branch="trunk").returncode, 0)
+
+    def test_an_unknown_default_branch_fails_closed(self) -> None:
+        # #126/AC-5: an empty answer from the API, or a lookup that fails, refuses every ref, and names neither the ref nor the failure
+        with hook_workspace_with("#!/bin/sh\nexit 0\n") as root:
+            for answer, ref in itertools.product(("", None), ("refs/heads/", "refs/heads/main", "")):
+                with self.subTest(answer=answer, ref=ref):
+                    result = run_validate_step(root, ref=ref, default_branch=answer)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("::error::", result.stdout + result.stderr)
+                    self.assertNotIn("gh-failure-text-must-not-leak", result.stdout + result.stderr)
+            result = run_validate_step(root, ref="refs/heads/secret-name", default_branch=None)
+            self.assertNotIn("secret-name", result.stdout + result.stderr)
+
+    def test_the_ref_and_the_default_branch_are_data_never_shell(self) -> None:
+        # #126/AC-5: a branch name is an attacker-chosen string
+        with hook_workspace_with("#!/bin/sh\nexit 0\n") as root:
+            name = "x;touch pwned;$(touch pwned)"
+            self.assertEqual(run_validate_step(root, ref=f"refs/heads/{name}", default_branch=name).returncode, 0)
+            self.assertNotEqual(run_validate_step(root, ref="refs/heads/x", default_branch=name).returncode, 0)
+            self.assertFalse((root / "pwned").exists())
+            self.assertFalse((root.parent / "pwned").exists())
+
+    def test_a_bad_script_path_is_still_refused_on_the_default_branch(self) -> None:
+        # #126/AC-4
+        with hook_workspace() as root:
+            for value in ("tools/missing.sh", "/bin/true", "../x"):
+                with self.subTest(script=value):
+                    self.assertNotEqual(run_validate_step(root, value).returncode, 0)
+
+
 class WorkflowContract(unittest.TestCase):
     def test_workflow_exists(self) -> None:
         self.assertTrue(WORKFLOW, "ontology-pin-bump.yml missing")
@@ -412,11 +1056,12 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0", WORKFLOW)
 
     def test_the_github_token_has_no_write_permission(self) -> None:
-        # #91/AC-6
+        # #91/AC-6 and #126/AC-5: the workflow and the first job read contents and packages; the second job reads contents only
         blocks = re.findall(r"(?m)^( *)permissions:\n((?:\1  .+\n)+)", WORKFLOW)
-        self.assertGreaterEqual(len(blocks), 2)
+        self.assertEqual(len(blocks), 3)
         for _, body in blocks:
-            self.assertEqual(sorted(line.strip() for line in body.strip().splitlines()), ["contents: read", "packages: read"])
+            self.assertLessEqual({line.strip() for line in body.strip().splitlines()}, {"contents: read", "packages: read"})
+        self.assertEqual(sorted(line.strip() for line in blocks[0][1].strip().splitlines()), ["contents: read", "packages: read"])
         self.assertNotRegex(WORKFLOW, r"(?m)^\s+(?!permission-)[\w-]+: write")  # the app token inputs permission-*: write are the app, not github.token
         self.assertNotIn("id-token", WORKFLOW)
 
@@ -441,13 +1086,14 @@ class WorkflowContract(unittest.TestCase):
     def test_the_app_token_only_enters_the_open_pr_step(self) -> None:
         # #91/AC-6
         self.assertEqual(WORKFLOW.count("steps.app.outputs.token"), 1)
-        step = WORKFLOW.split("GH_TOKEN:", 1)[0].rsplit("- name:", 1)[1]
+        step = WORKFLOW.split("GH_TOKEN: ${{ steps.app.outputs.token }}", 1)[0].rsplit("- name:", 1)[1]
         self.assertIn("Open or update the pull request", step)
 
     def test_every_checkout_drops_the_credentials(self) -> None:
-        steps = [step for step in re.split(r"(?m)^\s+- ", WORKFLOW) if "actions/checkout@" in step]
-        self.assertEqual(len(steps), 2)
-        for step in steps:
+        # #126/AC-5: two checkouts in each of the two jobs
+        checkouts = [step for step in re.split(r"(?m)^\s+- ", WORKFLOW) if "actions/checkout@" in step]
+        self.assertEqual(len(checkouts), 4)
+        for step in checkouts:
             with self.subTest(step=step.splitlines()[0]):
                 self.assertIn("persist-credentials: false", step)
 
@@ -462,7 +1108,8 @@ class WorkflowContract(unittest.TestCase):
         for line in WORKFLOW.splitlines():
             if ("inputs." in line or "github.event" in line) and "description" not in line and not line.lstrip().startswith("#"):
                 with self.subTest(line=line):
-                    self.assertRegex(line, r"^\s+(?:[A-Z_]+|repositories|ref): \$\{\{ ")
+                    # #126: `if:` may compare the optional input with '' (it never reaches a shell); everything else is an env value
+                    self.assertRegex(line, rf"^\s+(?:[A-Z_]+|repositories|ref): \$\{{\{{ |^\s+if: .*inputs\.{INPUT} != ''$")
 
     def test_it_rewrites_logs_in_regenerates_the_index_then_opens_the_pr_in_that_order(self) -> None:
         order = [WORKFLOW.index(text) for text in ('ontology_pin_bump.py" rewrite', "docker login", "docker cp", '"$conformance" index', 'ontology_pin_bump.py" open-pr')]
@@ -481,6 +1128,206 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("ontology_pin_bump_test.py", SCRIPTS_TEST)
         self.assertIn(".github/workflows/ontology-pin-bump.yml", SCRIPTS_TEST)
         self.assertIn("docs/ontology-pin-bump.md", SCRIPTS_TEST)
+    def test_the_new_input_is_an_optional_string_that_defaults_to_empty(self) -> None:
+        # #126/AC-1
+        self.assertRegex(WORKFLOW, rf'(?s)      {INPUT}:\n(?:        [^\n]*\n)*?        type: string\n(?:        [^\n]*\n)*?        default: ""')
+        self.assertNotRegex(WORKFLOW, rf"(?s)      {INPUT}:\n(?:        [^\n]*\n)*?        required: true")
+
+    def test_the_new_steps_run_only_when_the_input_is_set_and_the_hook_only_with_a_bump(self) -> None:
+        # #126/AC-1: without the input no new step runs
+        self.assertIn(f"        if: inputs.{INPUT} != ''\n", step_text(VALIDATE_STEP))
+        self.assertIn(f"        if: steps.bump.outputs.bump == 'true' && inputs.{INPUT} != ''\n", step_text(HOOK_STEP))
+        index = step_text("Generate the index from the new image")
+        self.assertIn("if: steps.bump.outputs.bump == 'true'\n", index)
+        self.assertRegex(index, r'if \[ -n "\$POST_REWRITE_SCRIPT" \]; then\n\s+docker cp "\$container:/wheels" "\$RUNNER_TEMP/wheels"\n\s+fi')
+
+    def test_the_first_job_validates_rewrites_runs_the_script_then_hands_over_the_patch(self) -> None:
+        # #126/AC-1, AC-2 and AC-3: validate before the rewrite, the script after the index, the patch after the script
+        self.assertEqual(
+            step_names(REWRITE_JOB),
+            [
+                "Checkout the caller",
+                "Checkout this workflow's scripts at its own commit",
+                VALIDATE_STEP,
+                "Compare the pin with the latest published version and rewrite it",
+                "Log in to ghcr",
+                "Generate the index from the new image",
+                HOOK_STEP,
+                PATCH_STEP,
+                UPLOAD_STEP,
+            ],
+        )
+
+    def test_the_second_job_checks_out_validates_and_applies_the_patch_before_the_app_token(self) -> None:
+        # #126/AC-3 and AC-5
+        self.assertEqual(
+            step_names(OPEN_PR_JOB),
+            [
+                "Checkout the caller at the commit that started the run",
+                "Checkout this workflow's scripts at its own commit",
+                DOWNLOAD_STEP,
+                APPLY_STEP,
+                APP_STEP,
+                OPEN_PR_STEP,
+            ],
+        )
+
+    def test_the_hook_step_receives_the_version_the_image_and_the_wheels_dir_and_nothing_else(self) -> None:
+        # #126/AC-2 and AC-5
+        self.assertEqual(
+            step_env(step_text(HOOK_STEP)),
+            {
+                "POST_REWRITE_SCRIPT": f"${{{{ inputs.{INPUT} }}}}",
+                "ONTOLOGY_VERSION": "${{ steps.bump.outputs.version }}",
+                "ONTOLOGY_IMAGE": "${{ steps.bump.outputs.image }}",
+                "ONTOLOGY_WHEELS_DIR": "${{ runner.temp }}/wheels",
+            },
+        )
+        self.assertEqual(
+            step_env(step_text(VALIDATE_STEP)),
+            {
+                "POST_REWRITE_SCRIPT": f"${{{{ inputs.{INPUT} }}}}",
+                "CALLER_REF": "${{ github.ref }}",
+                "GH_TOKEN": "${{ github.token }}",
+            },
+        )
+
+    def test_the_hook_step_holds_no_token_no_secret_and_no_app_output(self) -> None:
+        # #126/AC-5: the validate step holds the read-only job token to ask the API for the default branch, in its env only
+        for name in (VALIDATE_STEP, HOOK_STEP):
+            step = step_text(name)
+            with self.subTest(step=name):
+                for text in ("secrets.", "steps.app", "REGISTRY_TOKEN", "GITHUB_TOKEN", "app-private-key", "APP_SLUG"):
+                    self.assertNotIn(text, step)
+                self.assertNotIn("${{", run_block(step))
+                self.assertNotIn("uses:", step)
+        hook = step_text(HOOK_STEP)
+        for text in ("github.token", "GH_TOKEN"):
+            self.assertNotIn(text, hook)
+        self.assertNotIn("GH_TOKEN", run_block(step_text(VALIDATE_STEP)).replace("unset GH_TOKEN", ""))  # #126/AC-5: no value of it is written in the run
+
+    def test_the_workflow_gains_no_secret_and_no_permission(self) -> None:
+        # #126/AC-5
+        self.assertEqual(re.findall(r"(?m)^      ([\w-]+):\n        description: \"The private key", WORKFLOW), ["app-private-key"])
+        code = "\n".join(line for line in WORKFLOW.splitlines() if not line.lstrip().startswith("#"))
+        self.assertEqual(code.count("${{ secrets."), 1)
+        self.assertEqual(code.count("permission-"), 2)  # #126: the app token's contents and pull-requests, as before
+        self.assertEqual(len(re.findall(r"(?m)^ *permissions:", code)), 3)  # the workflow, and one block for each of the two jobs (#126)
+        self.assertEqual(code.count("vars."), 1)
+
+    def test_the_secret_the_app_and_its_token_exist_only_in_the_job_that_runs_no_code_of_the_caller(self) -> None:
+        # #126/AC-5: the app key never shares a job (a runner) with the caller's script
+        rewrite = job_text(REWRITE_JOB)
+        for text in ("secrets.", "secrets[", "app-private-key", "create-github-app-token", "ARGOS_APP_ID", "steps.app", "APP_SLUG", "inherit"):
+            with self.subTest(text=text):
+                self.assertNotIn(text, rewrite)
+        # #126/AC-5: the one GH_TOKEN of this job is the read-only job token of the validate step, never the app's
+        self.assertEqual(re.findall(r"GH_TOKEN: .*", rewrite), ["GH_TOKEN: ${{ github.token }}"])
+        self.assertIn("GH_TOKEN: ${{ github.token }}", step_text(VALIDATE_STEP))
+        second = job_text(OPEN_PR_JOB)
+        self.assertEqual(second.count("${{ secrets."), 1)
+        self.assertIn("private-key: ${{ secrets.app-private-key }}", second)
+        self.assertEqual(second.count("steps.app.outputs.token"), 1)
+        self.assertIn("app-id: ${{ vars.ARGOS_APP_ID }}", second)
+
+    def test_the_job_that_runs_the_script_reads_only_and_the_one_that_opens_the_pr_reads_contents(self) -> None:
+        # #126/AC-5
+        def permissions(job: str) -> list[str]:
+            block = re.search(r"(?m)^    permissions:\n((?:      .+\n)+)", job_text(job))
+            self.assertIsNotNone(block, job)
+            return sorted(line.strip() for line in block.group(1).splitlines()) if block else []
+
+        self.assertEqual(permissions(REWRITE_JOB), ["contents: read", "packages: read"])
+        self.assertEqual(permissions(OPEN_PR_JOB), ["contents: read"])
+
+    def test_it_is_two_jobs_and_the_second_runs_after_the_first_and_only_on_a_bump(self) -> None:
+        # #126/AC-1 and AC-5
+        self.assertEqual(list(jobs()), [REWRITE_JOB, OPEN_PR_JOB])
+        self.assertIn(f"    needs: {REWRITE_JOB}\n", job_text(OPEN_PR_JOB))
+        self.assertIn(f"    if: needs.{REWRITE_JOB}.outputs.bump == 'true'\n", job_text(OPEN_PR_JOB))
+        outputs = re.search(r"(?m)^    outputs:\n((?:      .+\n)+)", job_text(REWRITE_JOB))
+        self.assertIsNotNone(outputs)
+        # data only, taken from the step that ran before the caller's script (#126)
+        self.assertEqual(outputs.group(1).splitlines() if outputs else [], ["      bump: ${{ steps.bump.outputs.bump }}"])
+
+    def test_the_second_job_runs_no_code_of_the_caller(self) -> None:
+        # #126/AC-5: nothing of the caller's runs where the app key is; only this repository's scripts, isolated
+        second = job_text(OPEN_PR_JOB)
+        for text in (INPUT, "POST_REWRITE_SCRIPT", "check-hook", "./$script", "docker", "exclude", "REGISTRY_TOKEN", "steps.bump"):
+            with self.subTest(text=text):
+                self.assertNotIn(text, second)
+        calls = re.findall(r"python3 [^\n]*", second)
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertRegex(call, r'^python3 -E -s "\$GITHUB_WORKSPACE/\.ontology-pin-bump/\.github/scripts/ontology_pin_bump\.py" (apply-patch|open-pr)\b')
+        self.assertEqual(len(re.findall(r"(?m)^\s+run:", second)), 2)  # no other shell (#126)
+        self.assertIn("ref: ${{ github.sha }}", step_text("Checkout the caller at the commit that started the run"))
+
+    def test_the_patch_is_written_after_the_script_and_travels_by_a_one_day_artifact(self) -> None:
+        # #126/AC-3: job 1 uploads, job 2 downloads and applies, same name; both actions pinned by SHA
+        patch, upload, download = step_text(PATCH_STEP), step_text(UPLOAD_STEP), step_text(DOWNLOAD_STEP)
+        self.assertIn("if: steps.bump.outputs.bump == 'true'\n", patch)
+        self.assertIn("if: steps.bump.outputs.bump == 'true'\n", upload)
+        self.assertEqual(step_env(patch), {"CONTRACT_PATH": "${{ inputs.path }}", "BASE_SHA": "${{ github.sha }}"})
+        self.assertRegex(run_block(patch), r'python3 -E -s "\$GITHUB_WORKSPACE/\.ontology-pin-bump/\.github/scripts/ontology_pin_bump\.py" make-patch')
+        self.assertIn(f"uses: {UPLOAD_ACTION}\n", upload)
+        self.assertIn(f"uses: {DOWNLOAD_ACTION}\n", download)
+        self.assertIn(f"name: {ARTIFACT}\n", upload)
+        self.assertIn(f"name: {ARTIFACT}\n", download)
+        self.assertIn("retention-days: 1\n", upload)
+        self.assertIn("if-no-files-found: error\n", upload)
+        self.assertEqual(WORKFLOW.count("actions/upload-artifact@"), 1)
+        self.assertEqual(WORKFLOW.count("actions/download-artifact@"), 1)
+        self.assertIn(UPLOAD_STEP, job_text(REWRITE_JOB))
+        self.assertIn(DOWNLOAD_STEP, job_text(OPEN_PR_JOB))
+
+    def test_the_second_job_validates_the_patch_before_the_app_token_exists(self) -> None:
+        # #126/AC-3 and AC-5
+        second = job_text(OPEN_PR_JOB)
+        order = [second.index(text) for text in ("download-artifact@", 'ontology_pin_bump.py" apply-patch', "create-github-app-token@", 'ontology_pin_bump.py" open-pr')]
+        self.assertEqual(order, sorted(order))
+        apply_step = step_text(APPLY_STEP)
+        self.assertEqual(step_env(apply_step), {"CONTRACT_PATH": "${{ inputs.path }}"})
+        self.assertNotIn("${{", run_block(apply_step))
+        self.assertNotIn("if:", apply_step)  # a refusal is a failure, never a skipped step (#126)
+
+    def test_the_default_branch_check_takes_the_ref_and_the_default_branch_from_env_only(self) -> None:
+        # #126/AC-5: `github.ref` is a name the caller's contributors choose
+        code = "\n".join(line for line in WORKFLOW.splitlines() if not line.lstrip().startswith("#"))
+        self.assertEqual(len(re.findall(r"github\.ref\b", code)), 1)
+        self.assertRegex(WORKFLOW, r"(?m)^          CALLER_REF: \$\{\{ github\.ref \}\}$")
+        self.assertNotIn("${{", run_block(step_text(VALIDATE_STEP)))
+
+    def test_the_registry_session_is_closed_before_the_hook_runs_and_the_wheels_are_copied_before_that(self) -> None:
+        # #126/AC-2 and AC-5: the trap of the index step logs out when the step ends, the hook is a later step
+        index = step_text("Generate the index from the new image")
+        self.assertLess(index.index("trap '"), index.index("docker create"))
+        self.assertRegex(index, r"trap '[^']*docker rm[^']*; docker logout ghcr\.io[^']*' EXIT")
+        self.assertLess(index.index('docker cp "$container:/ontology"'), index.index('docker cp "$container:/wheels"'))
+        self.assertLess(WORKFLOW.index("docker logout"), WORKFLOW.index(HOOK_STEP))
+
+    def test_the_hook_is_run_from_the_validated_path_and_the_second_job_runs_python_isolated(self) -> None:
+        # #126/AC-4 and AC-5
+        block = run_block(step_text(HOOK_STEP))
+        self.assertLess(block.index("check-hook"), block.index('"./$script"'))
+        self.assertRegex(step_text(OPEN_PR_STEP), r'python3 -E -s "\$GITHUB_WORKSPACE/\.ontology-pin-bump/\.github/scripts/ontology_pin_bump\.py" open-pr')
+
+    def test_the_header_describes_the_two_jobs_and_what_the_script_still_has(self) -> None:
+        # #126/AC-5 and AC-6: the claim that the script receives no token was true of a step, not of a job
+        header = WORKFLOW.split("\non:\n", 1)[0]
+        for text in ("two jobs", REWRITE_JOB, OPEN_PR_JOB, "holds no secret", "read-only github.token", "artifact", "never runs code of the caller", "default branch"):
+            with self.subTest(text=text):
+                self.assertIn(text, header)
+        for text in ("receives no token", "is not contained", "before the app token"):
+            with self.subTest(absent=text):
+                self.assertNotIn(text, header)
+
+    def test_the_header_documents_the_input_what_the_script_receives_and_its_limits(self) -> None:
+        # #126/AC-6
+        header = WORKFLOW.split("\non:\n", 1)[0]
+        for text in (INPUT, "ONTOLOGY_VERSION", "ONTOLOGY_IMAGE", "ONTOLOGY_WHEELS_DIR", "100755", ".github/workflows/", "untracked", "must not commit"):
+            with self.subTest(text=text):
+                self.assertIn(text, header)
 
 
 class Doc(unittest.TestCase):
@@ -488,6 +1335,21 @@ class Doc(unittest.TestCase):
         for text in ("argos-by-ahrena", "GITHUB_TOKEN", ".github/workflows/", "exclude", "repository_dispatch", "platform-ontology-released", "workflow_dispatch", "schedule", "app-private-key: ${{ secrets.ARGOS_APP_PRIVATE_KEY }}", "@<sha>"):
             with self.subTest(text=text):
                 self.assertIn(text, DOC)
+
+    def test_the_doc_covers_the_post_rewrite_input_what_the_script_receives_and_its_limits(self) -> None:
+        # #126/AC-6
+        for text in (INPUT, "ONTOLOGY_VERSION", "ONTOLOGY_IMAGE", "ONTOLOGY_WHEELS_DIR", "100755", "chmod +x", ".github/workflows/", "rastread", "HEAD", "código do chamador", f"{INPUT}: tools/", "GITHUB_ENV"):
+            with self.subTest(text=text):
+                self.assertIn(text, DOC)
+
+    def test_the_doc_describes_the_two_jobs_and_says_exactly_what_the_script_still_has(self) -> None:
+        # #126/AC-5 and AC-6
+        for text in ("dois jobs", "`rewrite`", "`open-pr`", "artefato", "somente leitura", "branch padrão", "apply-patch", "make-patch"):
+            with self.subTest(text=text):
+                self.assertIn(text, DOC)
+        for text in ("O script não recebe token nenhum", "Separar o script em outro job seria a contenção forte", "não fica contido", "antes de o token do app existir"):
+            with self.subTest(absent=text):
+                self.assertNotIn(text, DOC)
 
 
 if __name__ == "__main__":
