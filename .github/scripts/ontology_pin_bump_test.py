@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -881,8 +882,37 @@ def run_hook_step(root: Path, script: str = "tools/post.sh") -> subprocess.Compl
     )
 
 
-def run_validate_step(root: Path, script: str = "tools/post.sh", ref: str = "refs/heads/main", default_branch: str = "main") -> subprocess.CompletedProcess[str]:
-    return run_step(VALIDATE_STEP, root, POST_REWRITE_SCRIPT=script, CALLER_REF=ref, DEFAULT_BRANCH=default_branch)
+def fake_gh(tmp: Path, answer: str | None) -> None:
+    """A `gh` on the PATH that logs its arguments and whether GH_TOKEN reached it, and answers like `--jq .default_branch`.
+
+    `answer` is the branch it prints; None makes it fail with a message that must never reach the step's output."""
+    (tmp / "bin").mkdir(exist_ok=True)
+    body = "exit 1" if answer is None else f"printf '%s\\n' {shlex.quote(answer)}"
+    (tmp / "bin/gh").write_text(
+        "#!/bin/sh\n"
+        f'printf \'%s\\n\' "$@" > {shlex.quote(str(tmp / "gh-args.txt"))}\n'
+        f'printf \'%s\' "${{GH_TOKEN:+set}}" > {shlex.quote(str(tmp / "gh-token.txt"))}\n'
+        'echo "gh-failure-text-must-not-leak" >&2\n'
+        f"{body}\n",
+        encoding="utf-8",
+    )
+    (tmp / "bin/gh").chmod(0o755)
+
+
+def run_validate_step(
+    root: Path, script: str = "tools/post.sh", ref: str = "refs/heads/main", default_branch: str | None = "main"
+) -> subprocess.CompletedProcess[str]:
+    """The step with the default branch as the REST API answers it (None: the lookup fails). The payload carries no repository, as on `schedule`."""
+    fake_gh(root.parent, default_branch)
+    return run_step(
+        VALIDATE_STEP,
+        root,
+        PATH=f"{root.parent / 'bin'}{os.pathsep}{os.environ['PATH']}",
+        GH_TOKEN="fake-token-value",
+        GITHUB_REPOSITORY="barte-ai-services/caller",
+        POST_REWRITE_SCRIPT=script,
+        CALLER_REF=ref,
+    )
 
 
 DUMP = '#!/bin/sh\n{ pwd; printf "%s\\n" "$ONTOLOGY_VERSION" "$ONTOLOGY_IMAGE" "$ONTOLOGY_WHEELS_DIR"; env; } > "$PWD/hook-out.txt"\n'
@@ -954,12 +984,39 @@ class ValidateStep(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("::error::", result.stdout + result.stderr)
 
-    def test_an_unknown_default_branch_fails_closed(self) -> None:
-        # #126/AC-5: an event without a repository payload leaves the default branch empty
+    def test_the_default_branch_is_read_from_the_api_with_the_job_token(self) -> None:
+        # #126/AC-5: the payload of a `schedule` run has no repository, so the branch comes from REST, read-only
         with hook_workspace_with("#!/bin/sh\nexit 0\n") as root:
-            for ref in ("refs/heads/", "refs/heads/main", ""):
-                with self.subTest(ref=ref):
-                    self.assertNotEqual(run_validate_step(root, ref=ref, default_branch="").returncode, 0)
+            result = run_validate_step(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root.parent / "gh-args.txt").read_text(encoding="utf-8").split(), ["api", "repos/barte-ai-services/caller", "--jq", ".default_branch"])
+            self.assertEqual((root.parent / "gh-token.txt").read_text(encoding="utf-8"), "set")
+
+    def test_a_scheduled_run_on_the_default_branch_passes_without_any_repository_payload(self) -> None:
+        # #126/AC-5: no DEFAULT_BRANCH in the environment at all; the API answers `main`
+        with hook_workspace_with("#!/bin/sh\nexit 0\n") as root:
+            result = run_validate_step(root, ref="refs/heads/main", default_branch="main")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("DEFAULT_BRANCH", step_text(VALIDATE_STEP))
+
+    def test_a_default_branch_that_is_not_main_is_honoured(self) -> None:
+        # #126/AC-5
+        with hook_workspace_with("#!/bin/sh\nexit 0\n") as root:
+            self.assertEqual(run_validate_step(root, ref="refs/heads/trunk", default_branch="trunk").returncode, 0)
+            self.assertNotEqual(run_validate_step(root, ref="refs/heads/main", default_branch="trunk").returncode, 0)
+
+    def test_an_unknown_default_branch_fails_closed(self) -> None:
+        # #126/AC-5: an empty answer from the API, or a lookup that fails, refuses every ref, and names neither the ref nor the failure
+        with hook_workspace_with("#!/bin/sh\nexit 0\n") as root:
+            for answer in ("", None):
+                for ref in ("refs/heads/", "refs/heads/main", ""):
+                    with self.subTest(answer=answer, ref=ref):
+                        result = run_validate_step(root, ref=ref, default_branch=answer)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("::error::", result.stdout + result.stderr)
+                        self.assertNotIn("gh-failure-text-must-not-leak", result.stdout + result.stderr)
+            result = run_validate_step(root, ref="refs/heads/secret-name", default_branch=None)
+            self.assertNotIn("secret-name", result.stdout + result.stderr)
 
     def test_the_ref_and_the_default_branch_are_data_never_shell(self) -> None:
         # #126/AC-5: a branch name is an attacker-chosen string
@@ -1029,7 +1086,7 @@ class WorkflowContract(unittest.TestCase):
     def test_the_app_token_only_enters_the_open_pr_step(self) -> None:
         # #91/AC-6
         self.assertEqual(WORKFLOW.count("steps.app.outputs.token"), 1)
-        step = WORKFLOW.split("GH_TOKEN:", 1)[0].rsplit("- name:", 1)[1]
+        step = WORKFLOW.split("GH_TOKEN: ${{ steps.app.outputs.token }}", 1)[0].rsplit("- name:", 1)[1]
         self.assertIn("Open or update the pull request", step)
 
     def test_every_checkout_drops_the_credentials(self) -> None:
@@ -1131,19 +1188,23 @@ class WorkflowContract(unittest.TestCase):
             {
                 "POST_REWRITE_SCRIPT": f"${{{{ inputs.{INPUT} }}}}",
                 "CALLER_REF": "${{ github.ref }}",
-                "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+                "GH_TOKEN": "${{ github.token }}",
             },
         )
 
     def test_the_hook_step_holds_no_token_no_secret_and_no_app_output(self) -> None:
-        # #126/AC-5
+        # #126/AC-5: the validate step holds the read-only job token to ask the API for the default branch, in its env only
         for name in (VALIDATE_STEP, HOOK_STEP):
             step = step_text(name)
             with self.subTest(step=name):
-                for text in ("secrets.", "github.token", "steps.app", "GH_TOKEN", "REGISTRY_TOKEN", "GITHUB_TOKEN", "app-private-key", "APP_SLUG"):
+                for text in ("secrets.", "steps.app", "REGISTRY_TOKEN", "GITHUB_TOKEN", "app-private-key", "APP_SLUG"):
                     self.assertNotIn(text, step)
                 self.assertNotIn("${{", run_block(step))
                 self.assertNotIn("uses:", step)
+        hook = step_text(HOOK_STEP)
+        for text in ("github.token", "GH_TOKEN"):
+            self.assertNotIn(text, hook)
+        self.assertNotIn("GH_TOKEN", run_block(step_text(VALIDATE_STEP)).replace("unset GH_TOKEN", ""))  # no value of it is written in the run
 
     def test_the_workflow_gains_no_secret_and_no_permission(self) -> None:
         # #126/AC-5
@@ -1157,9 +1218,12 @@ class WorkflowContract(unittest.TestCase):
     def test_the_secret_the_app_and_its_token_exist_only_in_the_job_that_runs_no_code_of_the_caller(self) -> None:
         # #126/AC-5: the app key never shares a job (a runner) with the caller's script
         rewrite = job_text(REWRITE_JOB)
-        for text in ("secrets.", "secrets[", "app-private-key", "create-github-app-token", "ARGOS_APP_ID", "steps.app", "GH_TOKEN", "APP_SLUG", "inherit"):
+        for text in ("secrets.", "secrets[", "app-private-key", "create-github-app-token", "ARGOS_APP_ID", "steps.app", "APP_SLUG", "inherit"):
             with self.subTest(text=text):
                 self.assertNotIn(text, rewrite)
+        # #126/AC-5: the one GH_TOKEN of this job is the read-only job token of the validate step, never the app's
+        self.assertEqual(re.findall(r"GH_TOKEN: .*", rewrite), ["GH_TOKEN: ${{ github.token }}"])
+        self.assertIn("GH_TOKEN: ${{ github.token }}", step_text(VALIDATE_STEP))
         second = job_text(OPEN_PR_JOB)
         self.assertEqual(second.count("${{ secrets."), 1)
         self.assertIn("private-key: ${{ secrets.app-private-key }}", second)

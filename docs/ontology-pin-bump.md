@@ -42,7 +42,7 @@ Há componente que guarda, além do pin, algo derivado da imagem nova, como o ha
 - é um symlink ou um submódulo;
 - é um arquivo comum sem o bit de execução (modo `100755` no índice do git). Para corrigir: `chmod +x <script> && git add --chmod=+x <script>`.
 
-Com a entrada preenchida, o workflow também só roda quando a execução está na branch padrão do chamador (`github.ref` igual a `refs/heads/<branch padrão>`): em outra branch, tag ou ref de pull request, e quando a branch padrão é desconhecida, o job falha antes de olhar o script. É isso que faz do script código da branch padrão. O `github.ref` e a branch padrão vão ao passo pelo ambiente, nunca interpolados no `run:`.
+Com a entrada preenchida, o workflow também só roda quando a execução está na branch padrão do chamador (`github.ref` igual a `refs/heads/<branch padrão>`): em outra branch, tag ou ref de pull request, e quando a branch padrão não pode ser lida, o job falha antes de olhar o script. É isso que faz do script código da branch padrão. A branch padrão vem da API REST (`gh api repos/<repositório> --jq .default_branch`), com o `github.token` somente leitura do job, e não do payload do evento: o payload de uma execução do `schedule` não traz o repositório. Se a consulta falha ou volta vazia, o passo falha, sem repetir o `github.ref` nem o erro da API no log. O `github.ref` e o token vão ao passo pelo ambiente, nunca interpolados no `run:`, e o token só existe nesse passo de validação, não no que roda o script.
 
 A conferência do caminho acontece duas vezes: logo no começo do job, para falhar rápido antes de falar com o registro, e de novo na hora de rodar o script, depois da troca do pin. O caminho vai ao passo pelo ambiente, nunca interpolado no `run:`.
 

@@ -51,9 +51,10 @@ name: ontology-pin-bump
 #   - It must not commit or switch branch: the pull request is built on the commit the run checked out, and the job fails
 #     when the HEAD moved. A non-zero exit fails the job and no pull request is opened.
 #   - Trust: the script is code of the caller's default branch. With the input set, the job fails unless the run is on the
-#     default branch of the caller (`github.ref` is `refs/heads/<default branch>`). A script that tampers with `rewrite`
-#     (its checkout of the scripts, the runner, the patch) can only change the patch, and `open-pr` validates the patch
-#     itself with its own copy of the scripts.
+#     default branch of the caller (`github.ref` is `refs/heads/<default branch>`). The default branch is read from the
+#     REST API with the read-only `github.token` of the job (the payload of a `schedule` run has no repository), and the
+#     job fails when it cannot be read. A script that tampers with `rewrite` (its checkout of the scripts, the runner,
+#     the patch) can only change the patch, and `open-pr` validates the patch itself with its own copy of the scripts.
 #
 # Activation in the calling repository (.github/workflows/ontology-pin-bump.yml; pinned by SHA, as every action):
 #   on:
@@ -128,15 +129,22 @@ jobs:
         env:
           POST_REWRITE_SCRIPT: ${{ inputs.post-rewrite-script }}
           CALLER_REF: ${{ github.ref }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # the script is code of the caller's default branch: a branch, a tag or a pull request ref may be a stranger's
-          # (an unknown default branch fails too, and the ref is not echoed: it is a name someone else chose)
-          if [ -z "$DEFAULT_BRANCH" ] || [ "$CALLER_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+          # the script is code of the caller's default branch: a branch, a tag or a pull request ref may be a stranger's.
+          # The default branch is read from the API with the read-only token of this job: the payload of a `schedule` run
+          # has no repository. A lookup that fails or answers nothing fails too, and neither the ref nor the failure is
+          # echoed: the ref is a name someone else chose, and the failure is the API's own text
+          if ! default_branch="$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch 2> /dev/null)" || [ -z "$default_branch" ]; then
+            echo "::error::the default branch of the calling repository could not be read, so the post-rewrite script is not run"
+            exit 1
+          fi
+          if [ "$CALLER_REF" != "refs/heads/$default_branch" ]; then
             echo "::error::the post-rewrite script runs only on the default branch of the calling repository"
             exit 1
           fi
+          unset GH_TOKEN  # the token was for the lookup; the check below needs none
           python3 -E -s "$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_pin_bump.py" check-hook \
             --root "$GITHUB_WORKSPACE" --script "$POST_REWRITE_SCRIPT" > /dev/null
       - name: Compare the pin with the latest published version and rewrite it
