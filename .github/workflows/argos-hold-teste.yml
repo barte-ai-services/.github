@@ -13,3 +13,5 @@ permissions:
 jobs:
   argos:
     uses: ./.github/workflows/argos.yml
+    secrets:
+      claude-token: ${{ secrets.BARTE_ARGOS_CLAUDE_TOKEN || secrets.BARTE_HAROLD_CLAUDE_TOKEN }}
