@@ -790,6 +790,14 @@ class RepositoryTest(unittest.TestCase):
         ):
             self.assertNotIn(overclaim, doc)
 
+    def test_the_doc_says_apply_brings_the_pin_forward_in_one_run_per_repository(self) -> None:
+        # #118: the doc no longer sends a consumer to edit the ref by hand; one --apply moves it, in both files.
+        doc = DOC.read_text(encoding="utf-8")
+        self.assertIn("um único `--apply` por repositório", doc)
+        self.assertRegex(doc, r"(?s)`--apply`.{0,300}troca a ref.{0,300}mesmo repositório")
+        for stale in ("nunca reescreve uma ref", "não troca uma ref", "a troca é à mão", "O `--apply` só acrescenta", "O `--apply` continua só"):
+            self.assertNotIn(stale, doc)
+
     def test_no_comment_says_the_pin_fixes_the_hooks_and_agents(self) -> None:
         # #118/AC-4: the comments beside the pin say what it holds; the installer in the scripts-test header is at the pin.
         codex = CODEX_SOURCE.read_text(encoding="utf-8")

@@ -88,8 +88,14 @@ da fonte do Claude ou do Codex, se a fonte não for um SHA completo, ou se esta 
 aceita o mesmo SHA em `ref`.
 
 **O check só compara.** O script não conhece nenhuma ref: ele exige que o repositório declare a mesma ref da fonte. Com a
-fonte no SHA, `main`, `v1` ou outro SHA reprovam, e a mensagem diz a ref encontrada e a esperada. O `--apply` continua só
-acrescentando: escreve a ref da fonte quando o `ahrena` não tem nenhuma e nunca reescreve uma ref que o repositório já declarou.
+fonte no SHA, `main`, `v1` ou outro SHA reprovam, e a mensagem diz a ref encontrada e a esperada.
+
+**O `--apply` traz o pin.** O `--apply` troca a ref pela da fonte (no Claude Code, também a escreve quando o
+marketplace não tem nenhuma), desde que o marketplace seja o mesmo repositório da fonte (no Codex, o mesmo `source_type` e
+a mesma `source`). Isso vale para o `ahrena` e para o `barte`. Um marketplace de outro repositório o `--apply` não toca, e o check continua
+reprovando. No `.codex/config.toml` o arquivo é editado como texto e só muda o valor da `ref`: comentários e linhas
+vizinhas ficam. Se o texto não deixa achar a linha `ref` (uma tabela em linha, por exemplo), o `--apply` avisa que deixou
+como está.
 
 ### Como subir o pin
 
@@ -112,9 +118,10 @@ acrescentando: escreve a ref da fonte quando o `ahrena` não tem nenhuma e nunca
    apontando para o `install.py` do commit novo, para os casos de diretiva rodarem). Ele verifica que as fontes, os
    workflows e esta doc dizem o mesmo SHA.
 4. Abra o PR. O `ci` roda o check contra as fontes novas.
-5. Depois do merge, **cada repositório consumidor** troca o `ahrena` nos seus dois arquivos (`.claude/settings.json` e
-   `.codex/config.toml`) no seu próprio PR. Até lá o check dele falha, e é o aviso de que o pin subiu. O `--apply` não troca uma ref
-   que o repositório já declarou, então a troca é à mão.
+5. Depois do merge, **cada repositório consumidor** roda o `--apply` (veja o passo a passo abaixo) e abre um PR com o
+   resultado: ele traz o `ahrena` para o SHA novo nos dois arquivos (`.claude/settings.json` e `.codex/config.toml`).
+   Subir o pin é, para o consumidor, um único `--apply` por repositório. Até lá o check dele falha, e é o aviso de que o
+   pin subiu.
 
 O workflow `traceability.yml` tem o seu próprio pin do `ahrena-framework` (`FRAMEWORK_REF`), que sobe separado.
 
@@ -152,9 +159,9 @@ verdade, que o job busca no commit fixado do ahrena-framework.
 
 ## Passo a passo em cada repositório
 
-1. Aplique o mínimo, na raiz do repositório. O `--apply` só acrescenta, é idempotente, nunca liga um plugin que alguém
-   desligou e mantém as outras chaves e a ordem. O `.codex/config.toml` recebe as tabelas que faltam no fim do arquivo,
-   sem reescrever as que existem.
+1. Aplique o mínimo, na raiz do repositório. O `--apply` acrescenta o que falta e traz a ref dos marketplaces para a da
+   fonte, é idempotente, nunca liga um plugin que alguém desligou e mantém as outras chaves e a ordem. O
+   `.codex/config.toml` recebe as tabelas que faltam no fim do arquivo e, nas que existem, só o valor da `ref` muda.
 
    ```bash
    gh api repos/barte-ai-services/.github/contents/.github/scripts/claude_settings_check.py -H 'Accept: application/vnd.github.raw' > /tmp/claude_settings_check.py
@@ -220,14 +227,14 @@ O instalador vem do commit fixado do `ahrena-framework` (o do `ahrena` nas fonte
 
 ## Perguntas frequentes
 
-**O check lê as fontes de qual versão?** Da `main` deste repositório, por um segundo checkout. Subir o mínimo vale para todos os repositórios no PR seguinte, sem mover pin do workflow. A exceção é o pin do `ahrena`: subir o commit reprova o check de quem ainda declara o antigo, até cada repositório trocar a ref nos seus dois arquivos.
+**O check lê as fontes de qual versão?** Da `main` deste repositório, por um segundo checkout. Subir o mínimo vale para todos os repositórios no PR seguinte, sem mover pin do workflow. A exceção é o pin do `ahrena`: subir o commit reprova o check de quem ainda declara o antigo, até cada repositório rodar o `--apply`.
 
 **Posso ligar um plugin que o mínimo não lista?** Pode. O mínimo é o piso, e plugin a mais passa.
 
 **Posso desligar um plugin do mínimo?** Não. Um plugin do mínimo em `false` ou ausente reprova o PR, e o `--apply` não religa o que alguém desligou, então a pessoa o liga à mão.
 
-**O instalador declara o `ahrena` sem `ref`. Isso reprova?** Reprova no check. O `--apply` acrescenta a ref da fonte (o SHA fixado) ao `ahrena` que tem o mesmo repositório e nenhum `ref`, e o instalador depois aceita a entrada como está.
+**O instalador declara o `ahrena` sem `ref`. Isso reprova?** Reprova no check. O `--apply` acrescenta a ref da fonte (o SHA fixado) ao `ahrena` que tem o mesmo repositório e nenhum `ref` (e troca a que estiver diferente), e o instalador depois aceita a entrada como está.
 
 **Por que o check baixa o instalador de um commit e não da `main`?** Porque o instalador é código de outra organização que roda no CI de todo repositório, e um commit fixo o torna revisável num PR. O custo é que uma diretiva nova da Athena só chega quando o pin sobe. O instalador e o catálogo do `ahrena` andam no mesmo commit, para que a diretiva que o check cobra seja a do catálogo que o repositório carrega. Isso não fixa o código dos plugins que o instalador liga: esse segue a `main` do `ahrena-framework` até o catálogo fixar as próprias entradas.
 
-**Posso fixar o `ahrena` num SHA diferente do da fonte?** Não. O check compara por igualdade com a fonte, então outro SHA reprova, e o pin único é o ponto: a org inteira carrega o mesmo catálogo e o mesmo instalador, revistos num PR. O código dos plugins ainda não tem essa garantia: ele segue a `main` do `ahrena-framework` até o catálogo fixar as próprias entradas.
+**Posso fixar o `ahrena` num SHA diferente do da fonte?** Não. O check compara por igualdade com a fonte, então outro SHA reprova, e o pin único é o ponto: a org inteira carrega o mesmo catálogo e o mesmo instalador, revistos num PR. O `--apply` traz de volta o repositório que se desviou. O código dos plugins ainda não tem essa garantia: ele segue a `main` do `ahrena-framework` até o catálogo fixar as próprias entradas.
