@@ -12,6 +12,13 @@ Stdlib only: ontology-pin-bump.yml runs this script, and ontology_conformance.py
     ontology_pin_bump.py check-hook --root DIR --script PATH
                                        the caller's post-rewrite script (#126): a relative path, no `..`, a regular file
                                        tracked by git with the executable bit (mode 100755); prints it normalized, else exit 2
+    ontology_pin_bump.py make-patch --root DIR --base SHA --output FILE [--path .ontology]
+                                       first job (#126): the changes to tracked files, and the contract's index.json, as one
+                                       binary patch against the commit the run checked out (the caller's script has run)
+    ontology_pin_bump.py apply-patch --root DIR --patch FILE [--path .ontology]
+                                       second job (#126): the patch is data of a job that ran the caller's code; it is applied
+                                       to a fresh checkout only if every path is a tracked file of that commit (or the index.json),
+                                       none under .github/workflows/, no link, else exit 1
 
 The registry token and the app token travel in the environment, never in argv. The app token reaches git through
 GIT_CONFIG_* variables and goes only to the forge.
@@ -261,6 +268,101 @@ def check_hook_script(root: Path, script: str) -> str:
     return name
 
 
+# --- #126: the hand-over between the two jobs --------------------------------------------------------------------
+
+
+def git_bytes(args: list[str], cwd: Path, data: bytes | None = None) -> bytes:
+    """git's stdout as bytes (a patch must keep its line endings); hooks off, as in `default_git`."""
+    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd, input=data, capture_output=True)
+    if result.returncode != 0:
+        raise GitFailure("o git falhou", f"git {args[0]} ({result.stderr.decode('utf-8', 'replace').strip()})")
+    return result.stdout
+
+
+def patch_paths(root: Path, data: bytes) -> list[str]:
+    """Every path the patch touches, as git reads it (`apply --numstat -z`): both sides of a rename or a copy."""
+    tokens = git_bytes(["apply", "--numstat", "-z"], root, data).decode("utf-8", "surrogateescape").split("\0")
+    paths: list[str] = []
+    index = 0
+    while index < len(tokens) and tokens[index]:
+        meta = tokens[index].split("\t", 2)
+        if len(meta) == 3 and meta[2] == "":  # a rename or a copy: `added<TAB>deleted<TAB>` then the two names (#126)
+            paths += tokens[index + 1 : index + 3]
+            index += 3
+        else:
+            paths.append(meta[-1])
+            index += 1
+    return sorted(set(paths))
+
+
+LINK_MODES = ("120000", "160000")
+SUMMARY_MODE = re.compile(r"^ (?:create|delete) mode (\d+) (.+)$|^ mode change \d+ => (\d+) (.+)$")
+
+
+def linked_paths(root: Path, data: bytes) -> list[str]:
+    """The paths the patch makes a symlink (120000) or a submodule (160000), from `apply --summary`."""
+    found = []
+    for line in git_bytes(["apply", "--summary"], root, data).decode("utf-8", "replace").splitlines():
+        match = SUMMARY_MODE.match(line)
+        if match:
+            mode, name = (match.group(1), match.group(2)) if match.group(1) else (match.group(3), match.group(4))
+            if mode in LINK_MODES:
+                found.append(name)
+    return sorted(set(found))
+
+
+def make_patch(root: Path, contract: str, base: str, output: Path) -> list[str]:
+    """#126/AC-3: the tracked files the caller's script changed, and the index.json, as a patch against `base`.
+
+    What `open-pr` stages (`add -u`, then the index by name) is staged here, in the first job, and the diff against the
+    commit the run checked out is what the second job gets. The script must not have moved HEAD: a commit of its own
+    would leave the patch with only part of what it did.
+    """
+    clean: dict[str, str] = {}
+    if default_git(["rev-parse", "HEAD"], root, clean).strip() != default_git(["rev-parse", "--verify", f"{base}^{{commit}}"], root, clean).strip():
+        raise oc.InputError("o script moveu o HEAD: não commite nem troque de branch, o PR é montado sobre o commit do run", base)
+    default_git(["add", "-u", "--", "."], root, clean)
+    default_git(["add", "--", f"{contract.strip('/')}/index.json"], root, clean)
+    data = git_bytes(["diff", "--cached", "--binary", "--full-index", "--no-renames", base], root)
+    if not data:
+        raise oc.InputError("não há nada para commitar", "")
+    paths = patch_paths(root, data)
+    refuse_workflow_changes(paths)
+    output.write_bytes(data)
+    return paths
+
+
+def validate_patch(root: Path, contract: str, patch: Path) -> list[str]:
+    """#126/AC-3 and AC-5: the paths of a patch from a job that ran the caller's code, if every one is acceptable.
+
+    Acceptable is a file tracked at the commit `root` has checked out, or the contract's index.json; never a path under
+    .github/workflows/ (the app has no `workflows` permission), never a symlink or a submodule.
+    """
+    try:
+        data = patch.read_bytes()
+    except OSError:
+        raise oc.InputError("não consegui ler o patch", patch.name) from None
+    if not data.strip():
+        raise oc.InputError("o patch está vazio", patch.name)
+    paths = patch_paths(root, data)
+    refuse_workflow_changes(paths)
+    allowed = {*tracked_files(root), f"{contract.strip('/')}/index.json"}
+    outside = [name for name in paths if name not in allowed]
+    if outside:
+        raise Refusal("o patch muda arquivo que o commit não rastreia (só arquivo rastreado e o index.json do contrato entram no PR)", outside)
+    links = linked_paths(root, data)
+    if links:
+        raise Refusal("o patch cria um symlink ou um submódulo, e só arquivo regular entra no PR", links)
+    return paths
+
+
+def apply_patch(root: Path, contract: str, patch: Path) -> list[str]:
+    """Validate, then apply to the working tree (not the index: `open-pr` stages it as it always did). All or nothing."""
+    paths = validate_patch(root, contract, patch)
+    git_bytes(["apply", "--whitespace=nowarn", "--", str(patch.resolve())], root)
+    return paths
+
+
 # --- the pull request ---------------------------------------------------------------------------------------------
 
 
@@ -429,20 +531,40 @@ def command_check_hook(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_make_patch(args: argparse.Namespace) -> int:
+    for name in make_patch(args.root, args.path, args.base, args.output):
+        print(f"  alterado: {name}")
+    return 0
+
+
+def command_apply_patch(args: argparse.Namespace) -> int:
+    for name in apply_patch(args.root, args.path, args.patch):
+        print(f"  alterado: {name}")
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = top.add_subparsers(dest="command", required=True)
-    for name in ("rewrite", "open-pr"):
+    for name in ("rewrite", "open-pr", "make-patch", "apply-patch"):
         command = sub.add_parser(name)
         command.add_argument("--root", type=Path, default=Path("."))
         command.add_argument("--path", default=".ontology")
     sub.choices["rewrite"].add_argument("--exclude", default="")
     sub.choices["rewrite"].add_argument("--github-output", type=Path, default=None)
     sub.choices["open-pr"].add_argument("--repository", required=True)
+    sub.choices["make-patch"].add_argument("--base", required=True)
+    sub.choices["make-patch"].add_argument("--output", type=Path, required=True)
+    sub.choices["apply-patch"].add_argument("--patch", type=Path, required=True)
     hook = sub.add_parser("check-hook")
     hook.add_argument("--root", type=Path, default=Path("."))
     hook.add_argument("--script", required=True)
     return top
+
+
+def printable(name: str) -> str:
+    """A path from a patch (data of a job that ran the caller's code) is escaped when it holds a line break or a control character."""
+    return name if name.isprintable() else repr(name)
 
 
 def main(argv: Sequence[str] | None = None, opener: Opener | None = None, env: dict[str, str] | None = None) -> int:
@@ -454,13 +576,17 @@ def main(argv: Sequence[str] | None = None, opener: Opener | None = None, env: d
         if os.path.isabs(args.path) or ".." in Path(args.path).parts:
             raise oc.InputError("path deve ser relativo e sem ..", args.path)
         args.path = posixpath.normpath(args.path)
+        if args.command == "make-patch":
+            return command_make_patch(args)
+        if args.command == "apply-patch":
+            return command_apply_patch(args)
         use = opener or oc.registry_opener
         return command_rewrite(args, use, environ) if args.command == "rewrite" else command_open_pr(args, use, environ)
     except oc.InputError as error:
         print(error.annotation(), file=sys.stderr)
         return 2
     except Refusal as error:
-        print(f"::error::{error}: {', '.join(error.files)}", file=sys.stderr)
+        print(f"::error::{error}: {', '.join(printable(name) for name in error.files)}", file=sys.stderr)
         return 1
 
 
