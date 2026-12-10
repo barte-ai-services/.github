@@ -1,21 +1,22 @@
 # Bump do pin da ontologia
 
-Um workflow reutilizável que abre sozinho o PR que sobe o pin do `platform-ontology` no componente (`barte-ai-services/.github#89`, plano `#91`; o script opcional do chamador veio na `#125`, plano `#126`). Toda minor nova da ontologia deixa vermelha a `main` do componente que ficou duas versões atrás (`max_lag: 1`). Aqui o bump deixa de ser trabalho manual. O contrato `.ontology/` é o de [ontology-conformance](ontology-conformance.md).
+Um workflow reutilizável que abre sozinho o PR que sobe o pin do `platform-ontology` no componente (`barte-ai-services/.github#89`, plano `#91`; o script opcional do chamador veio na `#125`, plano `#126`; a wheel, o lock e a versão sem digest vieram na `#128`, plano `#129`). Toda minor nova da ontologia deixa vermelha a `main` do componente que ficou duas versões atrás (`max_lag: 1`). Aqui o bump deixa de ser trabalho manual. O contrato `.ontology/` é o de [ontology-conformance](ontology-conformance.md).
 
 ## O que ele faz
 
 1. Lê a maior tag semver da imagem `ghcr.io/barte-ai-services/platform-ontology` e o digest dela (o `Docker-Content-Digest` do manifesto da tag, o índice multi-arch quando houver).
 2. Compara com a imagem do `.ontology/version.yml`. Se o pin já está na última versão publicada, o job termina verde, sem branch e sem PR.
-3. Se o pin está atrás, troca a referência antiga inteira (`platform-ontology:<v>@sha256:<d>`) pela nova e depois o digest antigo que sobrar pelo novo, em todo arquivo rastreado pelo git, menos o `index.json` do contrato e os globs de `exclude`. Arquivo binário é ignorado.
-4. Copia `/ontology` da imagem nova e gera o `index.json` de novo com `ontology_conformance.py index`, igual ao que o check de conformidade espera.
-5. Faz o commit na branch fixa `ci/ontology-pin-bump`, com push forçado, e abre o PR contra a branch padrão. Se já há um PR de bump aberto, atualiza título e corpo dele. Há um único PR de bump por repositório.
+3. Se o pin está atrás, troca a referência antiga inteira (`platform-ontology:<v>@sha256:<d>`) pela nova e depois o digest antigo que sobrar pelo novo, em todo arquivo rastreado pelo git, menos o `index.json` do contrato e os globs de `exclude`. Arquivo binário é ignorado. Na mesma passada, a **versão antiga sem digest** vira a nova, onde um nome da ontologia a carrega (veja a seção da wheel abaixo).
+4. Copia `/ontology` e `/wheels` da imagem nova e gera o `index.json` de novo com `ontology_conformance.py index`, igual ao que o check de conformidade espera.
+5. Troca a wheel que o chamador carrega e regenera o `uv.lock` que aponta para ela, quando houver (seção da wheel abaixo). Sem wheel e sem lock, este passo não muda nada.
+6. Faz o commit na branch fixa `ci/ontology-pin-bump`, com push forçado, e abre o PR contra a branch padrão. Se já há um PR de bump aberto, atualiza título e corpo dele. Há um único PR de bump por repositório.
 
 São **dois jobs**, para que o código do chamador e a chave do app nunca dividam um runner (`#126`):
 
 | Job | O que faz | O que tem |
 |---|---|---|
-| `rewrite` | os passos 1 a 4, mais o script do chamador, se houver. Termina escrevendo as mudanças dos arquivos rastreados como um patch (`make-patch`) e enviando-o como artefato, que vive um dia | `contents: read` e `packages: read`. Nenhum secret, nenhum passo do app |
-| `open-pr` | roda só quando o `rewrite` achou um bump. Faz um checkout novo do mesmo commit, baixa o artefato, valida o patch e o aplica (`apply-patch`), e só então gera o token do app e faz o passo 5 | `contents: read`. É o único job que referencia a chave do app, e nunca roda código do chamador |
+| `rewrite` | os passos 1 a 5, mais o script do chamador, se houver. Termina escrevendo as mudanças dos arquivos rastreados como um patch (`make-patch`) e enviando-o como artefato, que vive um dia | `contents: read` e `packages: read`. Nenhum secret, nenhum passo do app |
+| `open-pr` | roda só quando o `rewrite` achou um bump. Faz um checkout novo do mesmo commit, baixa o artefato, valida o patch e o aplica (`apply-patch`), e só então gera o token do app e faz o passo 6 | `contents: read`. É o único job que referencia a chave do app, e nunca roda código do chamador |
 
 O resultado para um chamador sem script é o de antes: a mesma branch, os mesmos arquivos no commit, o mesmo título e o mesmo corpo. O que muda é o nome dos jobs na tela do Actions (`rewrite` e `open-pr`, no lugar de `ontology-pin-bump`), e que, com o pin já na última versão, o `open-pr` aparece como pulado.
 
@@ -30,6 +31,22 @@ O `github.token` do job `rewrite` fica só com `contents: read` e `packages: rea
 ## A restrição de `.github/workflows/`
 
 O app não tem a permissão `workflows`, então o push dele não pode alterar arquivo de `.github/workflows/`. Se o digest antigo aparece em um arquivo dessa pasta, o bump falha antes de mexer em qualquer coisa e a mensagem diz o arquivo. A saída é fazer o workflow ler a imagem do `version.yml`, ou listar o arquivo em `exclude`.
+
+## A wheel, o lock e a versão sem digest (`#129`)
+
+O pin com digest não é o único lugar onde a versão da ontologia aparece. Quem instala a wheel a carrega no nome do arquivo, no lock, num `.pin` com o hash e em Dockerfiles e docs. Sem trocar isso, todo bump chegava vermelho (`guild#393`, `loom#615`, `tessera#600`). O `rewrite` cuida dos três casos, antes do script do chamador, a partir do `/wheels` da imagem nova (copiado para o runner em todo bump).
+
+**A versão em texto (como o Tessera).** Em todo arquivo rastreado fora de `exclude`, a versão antiga vira a nova quando um nome da ontologia a segura: `platform_ontology-<v>` (o nome da wheel e do sdist), `platform-ontology==<v>`, `platform-ontology:<v>`, o `version = "<v>"` logo abaixo do `name = "platform-ontology"` de um `uv.lock`, e o `v<v>` de um clone ou link do repositório `platform-ontology` (`--branch`, `-b`, `@`, `/tree/`, `/releases/tag/`). A busca é ancorada nesses nomes e nunca no número sozinho: `outra-lib==<v>`, `postgres:<v>` e um `git clone --branch v<v>` de **outra versão** de outro repositório não mudam, e `<v>.1`, `<v>rc1` e `<v>1` também não. Arquivo de `.github/workflows/` não recebe essa troca (o app não tem a permissão `workflows`): ele fica como está, sem recusa, e a recusa do digest antigo continua a de sempre.
+
+**A wheel versionada no git (como o Loom).** O passo `swap-wheels` procura no git uma wheel da ontologia da versão antiga (`.wheels/platform_ontology-<v>-py3-none-any.whl`), apaga e põe no lugar, na mesma pasta, a wheel da imagem nova: uma sai, uma entra. O sha256 da wheel antiga, onde um arquivo de texto rastreado o guarda (o `scripts/ontology-wheel.pin`, uma lista de checksums, um `hash = "sha256:..."` de lock), vira o sha256 da nova. O `.pin` é achado pelo que tem dentro, não pelo nome. Se a imagem nova não tem exatamente uma wheel da versão (com as mesmas tags da antiga, quando houver mais de uma), o passo falha antes de mexer em qualquer arquivo.
+
+O `make-patch` inclui a wheel nova pelo nome (`git add -f`, para um `.gitignore` de wheels não a esconder) e só onde uma wheel da ontologia foi apagada, e o patch a carrega como binário (`git diff --binary`). O `open-pr` aceita esse arquivo como o **único** arquivo novo possível, e só se: é um arquivo regular (modo `100644`) com nome de wheel da ontologia, o patch apaga uma wheel da ontologia **rastreada** na mesma pasta, e a pasta não ganha mais wheels do que perde. Qualquer outro arquivo novo (uma wheel sem outra saindo, em outra pasta, a segunda para uma só que saiu, um `.sh`, um executável) continua recusado, com o nome do arquivo no erro.
+
+**O lock do `uv` (como o Guild).** Quando um `uv.lock` rastreado diz `source = { path = ".ontology/wheels/platform_ontology-<v>-py3-none-any.whl" }` para o `platform-ontology`, e a wheel não está no git (o `make ontology` do chamador a copia da imagem), o passo `swap-wheels` coloca a wheel nova onde o lock aponta. Ela fica fora do commit: é arquivo novo e o `open-pr` não o aceitaria. Em seguida o passo `lock-wheels` roda `uv lock --upgrade-package platform-ontology` ao lado de cada lock, com o `uv` na versão fixada que o `ontology-check.yml` usa (`setup-uv` por SHA, instalado só nesse caso). O `uv` reescreve a entrada da ontologia (versão, nome e hash da wheel, dependências da wheel nova) e mantém os outros pins.
+
+A escolha de regenerar com o `uv`, e não de editar a entrada do lock no script, tem um motivo: um lock com o nome da wheel trocado e o hash antigo ainda passa no `uv lock --check`, e só falha depois, no `uv sync --locked`. Uma wheel nova também pode mudar as dependências, e o `uv` é quem sabe resolvê-las. O texto do `uv.lock` já recebeu a versão nova (a troca de texto acima) para o `uv` ler um lock consistente. O `uv lock` lê o `pyproject.toml` do chamador, no job que não tem secret, e o resultado passa pela mesma validação do patch do `open-pr`. Um caminho de wheel no lock que sai do checkout (`..`, absoluto, `.git`) faz o passo falhar.
+
+**Sem wheel e sem lock (como o Gatekeeper)**, nenhum desses passos muda arquivo: o commit é o de antes, o `uv` não é instalado e a imagem pode nem ter wheel dessa versão.
 
 ## O script do chamador (`post-rewrite-script`)
 
@@ -54,12 +71,12 @@ A conferência do caminho acontece duas vezes: logo no começo do job, para falh
 | `ONTOLOGY_IMAGE` | a referência inteira da imagem nova, `ghcr.io/barte-ai-services/platform-ontology:<versão>@sha256:<digest>` |
 | `ONTOLOGY_WHEELS_DIR` | a pasta com o `/wheels` da imagem nova, copiado para o runner (a wheel da ontologia e o `requirements.txt` com os hashes) |
 
-O `/wheels` só é copiado quando a entrada está preenchida. O ambiente do script não traz token nenhum, e o `docker logout ghcr.io` já rodou. O que o job `rewrite` ainda tem, e o script pode alcançar por estar no mesmo runner, é o `github.token` do chamador, **somente leitura** (`contents: read` e `packages: read`). A chave do app e o token do app não estão nesse job: o secret só é referenciado no `open-pr`. O workflow não ganha permissão nem secret por causa do script.
+O `/wheels` é copiado em todo bump (a troca da wheel também o usa), e o script o lê depois dela. O ambiente do script não traz token nenhum, e o `docker logout ghcr.io` já rodou. O que o job `rewrite` ainda tem, e o script pode alcançar por estar no mesmo runner, é o `github.token` do chamador, **somente leitura** (`contents: read` e `packages: read`). A chave do app e o token do app não estão nesse job: o secret só é referenciado no `open-pr`. O workflow não ganha permissão nem secret por causa do script.
 
 **O que entra no PR.**
 
 - Só o que o script **muda em arquivo rastreado** entra no commit: o `rewrite` faz `git add -u` e escreve o patch, então alteração e remoção de arquivo rastreado entram, e o PR lista cada um em "Arquivos alterados". Mudança de modo (`chmod`) também entra.
-- Arquivo **novo** que o script cria e **não** adiciona ao índice (`git add`) **não** entra (continua sem rastreio). Arquivo novo que ele adiciona com `git add` **é recusado**: o `open-pr` só aceita mudança em arquivo rastreado no commit que ele mesmo baixou, ou o `index.json` do contrato, e o erro nomeia o arquivo. Para um arquivo entrar, ele já existe no repositório, mesmo que vazio.
+- Arquivo **novo** que o script cria e **não** adiciona ao índice (`git add`) **não** entra (continua sem rastreio). Arquivo novo que ele adiciona com `git add` **é recusado**: o `open-pr` só aceita mudança em arquivo rastreado no commit que ele mesmo baixou, o `index.json` do contrato, ou a wheel que troca a antiga (seção acima), e o erro nomeia o arquivo. Para um arquivo entrar, ele já existe no repositório, mesmo que vazio.
 - Symlink e submódulo são recusados, no patch, pela mesma razão.
 - O script **não deve commitar nem trocar de branch**: o patch é feito contra o commit do run, o `rewrite` falha quando o `HEAD` saiu dele, e o `open-pr` exige o `HEAD` na ponta da branch padrão e recusa o bump quando ele não está lá.
 - Alterar arquivo de `.github/workflows/` faz o job falhar, nomeando o arquivo (no `rewrite` e de novo no `open-pr`), pela mesma razão da seção acima: o app não tem a permissão `workflows` e o push dele seria rejeitado.
@@ -125,7 +142,7 @@ Fixe o `uses:` por SHA, como toda action. A agenda cobre o caso em que o disparo
 
 ## Os testes
 
-`.github/scripts/ontology_pin_bump_test.py`, offline, com um registry e um GitHub falsos e repositórios git temporários. Roda no `scripts-test.yml`. Cada teste nomeia o critério que cobre: `#91/AC-<n>` para o bump e `#126/AC-<n>` para o script do chamador. Os testes do `make-patch`, do `apply-patch` e das recusas do patch usam repositórios git temporários e um clone novo, como o do segundo job. Os testes do passo do script e do passo de validação (a branch padrão) executam o `run:` deles de verdade, com scripts temporários, e por isso precisam de um diretório temporário que deixe executar arquivos (`TMPDIR`, quando o `/tmp` é `noexec`).
+`.github/scripts/ontology_pin_bump_test.py`, offline, com um registry e um GitHub falsos e repositórios git temporários. Roda no `scripts-test.yml`. Cada teste nomeia o critério que cobre: `#91/AC-<n>` para o bump, `#126/AC-<n>` para o script do chamador e `#129/AC-<n>` para a wheel, o lock e a versão sem digest. Os testes do `make-patch`, do `apply-patch` e das recusas do patch usam repositórios git temporários e um clone novo, como o do segundo job. Os testes do passo do script e do passo de validação (a branch padrão) executam o `run:` deles de verdade, com scripts temporários, e por isso precisam de um diretório temporário que deixe executar arquivos (`TMPDIR`, quando o `/tmp` é `noexec`). Os testes do lock rodam o `uv` de verdade, offline (`UV_OFFLINE=1`), contra uma wheel mínima montada no teste; o `scripts-test.yml` instala o mesmo `uv` e liga `ONTOLOGY_PIN_BUMP_REQUIRE_UV=1`, para a falta do `uv` falhar o teste em vez de pulá-lo. Sem essa variável, e sem `uv` no `PATH`, eles são pulados.
 
 ## Perguntas frequentes
 
