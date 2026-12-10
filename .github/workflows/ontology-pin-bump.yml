@@ -9,6 +9,9 @@ name: ontology-pin-bump
 #     digest left over by the new digest, in every file tracked by git, except the contract's index.json and the `exclude`
 #     globs; the index.json is generated again from /ontology of the new image (`ontology_conformance.py index`), and the
 #     change goes to the fixed branch `ci/ontology-pin-bump` as one pull request, created or updated (a single bump PR per repository);
+#   - the old version of the ontology that has no digest beside it (the wheel's file name, `platform-ontology==<v>`,
+#     `platform-ontology:<v>`, `platform_ontology-<v>`, the `v<v>` of a clone of its repository) becomes the new one in the same
+#     files, matched by the ontology's names and never by the number alone (the same number in another package stays);
 #   - the old digest is in a file under .github/workflows/: the job fails naming the file. The app has no `workflows`
 #     permission, so such a file has to read the image from version.yml (or be listed in `exclude`).
 # The identity is the app argos-by-ahrena: a pull request opened with it triggers the CI and the Argos of the component,
@@ -32,6 +35,19 @@ name: ontology-pin-bump
 # The logic is this repository's own scripts, at the commit the caller pinned: the `job` context gives the repository and the
 # sha of this workflow file (`job.workflow_repository`, `job.workflow_sha`), and a second checkout, in each job, brings
 # .github/scripts into .ontology-pin-bump/ (untracked, so it never enters the commit). Run it on the default branch.
+#
+# The wheel and the lock (barte-ai-services/.github#129, parent #128), in the `rewrite` job, from the new image's /wheels (copied
+# to the runner on every bump), before the caller's script runs, so that what a component installs from the wheel is not left red:
+#   - a wheel of the old version tracked by git (`.wheels/platform_ontology-<v>-py3-none-any.whl`) is deleted and the image's
+#     takes its folder: one out, one in. Its old sha256, wherever a tracked text file holds it (a `.pin`, a checksum list), becomes
+#     the new wheel's sha256. `open-pr` accepts this file as the only new one: a wheel of the ontology in a folder where the patch
+#     deletes one, in the same number, as a regular file; the patch carries it as a binary (`git diff --binary`);
+#   - a `uv.lock` that names the ontology by the path of a wheel (`source = { path = ... }`) gets the new wheel placed where it
+#     points (untracked, so it never enters the commit) and `uv lock --upgrade-package platform-ontology` run beside it, with a uv
+#     pinned as setup-uv is in ontology-check.yml, installed only then: uv rewrites the entry (version, wheel name, hash and
+#     dependencies of the new wheel) and keeps every other pin. Editing the entry by hand would keep the old hash, which
+#     `uv lock --check` accepts. uv reads the caller's pyproject in this job, which holds no secret, and what it writes
+#     leaves as the patch that `open-pr` validates. A caller with neither a wheel nor a lock gets the commit it always got.
 #
 # Optional `post-rewrite-script` (barte-ai-services/.github#125, plan #126): the path, relative to the calling repository's
 # root, of a script of the caller that runs once the pin is rewritten and the index is generated, in the `rewrite` job, so
@@ -167,7 +183,6 @@ jobs:
         env:
           CONTRACT_PATH: ${{ inputs.path }}
           IMAGE: ${{ steps.bump.outputs.image }}
-          POST_REWRITE_SCRIPT: ${{ inputs.post-rewrite-script }}
         run: |
           set -euo pipefail
           conformance="$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_conformance.py"
@@ -176,10 +191,36 @@ jobs:
           trap '[ -z "$container" ] || docker rm "$container" > /dev/null; docker logout ghcr.io > /dev/null' EXIT
           container=$(docker create "$IMAGE" x)
           docker cp "$container:/ontology" "$RUNNER_TEMP/ontology"
-          if [ -n "$POST_REWRITE_SCRIPT" ]; then
-            docker cp "$container:/wheels" "$RUNNER_TEMP/wheels"
-          fi
+          docker cp "$container:/wheels" "$RUNNER_TEMP/wheels"  # the swap of the wheel (#129) and the caller's script read it
           python3 "$conformance" index --ontology "$RUNNER_TEMP/ontology" --image "$IMAGE" --output "$GITHUB_WORKSPACE/$CONTRACT_PATH/index.json"
+      - name: Replace the wheel the caller carries
+        id: wheels
+        if: steps.bump.outputs.bump == 'true'
+        env:
+          CONTRACT_PATH: ${{ inputs.path }}
+          EXCLUDE: ${{ inputs.exclude }}
+          OLD_VERSION: ${{ steps.bump.outputs.old-version }}
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -E -s "$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_pin_bump.py" swap-wheels \
+            --root "$GITHUB_WORKSPACE" --path "$CONTRACT_PATH" --exclude="$EXCLUDE" --old-version "$OLD_VERSION" --version "$VERSION" \
+            --wheels-dir "$RUNNER_TEMP/wheels" --github-output "$GITHUB_OUTPUT"
+      - name: Install uv
+        if: steps.bump.outputs.bump == 'true' && steps.wheels.outputs.uv-lock == 'true'
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.12.17"
+          enable-cache: false
+      - name: Regenerate the uv lock
+        if: steps.bump.outputs.bump == 'true' && steps.wheels.outputs.uv-lock == 'true'
+        env:
+          CONTRACT_PATH: ${{ inputs.path }}
+          EXCLUDE: ${{ inputs.exclude }}
+        run: |
+          set -euo pipefail
+          python3 -E -s "$GITHUB_WORKSPACE/.ontology-pin-bump/.github/scripts/ontology_pin_bump.py" lock-wheels \
+            --root "$GITHUB_WORKSPACE" --path "$CONTRACT_PATH" --exclude="$EXCLUDE"
       - name: Run the post-rewrite script of the caller
         if: steps.bump.outputs.bump == 'true' && inputs.post-rewrite-script != ''
         env:

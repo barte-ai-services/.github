@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import io
 import itertools
 import json
@@ -22,9 +23,10 @@ import sys
 import tempfile
 import unittest
 import urllib.request
-from collections.abc import Iterator
+import zipfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar, cast
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -32,6 +34,7 @@ sys.path.insert(0, str(HERE))
 
 import ontology_conformance as oc  # noqa: E402  (after the path insert)
 import ontology_pin_bump as pb  # noqa: E402
+import ontology_wheels as ow  # noqa: E402
 
 OLD_DIGEST = "a" * 64
 NEW_DIGEST = "b" * 64
@@ -840,7 +843,7 @@ def hook_workspace() -> Iterator[Path]:
     with component({}) as root:
         scripts = root / ".ontology-pin-bump/.github/scripts"
         scripts.mkdir(parents=True)
-        for module in ("ontology_pin_bump.py", "ontology_conformance.py"):
+        for module in ("ontology_pin_bump.py", "ontology_conformance.py", "ontology_wheels.py"):
             shutil.copy(HERE / module, scripts / module)
         yield root
 
@@ -1126,6 +1129,7 @@ class WorkflowContract(unittest.TestCase):
 
     def test_scripts_test_runs_this_module_and_watches_its_files(self) -> None:
         self.assertIn("ontology_pin_bump_test.py", SCRIPTS_TEST)
+        self.assertIn("ontology_wheels_test.py", SCRIPTS_TEST)  # #129
         self.assertIn(".github/workflows/ontology-pin-bump.yml", SCRIPTS_TEST)
         self.assertIn("docs/ontology-pin-bump.md", SCRIPTS_TEST)
     def test_the_new_input_is_an_optional_string_that_defaults_to_empty(self) -> None:
@@ -1139,7 +1143,6 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn(f"        if: steps.bump.outputs.bump == 'true' && inputs.{INPUT} != ''\n", step_text(HOOK_STEP))
         index = step_text("Generate the index from the new image")
         self.assertIn("if: steps.bump.outputs.bump == 'true'\n", index)
-        self.assertRegex(index, r'if \[ -n "\$POST_REWRITE_SCRIPT" \]; then\n\s+docker cp "\$container:/wheels" "\$RUNNER_TEMP/wheels"\n\s+fi')
 
     def test_the_first_job_validates_rewrites_runs_the_script_then_hands_over_the_patch(self) -> None:
         # #126/AC-1, AC-2 and AC-3: validate before the rewrite, the script after the index, the patch after the script
@@ -1152,6 +1155,9 @@ class WorkflowContract(unittest.TestCase):
                 "Compare the pin with the latest published version and rewrite it",
                 "Log in to ghcr",
                 "Generate the index from the new image",
+                SWAP_STEP,
+                UV_STEP,
+                LOCK_STEP,
                 HOOK_STEP,
                 PATCH_STEP,
                 UPLOAD_STEP,
@@ -1328,6 +1334,468 @@ class WorkflowContract(unittest.TestCase):
         for text in (INPUT, "ONTOLOGY_VERSION", "ONTOLOGY_IMAGE", "ONTOLOGY_WHEELS_DIR", "100755", ".github/workflows/", "untracked", "must not commit"):
             with self.subTest(text=text):
                 self.assertIn(text, header)
+
+
+# --- #129: the wheel, the lock and every mention of the old version -----------------------------------------------
+
+OLD_VERSION, NEW_VERSION = "0.4.0", "0.5.0"
+OLD_WHEEL = f"platform_ontology-{OLD_VERSION}-py3-none-any.whl"
+NEW_WHEEL = f"platform_ontology-{NEW_VERSION}-py3-none-any.whl"
+UV = shutil.which("uv")
+REQUIRE_UV = os.environ.get("ONTOLOGY_PIN_BUMP_REQUIRE_UV") == "1"
+UV_ENV = {**os.environ, "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never"}
+SWAP_STEP = "Replace the wheel the caller carries"
+UV_STEP = "Install uv"
+LOCK_STEP = "Regenerate the uv lock"
+UV_VERSION_PIN = "0.12.17"
+SETUP_UV = "astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0"
+
+
+TestMethod = TypeVar("TestMethod", bound=Callable[..., None])
+
+
+def needs_uv(test: TestMethod) -> TestMethod:
+    """The tests that run the real uv are skipped where it is absent, unless the pipeline says it must be there."""
+    if UV is not None:
+        return test
+    if not REQUIRE_UV:
+        return unittest.skip("uv is not installed")(test)
+
+    def missing(*_: object) -> None:
+        raise AssertionError("ONTOLOGY_PIN_BUMP_REQUIRE_UV is set and uv is not on the PATH")
+
+    return cast(TestMethod, missing)
+
+
+def make_wheel(version: str) -> bytes:
+    """A wheel `uv` can read: for the lock only its metadata counts."""
+    dist = f"platform_ontology-{version}.dist-info"
+    members = {
+        "platform_ontology/__init__.py": "",
+        f"{dist}/METADATA": f"Metadata-Version: 2.1\nName: platform-ontology\nVersion: {version}\n",
+        f"{dist}/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        f"{dist}/RECORD": "",
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, text in members.items():
+            archive.writestr(zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0)), text)
+    return buffer.getvalue()
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def image_wheels(tmp: Path, version: str = NEW_VERSION) -> Path:
+    """The /wheels of the new image, copied to the runner."""
+    wheels = tmp / "image-wheels"
+    wheels.mkdir()
+    (wheels / f"platform_ontology-{version}-py3-none-any.whl").write_bytes(make_wheel(version))
+    (wheels / "requirements.txt").write_text("", encoding="utf-8")
+    return wheels
+
+
+def commit_files(root: Path, files: dict[str, bytes]) -> None:
+    for name, data in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    git(root, "add", "-A", "-f")
+    git(root, "commit", "-m", "add files")
+    git(root, "push", "origin", "main")
+
+
+def swap(root: Path, wheels: Path, exclude: str = "", output: Path | None = None) -> int:
+    args = ["swap-wheels", "--root", str(root), "--exclude", exclude, "--old-version", OLD_VERSION, "--version", NEW_VERSION, "--wheels-dir", str(wheels)]
+    if output is not None:
+        args += ["--github-output", str(output)]
+    with contextlib.redirect_stdout(io.StringIO()):
+        return pb.main(args, env=UV_ENV)
+
+
+def relock(root: Path, exclude: str = "") -> int:
+    with contextlib.redirect_stdout(io.StringIO()):
+        return pb.main(["lock-wheels", "--root", str(root), "--exclude", exclude], env=UV_ENV)
+
+
+def uv_lock_check(root: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["uv", "lock", "--check"], cwd=root, env=UV_ENV, capture_output=True, text=True)
+
+
+def loom_like(root: Path) -> bytes:
+    """The wheel is tracked, and a `.pin` holds its sha256 (loom#615). Returns the old wheel."""
+    old = make_wheel(OLD_VERSION)
+    commit_files(root, {f".wheels/{OLD_WHEEL}": old, "scripts/ontology-wheel.pin": f"{sha256(old)}\n".encode(), "scripts/ontology-wheel.sh": b"#!/bin/sh\n"})
+    return old
+
+
+def bump_and_swap(root: Path, wheels: Path) -> None:
+    """What the first job does for a caller that carries the wheel: the rewrite, the index, then the swap."""
+    prepare_bumped(root)
+    assert swap(root, wheels) == 0
+
+
+TESSERA_FILES = {
+    "apps/keycloak-config/Dockerfile": "FROM ghcr.io/barte-ai-services/platform-ontology:0.4.0 AS ontology\nFROM postgres:0.4.0\n",
+    "docs/setup.md": (
+        "git clone --branch v0.4.0 \\\n  https://github.com/barte-ai-services/platform-ontology.git\n"
+        "git clone --branch v0.4.0 https://github.com/o/other-tool.git\n"
+    ),
+    "requirements.txt": "platform-ontology==0.4.0\nother-lib==0.4.0\nplatform-ontology-reader==0.4.0\nplatform-ontology==0.4.0.1\n",
+    "Makefile": "install:\n\tpip install .wheels/platform_ontology-0.4.0-py3-none-any.whl other_lib-0.4.0-py3-none-any.whl\n",
+    "CHANGELOG.md": "other-lib v0.4.0\n",
+    ".github/workflows/ci.yml": "image: platform-ontology:0.4.0\n",
+    "vendor/keep.md": "platform-ontology==0.4.0\n",
+}
+
+
+class VersionMentions(unittest.TestCase):
+    """The version appears without a digest too (tessera#600): the names of the ontology carry it, nothing else does."""
+
+    def bumped(self) -> dict[str, str]:
+        with component(TESSERA_FILES) as root:
+            run_bump(root, FakeRegistry([NEW_VERSION]), exclude="vendor/*")
+            return {name: (root / name).read_text(encoding="utf-8") for name in TESSERA_FILES}
+
+    def test_every_mention_of_the_old_ontology_version_becomes_the_new_one(self) -> None:
+        """#129/AC-3: wheel filename, requirement, image tag and the tag of a clone of the ontology"""
+        after = self.bumped()
+        self.assertEqual(after["apps/keycloak-config/Dockerfile"], "FROM ghcr.io/barte-ai-services/platform-ontology:0.5.0 AS ontology\nFROM postgres:0.4.0\n")
+        self.assertEqual(
+            after["docs/setup.md"],
+            "git clone --branch v0.5.0 \\\n  https://github.com/barte-ai-services/platform-ontology.git\n"
+            "git clone --branch v0.4.0 https://github.com/o/other-tool.git\n",
+        )
+        self.assertEqual(after["requirements.txt"].splitlines()[0], "platform-ontology==0.5.0")
+        self.assertIn(".wheels/platform_ontology-0.5.0-py3-none-any.whl other_lib-0.4.0-py3-none-any.whl", after["Makefile"])
+
+    def test_a_version_of_another_package_with_the_same_number_does_not_change(self) -> None:
+        """#129/AC-3"""
+        after = self.bumped()
+        self.assertEqual(after["requirements.txt"].splitlines()[1:], ["other-lib==0.4.0", "platform-ontology-reader==0.4.0", "platform-ontology==0.4.0.1"])
+        self.assertEqual(after["CHANGELOG.md"], TESSERA_FILES["CHANGELOG.md"])
+        self.assertIn("postgres:0.4.0", after["apps/keycloak-config/Dockerfile"])
+
+    def test_the_excluded_files_and_the_workflow_files_keep_the_old_version(self) -> None:
+        """#129/AC-3: `exclude` is honoured, and the app cannot push .github/workflows/, so that file is left as it is, not refused"""
+        after = self.bumped()
+        self.assertEqual(after["vendor/keep.md"], TESSERA_FILES["vendor/keep.md"])
+        self.assertEqual(after[".github/workflows/ci.yml"], TESSERA_FILES[".github/workflows/ci.yml"])
+
+
+class TrackedWheel(unittest.TestCase):
+    """The wheel is versioned in git (loom#615): the old file leaves, the one of the image enters, the `.pin` follows."""
+
+    def test_the_old_wheel_leaves_the_new_one_enters_and_the_pin_holds_its_sha256(self) -> None:
+        """#129/AC-2"""
+        with component({}) as root, tempfile.TemporaryDirectory() as tmp:
+            loom_like(root)
+            wheels = image_wheels(Path(tmp))
+            bump_and_swap(root, wheels)
+            new = (wheels / NEW_WHEEL).read_bytes()
+            self.assertFalse((root / ".wheels" / OLD_WHEEL).exists())
+            self.assertEqual((root / ".wheels" / NEW_WHEEL).read_bytes(), new)
+            self.assertEqual((root / "scripts/ontology-wheel.pin").read_text(encoding="utf-8"), f"{sha256(new)}\n")
+            patch = Path(tmp) / "bump.patch"
+            expected = [".ontology/index.json", ".ontology/version.yml", f".wheels/{OLD_WHEEL}", f".wheels/{NEW_WHEEL}", "scripts/ontology-wheel.pin"]
+            self.assertEqual(pb.make_patch(root, ".ontology", head(root), patch), expected)
+            self.assertIn(b"GIT binary patch", patch.read_bytes())
+            with fresh_clone(root) as clone:
+                self.assertEqual(pb.apply_patch(clone, ".ontology", patch), expected)
+                self.assertEqual((clone / ".wheels" / NEW_WHEEL).read_bytes(), new)
+                self.assertFalse((clone / ".wheels" / OLD_WHEEL).exists())
+
+    def test_the_pull_request_commits_the_replacement_and_the_branch_has_one_wheel(self) -> None:
+        """#129/AC-2: `open-pr` stages the new file it applied, and only it"""
+        with component({}) as root, tempfile.TemporaryDirectory() as tmp:
+            loom_like(root)
+            bump_and_swap(root, image_wheels(Path(tmp)))
+            patch = Path(tmp) / "bump.patch"
+            pb.make_patch(root, ".ontology", head(root), patch)
+            with fresh_clone(root) as clone:
+                pb.apply_patch(clone, ".ontology", patch)
+                open_pr(clone, FakeForge())
+            remote = Path(git(root, "remote", "get-url", "origin").strip())
+            tree = git(remote, "ls-tree", "-r", "--name-only", "ci/ontology-pin-bump").splitlines()
+            self.assertIn(f".wheels/{NEW_WHEEL}", tree)
+            self.assertNotIn(f".wheels/{OLD_WHEEL}", tree)
+
+    def test_the_hash_of_the_old_wheel_is_replaced_wherever_a_tracked_text_file_holds_it(self) -> None:
+        """#129/AC-2: the `.pin` is found by what it holds, not by its name"""
+        with component({}) as root, tempfile.TemporaryDirectory() as tmp:
+            old = loom_like(root)
+            commit_files(root, {"docker/checksums.txt": f"wheel sha256:{sha256(old)}\n".encode()})
+            wheels = image_wheels(Path(tmp))
+            bump_and_swap(root, wheels)
+            new_hash = sha256((wheels / NEW_WHEEL).read_bytes())
+            self.assertEqual((root / "docker/checksums.txt").read_text(encoding="utf-8"), f"wheel sha256:{new_hash}\n")
+
+    def test_an_image_without_the_wheel_of_the_new_version_fails_before_changing_anything(self) -> None:
+        """#129/AC-2"""
+        with component({}) as root, tempfile.TemporaryDirectory() as tmp:
+            loom_like(root)
+            prepare_bumped(root)
+            before = git(root, "status", "--porcelain")
+            self.assertEqual(swap(root, image_wheels(Path(tmp), version="0.9.0")), 2)
+            self.assertEqual(git(root, "status", "--porcelain"), before)
+            self.assertTrue((root / ".wheels" / OLD_WHEEL).exists())
+
+    def test_an_excluded_wheel_stays(self) -> None:
+        """#129/AC-2: `exclude` takes the wheel out of the scope"""
+        with component({}) as root, tempfile.TemporaryDirectory() as tmp:
+            loom_like(root)
+            prepare_bumped(root)
+            self.assertEqual(swap(root, image_wheels(Path(tmp)), exclude=".wheels/*"), 0)
+            self.assertTrue((root / ".wheels" / OLD_WHEEL).exists())
+            self.assertFalse((root / ".wheels" / NEW_WHEEL).exists())
+
+
+class OnlyTheReplacementIsNew(unittest.TestCase):
+    """`open-pr` still refuses any new file that is not the wheel taking the place of the one the patch deletes."""
+
+    def refused(self, prepare: Callable[[Path], list[str]]) -> list[str]:
+        with component({}) as root, tempfile.TemporaryDirectory() as tmp:
+            loom_like(root)
+            bump_and_swap(root, image_wheels(Path(tmp)))
+            offenders = prepare(root)
+            patch = Path(tmp) / "bump.patch"
+            pb.make_patch(root, ".ontology", head(root), patch)
+            with fresh_clone(root) as clone:
+                with self.assertRaises(pb.Refusal) as caught:
+                    pb.apply_patch(clone, ".ontology", patch)
+                self.assertEqual(git(clone, "status", "--porcelain"), "")
+            self.assertEqual(sorted(caught.exception.files), sorted(offenders))
+            return offenders
+
+    def stage(self, root: Path, name: str, content: bytes = b"x\n", mode: int = 0o644) -> str:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        path.chmod(mode)
+        git(root, "add", "-f", name)
+        return name
+
+    def test_a_file_the_script_staged_is_refused_and_the_replacement_is_not_named(self) -> None:
+        """#129/AC-4"""
+        self.refused(lambda root: [self.stage(root, "src/stray.txt")])
+
+    def test_a_wheel_that_replaces_nothing_is_refused(self) -> None:
+        """#129/AC-4: a wheel in a folder where the patch deletes none"""
+        self.refused(lambda root: [self.stage(root, f"other/{NEW_WHEEL}")])
+
+    def test_a_second_wheel_for_one_deleted_wheel_is_refused_with_the_first(self) -> None:
+        """#129/AC-4: one out, one in"""
+        extra = f"platform_ontology-{NEW_VERSION}-py3-none-manylinux.whl"
+        self.refused(lambda root: [self.stage(root, f".wheels/{extra}"), f".wheels/{NEW_WHEEL}"])
+
+    def test_a_wheel_with_another_mode_or_another_name_is_refused(self) -> None:
+        """#129/AC-4: a regular file named as a wheel of the ontology, nothing else"""
+        self.refused(lambda root: [self.stage(root, f".wheels/{NEW_WHEEL}.sh")])
+        self.refused(lambda root: [self.stage(root, f".wheels/{NEW_WHEEL}", (root / ".wheels" / NEW_WHEEL).read_bytes(), 0o755)])
+
+
+GUILD_PYPROJECT = (
+    '[project]\nname = "guild"\nversion = "0.0.0"\nrequires-python = ">=3.10"\ndependencies = ["platform-ontology"]\n\n'
+    f'[tool.uv.sources]\nplatform-ontology = {{ path = ".ontology/wheels/{OLD_WHEEL}" }}\n'
+)
+
+
+@contextlib.contextmanager
+def guild_like(tmp: Path) -> Iterator[Path]:
+    """The lock names a wheel that git does not track (guild#393): `make ontology` copies it from the image."""
+    with component({"pyproject.toml": GUILD_PYPROJECT, ".gitignore": ".ontology/wheels/\n"}) as root:
+        wheel = root / ".ontology/wheels" / OLD_WHEEL
+        wheel.parent.mkdir(parents=True)
+        wheel.write_bytes(make_wheel(OLD_VERSION))
+        subprocess.run(["uv", "lock"], cwd=root, env=UV_ENV, check=True, capture_output=True)
+        wheel.unlink()
+        commit_files(root, {"uv.lock": (root / "uv.lock").read_bytes()})
+        yield root
+
+
+class LockedWheel(unittest.TestCase):
+    """The lock regenerated by `uv` for the wheel of the new image (guild#393): this class runs the real `uv`."""
+
+    @needs_uv
+    def test_the_patch_carries_a_lock_that_points_at_the_new_wheel_and_passes_the_check(self) -> None:
+        """#129/AC-1"""
+        with tempfile.TemporaryDirectory() as tmp, guild_like(Path(tmp)) as root:
+            wheels = image_wheels(Path(tmp))
+            new = (wheels / NEW_WHEEL).read_bytes()
+            prepare_bumped(root)
+            output = Path(tmp) / "out"
+            self.assertEqual(swap(root, wheels, output=output), 0)
+            self.assertEqual(output.read_text(encoding="utf-8"), "uv-lock=true\n")
+            self.assertEqual(relock(root), 0)
+            lock = (root / "uv.lock").read_text(encoding="utf-8")
+            self.assertIn(f'source = {{ path = ".ontology/wheels/{NEW_WHEEL}" }}', lock)
+            self.assertIn(f'hash = "sha256:{sha256(new)}"', lock)
+            self.assertNotIn(OLD_VERSION, lock.replace("0.0.0", ""))
+            self.assertEqual(uv_lock_check(root).returncode, 0)
+            patch = Path(tmp) / "bump.patch"
+            self.assertEqual(pb.make_patch(root, ".ontology", head(root), patch), [".ontology/index.json", ".ontology/version.yml", "pyproject.toml", "uv.lock"])
+            with fresh_clone(root) as clone:
+                pb.apply_patch(clone, ".ontology", patch)
+                (clone / ".ontology/wheels").mkdir(parents=True)
+                shutil.copyfile(wheels / NEW_WHEEL, clone / ".ontology/wheels" / NEW_WHEEL)
+                self.assertEqual(uv_lock_check(clone).returncode, 0)
+
+    @needs_uv
+    def test_the_lock_rewritten_as_text_alone_keeps_the_hash_of_the_old_wheel(self) -> None:
+        """#129/AC-1: why `uv` regenerates the entry instead of the script editing it: `uv lock --check` passes with a stale hash"""
+        with tempfile.TemporaryDirectory() as tmp, guild_like(Path(tmp)) as root:
+            wheels = image_wheels(Path(tmp))
+            prepare_bumped(root)
+            self.assertEqual(swap(root, wheels), 0)
+            lock = (root / "uv.lock").read_text(encoding="utf-8")
+            self.assertNotIn(sha256((wheels / NEW_WHEEL).read_bytes()), lock)
+            self.assertEqual(relock(root), 0)
+            self.assertIn(sha256((wheels / NEW_WHEEL).read_bytes()), (root / "uv.lock").read_text(encoding="utf-8"))
+
+    @needs_uv
+    def test_the_wheel_is_placed_where_the_lock_points_and_stays_out_of_the_commit(self) -> None:
+        """#129/AC-1"""
+        with tempfile.TemporaryDirectory() as tmp, guild_like(Path(tmp)) as root:
+            wheels = image_wheels(Path(tmp))
+            prepare_bumped(root)
+            swap(root, wheels)
+            self.assertEqual((root / ".ontology/wheels" / NEW_WHEEL).read_bytes(), (wheels / NEW_WHEEL).read_bytes())
+            self.assertNotIn(NEW_WHEEL, git(root, "status", "--porcelain"))
+
+
+class WithoutUv(unittest.TestCase):
+    LOCK = (
+        'version = 1\n\n[[package]]\nname = "platform-ontology"\nversion = "0.4.0"\n'
+        f'source = {{ path = ".ontology/wheels/{OLD_WHEEL}" }}\n'
+    )
+
+    def test_without_uv_the_step_fails_naming_it(self) -> None:
+        """#129/AC-1"""
+        with component({"uv.lock": self.LOCK}) as root, tempfile.TemporaryDirectory() as tmp:
+            (root / ".ontology/wheels").mkdir(parents=True)
+            (root / ".ontology/wheels" / OLD_WHEEL).write_bytes(b"x")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = pb.main(["lock-wheels", "--root", str(root)], env={"PATH": tmp})
+            self.assertEqual(code, 2)
+            self.assertIn("uv", err.getvalue())
+
+
+class NoWheelNoLock(unittest.TestCase):
+    """A caller that carries neither (gatekeeper) gets the commit it always got."""
+
+    FILES = {"docs/a.md": f"sha256:{OLD_DIGEST}\n", "src/app.py": "print(1)\n"}
+
+    def test_the_tree_of_the_commit_is_the_one_of_the_rewrite_alone(self) -> None:
+        """#129/AC-5"""
+        with component(self.FILES) as plain, component(self.FILES) as full, tempfile.TemporaryDirectory() as tmp:
+            prepare_bumped(plain)
+            prepare_bumped(full)
+            output = Path(tmp) / "out"
+            wheels = image_wheels(Path(tmp))
+            self.assertEqual(swap(full, wheels, output=output), 0)
+            self.assertEqual(relock(full), 0)
+            self.assertEqual(output.read_text(encoding="utf-8"), "uv-lock=false\n")
+            self.assertEqual(staged_tree(full), staged_tree(plain))
+            patch = Path(tmp) / "bump.patch"
+            self.assertEqual(pb.make_patch(full, ".ontology", head(full), patch), [".ontology/index.json", ".ontology/version.yml", "docs/a.md"])
+            self.assertNotIn(b"GIT binary patch", patch.read_bytes())
+
+    def test_an_excluded_lock_is_left_alone_and_needs_no_uv(self) -> None:
+        """#129/AC-5 and AC-1: `exclude` takes the lock out of the scope"""
+        lock = f'[[package]]\nname = "platform-ontology"\nversion = "0.4.0"\nsource = {{ path = ".ontology/wheels/{OLD_WHEEL}" }}\n'
+        with component({"uv.lock": lock}) as root, tempfile.TemporaryDirectory() as tmp:
+            prepare_bumped(root)
+            output = Path(tmp) / "out"
+            self.assertEqual(swap(root, image_wheels(Path(tmp)), exclude="uv.lock", output=output), 0)
+            self.assertEqual(output.read_text(encoding="utf-8"), "uv-lock=false\n")
+            self.assertFalse((root / ".ontology/wheels").exists())
+
+    def test_the_wheel_of_the_image_is_not_needed_when_nothing_uses_it(self) -> None:
+        """#129/AC-5: an image without a wheel for the version does not stop a caller that carries none"""
+        with component(self.FILES) as root, tempfile.TemporaryDirectory() as tmp:
+            prepare_bumped(root)
+            self.assertEqual(swap(root, image_wheels(Path(tmp), version="0.9.0")), 0)
+
+
+class WheelSteps(unittest.TestCase):
+    """The workflow's contract for the steps that swap the wheel and regenerate the lock."""
+
+    def test_the_swap_runs_after_the_index_and_before_the_script_and_the_lock_follows_it(self) -> None:
+        """#129/AC-1 and AC-2"""
+        names = step_names(REWRITE_JOB)
+        self.assertEqual(names[names.index("Generate the index from the new image") + 1 :][:4], [SWAP_STEP, UV_STEP, LOCK_STEP, HOOK_STEP])
+
+    def test_the_image_wheels_are_always_copied_out_for_a_bump(self) -> None:
+        """#129/AC-2: no longer only for the caller's script"""
+        index = step_text("Generate the index from the new image")
+        self.assertIn('docker cp "$container:/wheels" "$RUNNER_TEMP/wheels"', index)
+        self.assertNotRegex(index, r'if \[ -n "\$POST_REWRITE_SCRIPT" \]')
+
+    def test_the_swap_step_gets_the_versions_and_the_wheels_by_the_environment(self) -> None:
+        """#129/AC-2: nothing of the run is interpolated in the script"""
+        step = step_text(SWAP_STEP)
+        self.assertIn("        id: wheels\n", step)
+        self.assertIn("        if: steps.bump.outputs.bump == 'true'\n", step)
+        self.assertEqual(
+            step_env(step),
+            {
+                "CONTRACT_PATH": "${{ inputs.path }}",
+                "EXCLUDE": "${{ inputs.exclude }}",
+                "OLD_VERSION": "${{ steps.bump.outputs.old-version }}",
+                "VERSION": "${{ steps.bump.outputs.version }}",
+            },
+        )
+        block = run_block(step)
+        self.assertNotIn("${{", block)
+        self.assertIn("swap-wheels", block)
+        self.assertIn('--wheels-dir "$RUNNER_TEMP/wheels"', block)
+        self.assertIn('--github-output "$GITHUB_OUTPUT"', block)
+
+    def test_uv_is_installed_pinned_and_only_when_a_lock_needs_it(self) -> None:
+        """#129/AC-1 and AC-5: the callers without a lock install nothing new"""
+        step = step_text(UV_STEP)
+        self.assertIn("        if: steps.bump.outputs.bump == 'true' && steps.wheels.outputs.uv-lock == 'true'\n", step)
+        self.assertIn(f"uses: {SETUP_UV}", step)
+        self.assertIn(f'version: "{UV_VERSION_PIN}"', step)
+        self.assertIn("enable-cache: false", step)
+
+    def test_the_lock_step_runs_the_script_with_the_same_condition(self) -> None:
+        """#129/AC-1"""
+        step = step_text(LOCK_STEP)
+        self.assertIn("        if: steps.bump.outputs.bump == 'true' && steps.wheels.outputs.uv-lock == 'true'\n", step)
+        self.assertIn("lock-wheels", run_block(step))
+        self.assertNotIn("${{", run_block(step))
+
+    def test_the_bump_step_hands_the_old_version_to_the_next_ones(self) -> None:
+        """#129/AC-2 and AC-3"""
+        output = io.StringIO()
+        with component({}) as root, tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            out.write_text("", encoding="utf-8")
+            with contextlib.redirect_stdout(output):
+                pb.main(["rewrite", "--root", str(root), "--github-output", str(out)], FakeRegistry(["0.5.0"]), env={"REGISTRY_TOKEN": "t"})
+            self.assertIn("old-version=0.4.0\n", out.read_text(encoding="utf-8"))
+            self.assertIn("version=0.5.0\n", out.read_text(encoding="utf-8"))
+
+    def test_scripts_test_installs_the_same_uv_and_requires_it(self) -> None:
+        """#129/AC-1: the lock test must run in the pipeline, not skip"""
+        job = SCRIPTS_TEST.split("\n  ontology-pin-bump:\n", 1)[1].split("\n  agents-block:\n", 1)[0]
+        self.assertIn(f"uses: {SETUP_UV}", job)
+        self.assertIn(f'version: "{UV_VERSION_PIN}"', job)
+        self.assertIn('ONTOLOGY_PIN_BUMP_REQUIRE_UV: "1"', job)
+        self.assertIn(SETUP_UV, (REPO / ".github/workflows/ontology-check.yml").read_text(encoding="utf-8"))
+
+    def test_the_header_and_the_doc_say_what_the_bump_does_with_the_wheel_and_the_lock(self) -> None:
+        """#129/AC-1, AC-2 and AC-3"""
+        header = WORKFLOW.split("\non:\n", 1)[0]
+        for text in ("#129", "uv lock --upgrade-package platform-ontology", "wheel", ".pin", "sha256", "one out, one in", "image's /wheels"):
+            with self.subTest(header=text):
+                self.assertIn(text, header)
+        for text in ("#129", "`uv lock --upgrade-package platform-ontology`", "`uv.lock`", ".pin", "sha256", "uma sai, uma entra", "`swap-wheels`", "`lock-wheels`", "outra versão"):
+            with self.subTest(doc=text):
+                self.assertIn(text, DOC)
 
 
 class Doc(unittest.TestCase):

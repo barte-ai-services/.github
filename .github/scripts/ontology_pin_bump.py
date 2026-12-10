@@ -9,6 +9,12 @@ Stdlib only: ontology-pin-bump.yml runs this script, and ontology_conformance.py
     ontology_pin_bump.py open-pr --root DIR --repository OWNER/NAME [--path .ontology]
                                        commits the working tree as the app, force-pushes the fixed branch and opens or
                                        updates the one pull request (GH_TOKEN and APP_SLUG in the environment)
+    ontology_pin_bump.py swap-wheels --root DIR --old-version V --version V --wheels-dir DIR [--path .ontology] [--exclude GLOBS]
+                                       [--github-output FILE]
+                                       #129: the tracked wheel of the old version is replaced by the image's, the hash that
+                                       named it follows, and the wheel a `uv.lock` points at is placed (untracked); writes uv-lock=true|false
+    ontology_pin_bump.py lock-wheels --root DIR [--path .ontology] [--exclude GLOBS]
+                                       #129: `uv lock --upgrade-package platform-ontology` beside each `uv.lock` that names the wheel
     ontology_pin_bump.py check-hook --root DIR --script PATH
                                        the caller's post-rewrite script (#126): a relative path, no `..`, a regular file
                                        tracked by git with the executable bit (mode 100755); prints it normalized, else exit 2
@@ -46,6 +52,7 @@ from pathlib import Path
 from typing import Any
 
 import ontology_conformance as oc
+import ontology_wheels as ow
 
 # reason: JSON from the forge, untyped by design (#91)
 Json = dict[str, Any]
@@ -97,6 +104,7 @@ class Bump:
     new_image: str | None
     version: str
     changed: tuple[str, ...] = ()
+    old_version: str = ""
 
 
 # --- the registry -------------------------------------------------------------------------------------------------
@@ -166,12 +174,7 @@ def split_globs(text: str) -> list[str]:
     return text.split()
 
 
-def read_text(path: Path) -> str | None:
-    try:
-        with path.open(encoding="utf-8", newline="") as handle:
-            return handle.read()
-    except (UnicodeDecodeError, OSError):
-        return None
+read_text = ow.read_text
 
 
 def scope(root: Path, contract: str, patterns: Sequence[str]) -> list[str]:
@@ -181,11 +184,13 @@ def scope(root: Path, contract: str, patterns: Sequence[str]) -> list[str]:
 
 
 def rewrite(root: Path, contract: str, patterns: Sequence[str], old: oc.ImageRef, latest: Latest) -> list[str]:
-    """Replace the whole old reference, then the old digest left over, in every file of the scope. Returns the files changed."""
+    """Replace the whole old reference, then the old digest left over, then (#129) the old version where a name of the ontology holds it.
+
+    Every file of the scope; a wheel and a binary are skipped. Returns the files changed."""
     old_digest = old.digest
     old_hex = old_digest.removeprefix("sha256:")
     files = scope(root, contract, patterns)
-    texts = {name: read_text(root / name) for name in files}
+    texts = {name: None if name.endswith(".whl") else read_text(root / name) for name in files}  # #129: a wheel is not text
     blocked = [name for name, text in texts.items() if name.startswith(WORKFLOWS_DIR) and text is not None and old_hex in text]
     if blocked:
         raise Refusal(
@@ -198,11 +203,14 @@ def rewrite(root: Path, contract: str, patterns: Sequence[str], old: oc.ImageRef
     image_name = old.repository.rsplit("/", 1)[-1]
     old_bare = f"{image_name}:{old.tag}@{old_digest}"
     new_bare = f"{image_name}:{latest.version}@{latest.digest}"
+    versions = ow.Versions(old.tag, latest.version)
     changed: list[str] = []
     for name, text in texts.items():
-        if text is None or old_hex not in text:
+        if text is None:
             continue
-        updated = text.replace(old_full, new).replace(old_bare, new_bare).replace(old_digest, latest.digest)
+        updated = text.replace(old_full, new).replace(old_bare, new_bare).replace(old_digest, latest.digest) if old_hex in text else text
+        if not name.startswith(WORKFLOWS_DIR):  # #129/AC-3: the app cannot push these, and only the digest makes the bump refuse
+            updated = ow.rewrite_versions(updated, versions)
         if updated != text:
             with (root / name).open("w", encoding="utf-8", newline="") as handle:
                 handle.write(updated)
@@ -239,7 +247,7 @@ def bump(root: Path, contract: str, patterns: Sequence[str], token: str, user: s
         # a version.yml that is excluded or does not carry the full reference still has to move
         write_pin(root, contract, pin.image, latest.image(old))
         changed.append(version_name)
-    return Bump(pin.image, latest.image(old), latest.version, tuple(sorted(set(changed))))
+    return Bump(pin.image, latest.image(old), latest.version, tuple(sorted(set(changed))), old.tag)
 
 
 # --- #126: the caller's script ------------------------------------------------------------------------------------
@@ -296,19 +304,37 @@ def patch_paths(root: Path, data: bytes) -> list[str]:
 
 
 LINK_MODES = ("120000", "160000")
-SUMMARY_MODE = re.compile(r"^ (?:create|delete) mode (\d+) (.+)$|^ mode change \d+ => (\d+) (.+)$")
+SUMMARY_MODE = re.compile(r"^ (?:(create|delete) mode (\d+)|mode change \d+ => (\d+)) (.+)$")
 
 
-def linked_paths(root: Path, data: bytes) -> list[str]:
-    """The paths the patch makes a symlink (120000) or a submodule (160000), from `apply --summary`."""
-    found = []
+def summary_entries(root: Path, data: bytes) -> list[tuple[str, str, str]]:
+    """What `apply --summary` says of each path: (`create`, `delete` or `change`, the mode it has or gets, the path)."""
+    entries = []
     for line in git_bytes(["apply", "--summary"], root, data).decode("utf-8", "replace").splitlines():
         match = SUMMARY_MODE.match(line)
         if match:
-            mode, name = (match.group(1), match.group(2)) if match.group(1) else (match.group(3), match.group(4))
-            if mode in LINK_MODES:
-                found.append(name)
-    return sorted(set(found))
+            entries.append((match.group(1) or "change", match.group(2) or match.group(3), match.group(4)))
+    return entries
+
+
+def linked_paths(entries: Sequence[tuple[str, str, str]]) -> list[str]:
+    """The paths the patch makes a symlink (120000) or a submodule (160000)."""
+    return sorted({name for _, mode, name in entries if mode in LINK_MODES})
+
+
+def stage_wheel_replacements(root: Path, contract: str, git: GitRunner) -> None:
+    """#129/AC-2: the wheel of the new version beside a tracked wheel that is gone is the one new file a bump commits.
+
+    `add -u` stages the removal and not the file that took its place; this adds it by name (`-f`: a `.gitignore` for
+    wheels must not keep it out), and only where a tracked wheel of the ontology was deleted.
+    """
+    clean: dict[str, str] = {}
+    deleted = [name for name in git(["diff", "--cached", "--diff-filter=D", "--name-only", "-z"], root, clean).split("\0") if name]
+    if not deleted:
+        return
+    new_tag = oc.parse_image(oc.read_version(oc.read_text(root / contract / "version.yml")).image).tag
+    for name in ow.replacement_wheels(root, deleted, new_tag, set(tracked_files(root))):
+        git(["add", "-f", "--", name], root, clean)
 
 
 def make_patch(root: Path, contract: str, base: str, output: Path) -> list[str]:
@@ -323,6 +349,7 @@ def make_patch(root: Path, contract: str, base: str, output: Path) -> list[str]:
         raise oc.InputError("o script moveu o HEAD: não commite nem troque de branch, o PR é montado sobre o commit do run", base)
     default_git(["add", "-u", "--", "."], root, clean)
     default_git(["add", "--", f"{contract.strip('/')}/index.json"], root, clean)
+    stage_wheel_replacements(root, contract, default_git)
     data = git_bytes(["diff", "--cached", "--binary", "--full-index", "--no-renames", base], root)
     if not data:
         raise oc.InputError("não há nada para commitar", "")
@@ -335,8 +362,9 @@ def make_patch(root: Path, contract: str, base: str, output: Path) -> list[str]:
 def validate_patch(root: Path, contract: str, patch: Path) -> list[str]:
     """#126/AC-3 and AC-5: the paths of a patch from a job that ran the caller's code, if every one is acceptable.
 
-    Acceptable is a file tracked at the commit `root` has checked out, or the contract's index.json; never a path under
-    .github/workflows/ (the app has no `workflows` permission), never a symlink or a submodule.
+    Acceptable is a file tracked at the commit `root` has checked out, the contract's index.json, or (#129/AC-2 and AC-4)
+    the one new wheel of the ontology that takes the place of a tracked wheel the patch deletes in the same folder; never
+    a path under .github/workflows/ (the app has no `workflows` permission), never a symlink or a submodule.
     """
     try:
         data = patch.read_bytes()
@@ -346,11 +374,17 @@ def validate_patch(root: Path, contract: str, patch: Path) -> list[str]:
         raise oc.InputError("o patch está vazio", patch.name)
     paths = patch_paths(root, data)
     refuse_workflow_changes(paths)
-    allowed = {*tracked_files(root), f"{contract.strip('/')}/index.json"}
+    tracked = set(tracked_files(root))
+    entries = summary_entries(root, data)
+    created = {name: mode for kind, mode, name in entries if kind == "create"}
+    removed = [name for kind, _, name in entries if kind == "delete" and name in tracked]
+    allowed = {*tracked, f"{contract.strip('/')}/index.json", *ow.allowed_replacements(created, removed)}
     outside = [name for name in paths if name not in allowed]
     if outside:
-        raise Refusal("o patch muda arquivo que o commit não rastreia (só arquivo rastreado e o index.json do contrato entram no PR)", outside)
-    links = linked_paths(root, data)
+        raise Refusal(
+            "o patch muda arquivo que o commit não rastreia (só arquivo rastreado, o index.json do contrato e a wheel da ontologia que troca a antiga entram no PR)", outside
+        )
+    links = linked_paths(entries)
     if links:
         raise Refusal("o patch cria um symlink ou um submódulo, e só arquivo regular entra no PR", links)
     return paths
@@ -446,6 +480,7 @@ def open_pull_request(
     new = oc.parse_image(oc.read_version(oc.read_text(root / contract / "version.yml")).image)
     git(["add", "-u", "--", "."], root, clean)
     git(["add", "--", f"{contract.strip('/')}/index.json"], root, clean)
+    stage_wheel_replacements(root, contract, git)
     files = sorted(line for line in git(["diff", "--cached", "--name-only"], root, clean).splitlines() if line)
     if not files:
         raise oc.InputError("não há nada para commitar", "")
@@ -512,7 +547,7 @@ def command_rewrite(args: argparse.Namespace, opener: Opener, environ: Mapping[s
     print(f"Pin {result.old_image} -> {result.new_image}")
     for name in result.changed:
         print(f"  alterado: {name}")
-    append_output(args.github_output, {"bump": "true", "image": result.new_image, "version": result.version})
+    append_output(args.github_output, {"bump": "true", "image": result.new_image, "version": result.version, "old-version": result.old_version})
     return 0
 
 
@@ -523,6 +558,29 @@ def command_open_pr(args: argparse.Namespace, opener: Opener, environ: Mapping[s
         raise oc.InputError("GH_TOKEN e APP_SLUG precisam estar no ambiente", "")
     pr = open_pull_request(args.root, args.path, args.repository, token, slug, opener)
     print(f"PR #{pr['number']}: {pr['html_url']}")
+    return 0
+
+
+def command_swap_wheels(args: argparse.Namespace) -> int:
+    """#129/AC-1 and AC-2: the tracked wheel and its hash, then the wheel where a lock points; says whether a lock needs `uv`."""
+    names = scope(args.root, args.path, split_globs(args.exclude))
+    versions = ow.Versions(args.old_version, args.version)
+    changed = ow.swap_tracked(args.root, names, versions, args.wheels_dir)
+    targets = ow.lock_targets(args.root, names)
+    placed = ow.place_lock_wheels(args.root, targets, versions, args.wheels_dir)
+    for name in sorted(set(changed)):
+        print(f"  alterado: {name}")
+    for name in placed:
+        print(f"  wheel colocada, fora do commit: {name}")
+    append_output(args.github_output, {"uv-lock": "true" if targets else "false"})
+    return 0
+
+
+def command_lock_wheels(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
+    """#129/AC-1: `uv lock --upgrade-package platform-ontology` beside each `uv.lock` that names the wheel."""
+    names = scope(args.root, args.path, split_globs(args.exclude))
+    for lock in ow.run_uv_lock(args.root, ow.lock_targets(args.root, names), environ):
+        print(f"  alterado: {lock}")
     return 0
 
 
@@ -546,12 +604,17 @@ def command_apply_patch(args: argparse.Namespace) -> int:
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = top.add_subparsers(dest="command", required=True)
-    for name in ("rewrite", "open-pr", "make-patch", "apply-patch"):
+    for name in ("rewrite", "open-pr", "make-patch", "apply-patch", "swap-wheels", "lock-wheels"):
         command = sub.add_parser(name)
         command.add_argument("--root", type=Path, default=Path("."))
         command.add_argument("--path", default=".ontology")
-    sub.choices["rewrite"].add_argument("--exclude", default="")
-    sub.choices["rewrite"].add_argument("--github-output", type=Path, default=None)
+    for name in ("rewrite", "swap-wheels", "lock-wheels"):
+        sub.choices[name].add_argument("--exclude", default="")
+    for name in ("rewrite", "swap-wheels"):
+        sub.choices[name].add_argument("--github-output", type=Path, default=None)
+    sub.choices["swap-wheels"].add_argument("--old-version", required=True)
+    sub.choices["swap-wheels"].add_argument("--version", required=True)
+    sub.choices["swap-wheels"].add_argument("--wheels-dir", type=Path, required=True)
     sub.choices["open-pr"].add_argument("--repository", required=True)
     sub.choices["make-patch"].add_argument("--base", required=True)
     sub.choices["make-patch"].add_argument("--output", type=Path, required=True)
@@ -580,6 +643,10 @@ def main(argv: Sequence[str] | None = None, opener: Opener | None = None, env: d
             return command_make_patch(args)
         if args.command == "apply-patch":
             return command_apply_patch(args)
+        if args.command == "swap-wheels":
+            return command_swap_wheels(args)
+        if args.command == "lock-wheels":
+            return command_lock_wheels(args, environ)
         use = opener or oc.registry_opener
         return command_rewrite(args, use, environ) if args.command == "rewrite" else command_open_pr(args, use, environ)
     except oc.InputError as error:
