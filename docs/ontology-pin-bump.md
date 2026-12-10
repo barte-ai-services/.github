@@ -1,6 +1,6 @@
 # Bump do pin da ontologia
 
-Um workflow reutilizável que abre sozinho o PR que sobe o pin do `platform-ontology` no componente (`barte-ai-services/.github#89`, plano `#91`; o script opcional do chamador veio na `#125`, plano `#126`; a wheel, o lock e a versão sem digest vieram na `#128`, plano `#129`). Toda minor nova da ontologia deixa vermelha a `main` do componente que ficou duas versões atrás (`max_lag: 1`). Aqui o bump deixa de ser trabalho manual. O contrato `.ontology/` é o de [ontology-conformance](ontology-conformance.md).
+Um workflow reutilizável que abre sozinho o PR que sobe o pin do `platform-ontology` no componente (`barte-ai-services/.github#89`, plano `#91`; o script opcional do chamador veio na `#125`, plano `#126`; a wheel, o lock e a versão sem digest vieram na `#128`, plano `#129`; o merge pelo herald e o alerta de vermelho vieram na `#130`). Toda minor nova da ontologia deixa vermelha a `main` do componente que ficou duas versões atrás (`max_lag: 1`). Aqui o bump deixa de ser trabalho manual. O contrato `.ontology/` é o de [ontology-conformance](ontology-conformance.md).
 
 ## O que ele faz
 
@@ -140,9 +140,113 @@ sha256sum "$ONTOLOGY_WHEELS_DIR"/platform_ontology-"$ONTOLOGY_VERSION"-*.whl | c
 
 Fixe o `uses:` por SHA, como toda action. A agenda cobre o caso em que o disparo do release se perde, e o `repository_dispatch` traz o bump logo depois do release. Rode na branch padrão.
 
+## O merge do PR de bump é o do herald (`#130`)
+
+O workflow **não liga o auto-merge** do PR que abre, e isso é de propósito. O `auto-merge.yml` desta org (o app herald-barte, a cada 5 minutos) já liga o auto-merge em todo PR aberto que não é draft, não é de fork, não leva `argos:hold` e tem um veredito `approve` do Argos sobre o head atual, num repositório com `allow_auto_merge` ligado; e **desliga** o auto-merge de todo PR que não tem esse approve (#56). Um auto-merge ligado pelo `open-pr` seria desligado em até 5 minutos e ainda pularia a regra do approve. O PR de bump entra por esse caminho, como qualquer PR:
+
+1. O PR é aberto pelo `argos-by-ahrena[bot]`, na branch `ci/ontology-pin-bump` do próprio repositório (não é de fork), e dispara o CI e o Argos do componente.
+2. O Argos de CI publica o comentário `<!-- ahrena-review -->`, do `argos-by-ahrena[bot]`, com o veredito, `**0** bloqueantes` e `<sub>commit <sha> · ...`. O `argos-verdict.jq` aceita como approve o veredito `approve` com 0 bloqueantes sobre o head atual: a regra não olha o autor nem a branch, só o comentário do app sobre o head. Quando o CI do PR está vermelho o Argos não aprova (o PR do Tessera, `tessera#600`, ficou em `request_changes` com 7 bloqueantes), então o herald espera.
+3. O herald liga o auto-merge com `--match-head-commit`, e o ruleset do repositório faz o resto: o PR entra quando os checks que ele exige passam.
+
+A seleção está provada por casos reais, em `.github/scripts/argos-verdict-cases/bump-pr-*.json` (os comentários do `guild#393`, aprovado, e do `tessera#600`, `request_changes`), rodados por `test-argos-verdict.sh` e por `ontology_bump_alert_test.py` (`#130/AC-1`). Um comentário do alerta (marcador `<!-- ontology-bump-alert ... -->`, do mesmo app) e a label `ontology-bump:red` não tiram o approve, e o comentário do alerta sozinho não é um approve. Um commit novo depois do approve o invalida, como em qualquer PR: o bump que o workflow atualiza por push forçado espera o Argos de novo.
+
+Se um repositório optar pelo gate de landing da `#131`, o PR de bump segue o gate dele: o herald não decide por cima de um gate que o repositório escolheu.
+
+### Quem não tem `allow_auto_merge`
+
+O herald só passa por repositório com `allow_auto_merge` ligado. Num que não tem, o PR de bump verde e aprovado fica parado até alguém clicar (foi o que parou o `brain#278` e o `barte-ai-platform#893`). `ontology_auto_merge_report.py` lista esses repositórios e **só lista**: não muda nenhuma setting.
+
+```sh
+GH_TOKEN="$(gh auth token)" python3 .github/scripts/ontology_auto_merge_report.py --org barte-ai-services
+# off	barte-ai-services/barte-ai-platform
+# off	barte-ai-services/brain
+# 2 of N callers do not allow auto-merge: the herald does not merge their bump pull request
+```
+
+Os chamadores vêm da busca de código pela linha `uses:` do reusable (`--repo owner/nome`, repetido, dispensa a busca). Um repositório que o token não lê sai como `unknown`, nunca como `on`. Hoje saem `brain` e `barte-ai-platform`. O `barte-ai-platform` (o template) tem a setting desligada de propósito pela tabela `platform-repos.json` do infra, e ligá-la é uma decisão à parte; no `brain` basta ligar *Allow auto-merge* nas settings do repositório.
+
+## O alerta de vermelho (`#130`, ADR-0060)
+
+O bump vermelho não fica aberto em silêncio, e nenhum agente o corrige: o alerta vai para uma pessoa, e cada vermelho é contado, para que a decisão de automatizar a correção seja tomada depois, sobre dados.
+
+**Os dois reusables.** `ontology-bump-alert.yml` roda em cada componente e `ontology-bump-issue.yml` roda na `platform-ontology`:
+
+| Quando | O que acontece | Onde |
+|---|---|---|
+| um check **obrigatório** do PR de bump falha (os `required_status_checks` dos rulesets da branch base; sem rulesets legíveis, todo check conta) | o PR ganha a label `ontology-bump:red` e **um** comentário com o link de cada check que falhou (o mesmo comentário é atualizado, nunca repetido), e a `platform-ontology` é avisada por `repository_dispatch` | `ontology-bump-alert.yml`, no componente |
+| o dispatch chega | **uma** issue por componente diz o componente, a versão e o link; um segundo vermelho do componente atualiza a mesma issue e soma um ao contador; o vermelho depois de um verde reabre a mesma issue | `ontology-bump-issue.yml`, na `platform-ontology` |
+| os checks obrigatórios passam depois de um vermelho, ou o bump é mergeado | a label sai, o comentário passa a "Resolvido" e a issue do componente fecha | os dois |
+
+**O mecanismo: um job do reusable, rodado pela agenda do chamador.** Um reusable não declara gatilho, então `workflow_run` e `check_suite` seriam um segundo workflow em cada componente, e os checks de um repositório vêm de vários workflows (o `ci`, o Argos, o `ontology-conformance`, cada um com o seu nome) e do ruleset. Um job que lê os checks obrigatórios do ruleset é um lugar só que sabe qual vermelho importa; também não depende do nome de nenhum workflow do chamador. O preço é a agenda: o aviso chega, no máximo, um período depois do check vermelho. O chamador roda o alerta **a cada 10 minutos** (`*/10 * * * *`), e o bump continua de hora em hora: com o job levando menos de um minuto, o aviso chega em até cerca de 11 minutos, dentro dos 15 do `#130/AC-2`. O `schedule` do GitHub pode atrasar em hora de pico; é a margem de 4 minutos que cobre isso, e não uma garantia.
+
+**A contagem.** Cada vermelho é contado de duas formas que se leem depois:
+
+- a linha `Vermelhos contados: N` no corpo da issue do componente, e o marcador `<!-- ontology-bump-issue {"component":"brain","count":N,"last":"<sha>"} -->` que a sustenta; o contador **não zera** quando a issue fecha, então o total de vermelhos de um componente se lê a qualquer hora;
+- **um comentário por vermelho** na issue, com a versão, o head e o link do check.
+
+Um vermelho é um **head** vermelho: o mesmo head visto em várias rodadas conta uma vez (o comentário do PR guarda o head já avisado e o `last` do marcador guarda o último head contado); um push novo que fica vermelho conta de novo; um vermelho depois de um verde, também. O dispatch vai **antes** do comentário do PR: um dispatch que falha não deixa a confirmação, a próxima rodada o envia de novo, e a issue conta o head uma vez só.
+
+**Por que o aviso passa por um `repository_dispatch`.** O app `argos-by-ahrena` tem `contents: write`, `pull-requests: write` e `metadata: read`, e **não tem `issues`**: ele comenta e põe label no PR do componente, mas não abre issue na `platform-ontology`. O `repository_dispatch` pede só `contents: write`, que o app já tem, então o job minta um segundo token do app, só para a `platform-ontology`, e só quando o plano pede um dispatch; a issue é aberta lá, com o `github.token` do workflow da própria `platform-ontology` (`issues: write`). Nenhum app, permissão ou ruleset da org muda. Se um dia o app ganhar `issues: write`, o `ontology-bump-issue.yml` pode ser apagado e o alerta abre a issue direto.
+
+**Os tokens (`#130/AC-4`).** Cada um entra só no passo que o usa, pelo ambiente, nunca por argumento, URL ou comentário, e nenhum `run:` interpola `${{ }}`:
+
+| Token | Passo | Permissão |
+|---|---|---|
+| `github.token` | ler o PR e os checks (`plan`) | `checks: read`, `statuses: read`, `contents: read` |
+| app, só este repositório | `plan` (lê o PR e os comentários) e `mark` (label e comentário) | `pull-requests: write` |
+| app, só a `platform-ontology` | `dispatch`, só quando há dispatch | `contents: write` (o que o `repository_dispatch` pede) |
+
+O nome de um check e o link vêm de quem escreveu o workflow: o nome é limpo de código, link, HTML, tabela, menção e quebra de linha, e só um link do `github.com` é mantido. O payload do dispatch é dado: o `ontology-bump-issue.yml` confere cada campo (componente, versão, head, links) por padrão antes de escrever, e só abre issue na `platform-ontology`. Um erro da API mostra o método, o caminho e o status, e nada mais.
+
+## O que o chamador precisa ligar
+
+1. **`allow_auto_merge` ligado no repositório** (*Settings > General > Allow auto-merge*), senão o herald não toca no PR de bump. Confira com `ontology_auto_merge_report.py` (seção acima).
+2. **Checks obrigatórios no ruleset da branch padrão**, os do CI do componente e o `ontology-conformance`: é o que o auto-merge espera e o que o alerta chama de "obrigatório". Sem ruleset legível (só proteção clássica), todo check do PR conta como obrigatório no alerta.
+3. **O workflow do alerta**, num arquivo à parte, `.github/workflows/ontology-bump-alert.yml`, a cada 10 minutos:
+
+```yaml
+name: ontology-bump-alert
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: ontology-bump-alert
+  cancel-in-progress: false
+jobs:
+  alert:
+    permissions:
+      contents: read
+      checks: read
+      statuses: read
+    uses: barte-ai-services/.github/.github/workflows/ontology-bump-alert.yml@<sha> # <data ou tag>
+    secrets:
+      app-private-key: ${{ secrets.ARGOS_APP_PRIVATE_KEY }}
+```
+
+   O `checks: read` e o `statuses: read` são os dois únicos acréscimos de permissão do `github.token`, e só neste job. O `ontology-pin-bump.yml` do chamador **não muda**: continua de hora em hora, no `repository_dispatch` da release e no `workflow_dispatch`. Quem já chama o reusable do bump não precisa mexer nele para o alerta existir.
+4. **Na `platform-ontology`**, um workflow que recebe o dispatch (uma vez, não por componente):
+
+```yaml
+name: ontology-bump-issue
+on:
+  repository_dispatch:
+    types: [ontology-bump-red, ontology-bump-green]
+permissions: {}
+jobs:
+  issue:
+    permissions:
+      contents: read
+      issues: write
+    uses: barte-ai-services/.github/.github/workflows/ontology-bump-issue.yml@<sha> # <data ou tag>
+```
+
+Sem o item 4 o PR recebe a label e o comentário, mas a issue não é aberta.
+
 ## Os testes
 
-`.github/scripts/ontology_pin_bump_test.py`, offline, com um registry e um GitHub falsos e repositórios git temporários. Roda no `scripts-test.yml`. Cada teste nomeia o critério que cobre: `#91/AC-<n>` para o bump, `#126/AC-<n>` para o script do chamador e `#129/AC-<n>` para a wheel, o lock e a versão sem digest. Os testes do `make-patch`, do `apply-patch` e das recusas do patch usam repositórios git temporários e um clone novo, como o do segundo job. Os testes do passo do script e do passo de validação (a branch padrão) executam o `run:` deles de verdade, com scripts temporários, e por isso precisam de um diretório temporário que deixe executar arquivos (`TMPDIR`, quando o `/tmp` é `noexec`). Os testes do lock rodam o `uv` de verdade, offline (`UV_OFFLINE=1`), contra uma wheel mínima montada no teste; o `scripts-test.yml` instala o mesmo `uv` e liga `ONTOLOGY_PIN_BUMP_REQUIRE_UV=1`, para a falta do `uv` falhar o teste em vez de pulá-lo. Sem essa variável, e sem `uv` no `PATH`, eles são pulados.
+`.github/scripts/ontology_pin_bump_test.py`, offline, com um registry e um GitHub falsos e repositórios git temporários. Roda no `scripts-test.yml`. O merge e o alerta da `#130` têm os seus: `ontology_bump_alert_test.py` (a decisão, o plano, o label e o comentário, o dispatch, o contrato do `ontology-bump-alert.yml` e a seleção do herald sobre comentários reais), `ontology_bump_issue_test.py` (a issue por componente, o contador e o contrato do `ontology-bump-issue.yml`) e `ontology_auto_merge_report_test.py` e `ontology_bump_forge_test.py` (o cliente REST), com um GitHub falso e nenhuma chamada de rede. Cada teste nomeia o critério que cobre: `#91/AC-<n>` para o bump, `#126/AC-<n>` para o script do chamador e `#129/AC-<n>` para a wheel, o lock e a versão sem digest. Os testes do `make-patch`, do `apply-patch` e das recusas do patch usam repositórios git temporários e um clone novo, como o do segundo job. Os testes do passo do script e do passo de validação (a branch padrão) executam o `run:` deles de verdade, com scripts temporários, e por isso precisam de um diretório temporário que deixe executar arquivos (`TMPDIR`, quando o `/tmp` é `noexec`). Os testes do lock rodam o `uv` de verdade, offline (`UV_OFFLINE=1`), contra uma wheel mínima montada no teste; o `scripts-test.yml` instala o mesmo `uv` e liga `ONTOLOGY_PIN_BUMP_REQUIRE_UV=1`, para a falta do `uv` falhar o teste em vez de pulá-lo. Sem essa variável, e sem `uv` no `PATH`, eles são pulados.
 
 ## Perguntas frequentes
 

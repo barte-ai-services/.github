@@ -1,11 +1,20 @@
 # actionlint 1.7.7 does not know `job.workflow_sha` (the commit of the reusable workflow a job runs, which the other
 # reusables of this repository read too). argos.yml reads it to download the script of the skill packs (#81).
 # ontology-pin-bump.yml reads it, and `job.workflow_repository`, in each of its two jobs to check out its own scripts (#126).
+# ontology-bump-alert.yml and ontology-bump-issue.yml (#130) read both, the same way, in their one job.
 paths:
   .github/workflows/argos.yml:
     ignore:
       - 'property "workflow_sha" is not defined in object type'
   .github/workflows/ontology-pin-bump.yml:
+    ignore:
+      - 'property "workflow_sha" is not defined in object type'
+      - 'property "workflow_repository" is not defined in object type'
+  .github/workflows/ontology-bump-alert.yml:
+    ignore:
+      - 'property "workflow_sha" is not defined in object type'
+      - 'property "workflow_repository" is not defined in object type'
+  .github/workflows/ontology-bump-issue.yml:
     ignore:
       - 'property "workflow_sha" is not defined in object type'
       - 'property "workflow_repository" is not defined in object type'
