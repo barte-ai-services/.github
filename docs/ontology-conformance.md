@@ -8,14 +8,16 @@ Todo componente tem a pasta `.ontology/`, na raiz, com três arquivos.
 
 ### `version.yml`
 
-Fixa a imagem do `platform-ontology` por digest e o atraso aceito.
+Fixa a imagem do `platform-ontology` por digest e a janela de atraso aceita.
 
 ```yaml
 image: ghcr.io/barte-ai-services/platform-ontology:0.4.0@sha256:<64 hexadecimais>
-max_lag: 1   # versões minor atrás da última imagem publicada
+max_lag_hours: 24   # a janela: horas desde a release mais antiga que o componente ainda não adotou
 ```
 
-A imagem sem digest é recusada antes do login. Sem `max_lag`, o atraso aceito é 0.
+A imagem sem digest é recusada antes do login. Sem `max_lag_hours`, a janela é de 24 horas (`barte-ai-services/.github#139`).
+
+`max_lag`, o atraso em versões minor, está descontinuado: a ontologia publica várias versões por dia, e qualquer número de versões se esgota em horas numa rajada. Um `version.yml` só com `max_lag` continua funcionando como antes, contando versões. Com os dois, vence o de tempo: o `max_lag_hours` decide e o `max_lag` é ignorado. Troque o `max_lag` por `max_lag_hours` quando puder.
 
 ### `index.json`
 
@@ -64,7 +66,7 @@ surfaces:
 1. **frozen.** Uma linha adicionada que casa com `concept` é recusada. A mensagem diz o `instead` e o `why`.
 2. **derived.** Uma linha adicionada que casa com `concept` precisa de uma referência `x-ontology: <camada>.<objeto>` (ou `ontology: <camada>.<objeto>`) em até 5 linhas antes ou depois, no conteúdo novo do arquivo. O valor precisa estar em `objects` ou `connectors` do índice. Sem referência, ou com qualquer objeto que a versão fixada não tem, a linha é recusada e a mensagem diz o que faltou. Uma referência válida na janela não perdoa uma desconhecida ao lado dela, e a mensagem nomeia todas as desconhecidas.
 3. **índice.** O `index.json` do componente precisa ser igual ao índice gerado da imagem fixada.
-4. **atraso.** A versão fixada não pode estar mais de `max_lag` versões minor atrás da última tag semver da imagem, nem numa major diferente.
+4. **atraso.** A janela de tempo substitui o "N versões atrás". A release mais antiga posterior à versão fixada, na mesma major, não pode ter sido publicada há mais de `max_lag_hours` (24 por padrão). Várias releases dentro da janela, como numa rajada, passam. A versão fixada numa major diferente da última é recusada sempre. A recusa diz a versão fixada, a release mais antiga que falta, há quanto tempo ela saiu e a janela. A data é o `created` da config da imagem da release no `ghcr.io`, lido com o mesmo `github.token` de leitura de pacotes que o job já usa, sem segredo novo. Só um `version.yml` com `max_lag` e sem `max_lag_hours` ainda conta versões minor (descontinuado).
 5. **instalação.** Um repositório sem `.ontology/surfaces.yml` falha com a mensagem de como instalar.
 
 Num pull request, as regras 1 e 2 rodam sobre o `surfaces.yml` do commit base (`--surfaces-from-base`), e não sobre o do head. Assim o PR não afrouxa a superfície congelada na mesma mudança que a quebra. Só quando a base não tem `surfaces.yml` (o PR que instala o contrato) vale o do head. Nesse PR o resumo do job e a saída do comando avisam que é a instalação do contrato. Num push, vale o do head.
@@ -77,7 +79,7 @@ As regras 1 e 2 olham só as linhas que o PR adiciona (do merge base até o head
 2. Se `.ontology/surfaces.yml` não existe, escreve a mensagem de instalação e falha.
 3. Lê a imagem do `version.yml` e recusa a que não termina em `@sha256:<64 hexadecimais minúsculos>`, antes do login.
 4. Entra no `ghcr.io` com o `github.token` do job, entregue ao `docker login` por stdin, copia `/ontology` da imagem (removendo o container mesmo se a cópia falhar) e gera o índice.
-5. Roda `diff` (regras 1, 2 e 3) e `lag` (regra 4). Um não esconde o outro, e o job falha no fim.
+5. Roda `diff` (regras 1, 2 e 3) e `lag` (regra 4, que lê a data de uma única release, a mais antiga que falta). Um não esconde o outro, e o job falha no fim.
 6. Escreve no resumo do job cada recusa, com o arquivo, a linha, a superfície, o `instead` e o `why`.
 
 A imagem fica fixada em `ghcr.io/barte-ai-services/platform-ontology`, e o script recusa qualquer outro repositório, para o `version.yml` de um PR não apontar o token para outra imagem. Um erro do registro mostra o código HTTP (ou a classe da exceção) e nunca o corpo. O token do registro chega ao script pela variável `REGISTRY_TOKEN`, nunca por argumento, e só é enviado ao `ghcr.io`. Um erro do registro não leva o texto dele para o log.

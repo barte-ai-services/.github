@@ -2,14 +2,16 @@ name: ontology-conformance
 
 # Reusable: the check that a component builds from the platform-ontology (barte-ai-services/.github#79, plan #80).
 # The component keeps a `.ontology/` folder with three files: version.yml (the image of the platform-ontology, pinned by
-# digest, and the accepted lag), index.json (the index generated from that image) and surfaces.yml (the surfaces of the
+# digest, and the accepted lag window), index.json (the index generated from that image) and surfaces.yml (the surfaces of the
 # component that derive from the ontology). The job fails when:
 #   - the repository has no `.ontology/surfaces.yml` (the message says how to install it);
 #   - index.json differs from the index generated from the pinned image;
 #   - a line the pull request adds to a frozen surface matches its concept (the message says where to do it instead);
 #   - a line it adds to a derived surface has no `x-ontology: <layer>.<object>` within 5 lines, or names an object the
 #     index does not have;
-#   - the pinned version is more than `max_lag` minor versions behind the latest tag of the image, or on another major.
+#   - the oldest release the pinned version has not adopted came out more than `max_lag_hours` ago (24 by default; the
+#     image config `created` in ghcr.io, read with the same job token, #139), or the pin is on another major. A version.yml
+#     with only the deprecated `max_lag` still counts minor versions.
 # On a pull request the rules run on the surfaces.yml of the base sha, so a PR cannot loosen the frozen surface in the
 # same change that breaks it; only when the base has none (the PR that installs the contract) is the head's file used.
 # Each refusal goes to the job summary with file, line, surface, the `instead` and the `why`.

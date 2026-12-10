@@ -9,8 +9,9 @@ Stdlib only: ontology-conformance.yml runs this script, and the barte-forge hook
     ontology_conformance.py diff (--diff FILE | --base SHA --head SHA [--surfaces-from-base] | --case DIR)
                                  [--root DIR] [--dir .ontology] [--generated-index FILE] [--summary FILE]
                                                        the frozen and derived rules on the added lines, and the index
-    ontology_conformance.py lag --version-file F (--tags-file FILE | REGISTRY_TOKEN in the environment) [--summary FILE]
-                                                       the pinned version against the latest semver tag of the image
+    ontology_conformance.py lag --version-file F (--tags-file FILE [--dates-file FILE] | REGISTRY_TOKEN in the environment)
+                                [--summary FILE]       the pinned version against the releases of the image: refused when the oldest
+                                                       release it has not adopted came out more than `max_lag_hours` ago (#139)
 
 The contract is the `.ontology/` folder of the component: version.yml, index.json and surfaces.yml. The registry
 token travels in the environment (REGISTRY_TOKEN), never in argv, and only to ghcr.io.
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import difflib
 import fnmatch
 import json
@@ -32,8 +34,9 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -46,10 +49,21 @@ SEMVER_PATTERN = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 REFERENCE_PATTERN = re.compile(r"""(?:x-ontology|ontology)"?\s*:\s*"?([a-z0-9_-]+\.[a-z0-9_-]+)""")
 HUNK_PATTERN = re.compile(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 KEY_PATTERN = re.compile(r"""([\w./@-]+|'[^']*'|"[^"]*"):(?:\s+(.*))?""")
+DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
+FRACTION_PATTERN = re.compile(r"(\.\d{6})\d+")
 SHA_PATTERN = re.compile(r"[0-9a-f]{40,64}")
 INTEGER_PATTERN = re.compile(r"-?\d+")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 WINDOW = 5
+DEFAULT_LAG_HOURS = 24
+MANIFEST_ACCEPT = ", ".join(
+    (
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+    )
+)
 REGISTRY = "ghcr.io"
 REPOSITORY = "barte-ai-services/platform-ontology"
 INSTALL_MESSAGE = (
@@ -103,8 +117,11 @@ class Surface:
 
 @dataclass(frozen=True)
 class Pin:
+    """`max_lag_hours` is None only when the file has `max_lag` and no `max_lag_hours`: the count of versions of #80."""
+
     image: str
     max_lag: int
+    max_lag_hours: int | None = DEFAULT_LAG_HOURS
 
 
 @dataclass(frozen=True)
@@ -247,12 +264,27 @@ def parse_yaml(text: str) -> Any:  # reason: the document is any JSON-like value
 def read_version(text: str) -> Pin:
     data = parse_yaml(text)
     image = data.get("image") if isinstance(data, dict) else None
-    lag = data.get("max_lag", 0) if isinstance(data, dict) else 0
+    fields = data if isinstance(data, dict) else {}
+    lag = fields.get("max_lag", 0)
     if not isinstance(image, str) or not image:
         raise InputError("version.yml precisa de `image:`", image)
-    if isinstance(lag, bool) or not isinstance(lag, int) or lag < 0:
+    if not is_count(lag):
         raise InputError("`max_lag` do version.yml deve ser um inteiro maior ou igual a 0", lag)
-    return Pin(image, lag)
+    return Pin(image, lag, lag_window(fields))
+
+
+def is_count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def lag_window(fields: Json) -> int | None:
+    """#139: the time window wins over `max_lag` when both are present; `max_lag` alone keeps counting versions."""
+    if "max_lag_hours" not in fields:
+        return None if "max_lag" in fields else DEFAULT_LAG_HOURS
+    hours = fields["max_lag_hours"]
+    if not is_count(hours):
+        raise InputError("`max_lag_hours` do version.yml deve ser um inteiro maior ou igual a 0", hours)
+    return int(hours)
 
 
 def parse_image(image: str) -> ImageRef:
@@ -549,23 +581,63 @@ def latest_version(tags: Sequence[str]) -> tuple[int, int, int] | None:
     return max(versions) if versions else None
 
 
-def lag_problem(pinned: str, tags: Sequence[str], max_lag: int) -> str | None:
+def lag_versions(pinned: str, tags: Sequence[str]) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     latest = latest_version(tags)
     current = semver(pinned)
     if latest is None:
         raise InputError("a imagem não tem nenhuma tag semver publicada", len(tags))
     if current is None:
         raise InputError("a versão fixada não é semver", pinned)
+    return current, latest
+
+
+def major_problem(pinned: str, latest: tuple[int, int, int]) -> str:
     newest = ".".join(map(str, latest))
+    return f"a versão fixada {pinned} está numa major diferente da última publicada ({newest}). Suba a versão e o digest em .ontology/version.yml."
+
+
+def lag_problem(pinned: str, tags: Sequence[str], max_lag: int) -> str | None:
+    """The count of versions: what a version.yml with `max_lag` and no `max_lag_hours` still gets (#139/AC-2)."""
+    current, latest = lag_versions(pinned, tags)
     if current[0] != latest[0]:
-        return f"a versão fixada {pinned} está numa major diferente da última publicada ({newest}). Suba a versão e o digest em .ontology/version.yml."
+        return major_problem(pinned, latest)
     behind = latest[1] - current[1]
     if behind > max_lag:
         return (
-            f"a versão fixada {pinned} está {behind} versões minor atrás da última publicada ({newest}), "
+            f"a versão fixada {pinned} está {behind} versões minor atrás da última publicada ({'.'.join(map(str, latest))}), "
             f"e o máximo aceito (max_lag) é {max_lag}. Suba a versão e o digest em .ontology/version.yml."
         )
     return None
+
+
+def oldest_missing(current: tuple[int, int, int], tags: Sequence[str]) -> str | None:
+    """The tag of the oldest release newer than the pin. The semver order is the release order, so no date is read to sort."""
+    newer = {version: tag for tag in sorted(tags, reverse=True) if (version := semver(tag)) is not None and version > current}
+    return newer[min(newer)] if newer else None
+
+
+def format_age(age: timedelta) -> str:
+    minutes = int(age.total_seconds() // 60)
+    hours, rest = divmod(minutes, 60)
+    return " ".join(part for part in (f"{hours} h" if hours else "", f"{rest} min" if rest or not hours else "") if part)
+
+
+def time_lag_problem(pinned: str, tags: Sequence[str], window_hours: int, age_of: Callable[[str], timedelta]) -> str | None:
+    """The time since the oldest release the pin has not adopted (#139/AC-1); the date of that one tag is the only one read."""
+    current, latest = lag_versions(pinned, tags)
+    if current[0] != latest[0]:
+        return major_problem(pinned, latest)
+    oldest = oldest_missing(current, tags)
+    if oldest is None:
+        return None
+    age = age_of(oldest)
+    if age <= timedelta(hours=window_hours):
+        return None
+    return (
+        f"a versão fixada {pinned} está atrás da release {oldest}, a mais antiga que ela ainda não adotou, "
+        f"publicada há {format_age(age)}, e a janela aceita (max_lag_hours) é {window_hours} h. "
+        "Suba a versão e o digest em .ontology/version.yml."
+    )
 
 
 def next_link(link: str) -> str | None:
@@ -580,14 +652,31 @@ def authorized(url: str, credential: str) -> urllib.request.Request:
     return request
 
 
+@contextlib.contextmanager
+def registry_errors(ref: ImageRef, what: str) -> Iterator[None]:
+    """A failure of the registry says the HTTP code or the exception class, never the body or the text."""
+    try:
+        yield
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        cause = error.code if isinstance(error, urllib.error.HTTPError) else type(error).__name__
+        raise InputError(what, f"{ref.repository} ({cause})") from None
+
+
 # reason: the opener is urllib's `urlopen` or a test fake; both are called with a Request and return a context manager (#80)
-def fetch_tags(ref: ImageRef, token: str, user: str, opener: Callable[[Any], Any]) -> list[str]:
-    """The tags of the image in ghcr.io: the job token is exchanged for a bearer token, by Basic auth, never in a URL."""
+def registry_bearer(ref: ImageRef, token: str, user: str, opener: Callable[[Any], Any]) -> str:
+    """The job token exchanged, by Basic auth and never in a URL, for the bearer token that pulls the image (#80)."""
     scope = urllib.parse.quote(f"repository:{ref.repository}:pull", safe=":/")
     basic = base64.b64encode(f"{user}:{token}".encode()).decode()
-    try:
+    with registry_errors(ref, "não consegui entrar no ghcr.io"):
         with opener(authorized(f"https://{REGISTRY}/token?service={REGISTRY}&scope={scope}", f"Basic {basic}")) as response:
-            bearer = json.loads(response.read())["token"]
+            return str(json.loads(response.read())["token"])
+
+
+# reason: same seam as `registry_bearer`'s opener (#80)
+def fetch_tags(ref: ImageRef, token: str, user: str, opener: Callable[[Any], Any]) -> list[str]:
+    """The tags of the image in ghcr.io."""
+    with registry_errors(ref, "não consegui listar as tags da imagem no ghcr.io"):
+        bearer = registry_bearer(ref, token, user, opener)
         tags: list[str] = []
         url: str | None = f"https://{REGISTRY}/v2/{ref.repository}/tags/list?n=1000"
         for _ in range(20):
@@ -597,9 +686,57 @@ def fetch_tags(ref: ImageRef, token: str, user: str, opener: Callable[[Any], Any
                 tags += json.loads(response.read()).get("tags") or []
                 url = next_link(response.headers.get("Link", ""))
         return tags
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-        cause = error.code if isinstance(error, urllib.error.HTTPError) else type(error).__name__
-        raise InputError("não consegui listar as tags da imagem no ghcr.io", f"{ref.repository} ({cause})") from None
+
+
+# reason: same seam as `registry_bearer`'s opener (#139)
+def registry_json(url: str, bearer: str, opener: Callable[[Any], Any]) -> Json:
+    request = authorized(url, f"Bearer {bearer}")
+    request.add_header("Accept", MANIFEST_ACCEPT)
+    with opener(request) as response:
+        document = json.loads(response.read())
+    if not isinstance(document, dict):
+        raise TypeError("not an object")
+    return document
+
+
+def checked_digest(value: object) -> str:
+    if not isinstance(value, str) or DIGEST_PATTERN.fullmatch(value) is None:
+        raise ValueError("not a sha256 digest")
+    return value
+
+
+# reason: same seam as `registry_bearer`'s opener (#139)
+def fetch_created(ref: ImageRef, tag: str, bearer: str, opener: Callable[[Any], Any]) -> datetime:
+    """The date a release came out: the `created` of the config of its image in ghcr.io.
+
+    (#139/AC-3) It is the source the check already trusts: the same registry, the same job token read-only for packages,
+    the same image it pins by digest, so no secret is added. The GitHub release `published_at` would need a read token on
+    the platform-ontology repository, which the caller's job token does not have. The tag is a semver, so it is safe in
+    the URL; the digests that come from the registry are checked before they are.
+    """
+    base = f"https://{REGISTRY}/v2/{ref.repository}"
+    with registry_errors(ref, f"não consegui ler a data de publicação da release {tag} no ghcr.io"):
+        manifest = registry_json(f"{base}/manifests/{tag}", bearer, opener)
+        if "manifests" in manifest:
+            manifest = registry_json(f"{base}/manifests/{checked_digest(manifest['manifests'][0]['digest'])}", bearer, opener)
+        config = registry_json(f"{base}/blobs/{checked_digest(manifest['config']['digest'])}", bearer, opener)
+        created = config["created"]
+    return parse_created(created, tag)
+
+
+def zulu(text: str) -> str:
+    """`Z` for UTC, which `fromisoformat` reads only from Python 3.11 on."""
+    return text[:-1] + "+00:00" if text.endswith("Z") else text
+
+
+def parse_created(value: object, tag: str) -> datetime:
+    try:
+        stamp = datetime.fromisoformat(zulu(FRACTION_PATTERN.sub(r"\1", value))) if isinstance(value, str) else None
+    except ValueError:
+        stamp = None
+    if stamp is None:
+        raise InputError(f"a imagem da release {tag} não tem uma data `created` válida", tag)
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
 
 
 # reason: same seam as `fetch_tags`'s opener (#80)
@@ -729,19 +866,37 @@ def command_diff(args: argparse.Namespace) -> int:
     return report(title, refusals, "Nenhuma recusa: as linhas adicionadas respeitam as superfícies da ontologia.", args.summary)
 
 
+def lag_sources(args: argparse.Namespace, ref: ImageRef) -> tuple[list[str], Callable[[str], datetime]]:
+    """The tags and the date of a tag: from the injected files in a test, from ghcr.io with the job token otherwise."""
+    if args.tags_file is not None:
+        dates = parse_json(read_text(args.dates_file), "as datas das releases") if args.dates_file else {}
+        return parse_json(read_text(args.tags_file), "a lista de tags"), lambda tag: injected_date(dates, tag)
+    token = os.environ.get("REGISTRY_TOKEN", "")
+    if not token:
+        raise InputError("a variável REGISTRY_TOKEN não está definida", "")
+    user = os.environ.get("GITHUB_ACTOR", "github-actions")
+    tags = fetch_tags(ref, token, user, registry_opener)
+    return tags, lambda tag: fetch_created(ref, tag, registry_bearer(ref, token, user, registry_opener), registry_opener)
+
+
+def injected_date(dates: Json, tag: str) -> datetime:
+    if tag not in dates:
+        raise InputError(f"falta a data da release {tag}", tag)
+    return parse_created(dates[tag], tag)
+
+
 def command_lag(args: argparse.Namespace) -> int:
     pin = read_version(read_text(args.version_file))
     ref = parse_image(pin.image)
-    if args.tags_file is not None:
-        tags = parse_json(read_text(args.tags_file), "a lista de tags")
+    tags, created_of = lag_sources(args, ref)
+    if pin.max_lag_hours is None:
+        problem = lag_problem(ref.tag, tags, pin.max_lag)
+        accepted = f"max_lag {pin.max_lag}"
     else:
-        token = os.environ.get("REGISTRY_TOKEN", "")
-        if not token:
-            raise InputError("a variável REGISTRY_TOKEN não está definida", "")
-        tags = fetch_tags(ref, token, os.environ.get("GITHUB_ACTOR", "github-actions"), registry_opener)
-    problem = lag_problem(ref.tag, tags, pin.max_lag)
+        problem = time_lag_problem(ref.tag, tags, pin.max_lag_hours, lambda tag: datetime.now(timezone.utc) - created_of(tag))
+        accepted = f"janela de {pin.max_lag_hours} h, max_lag_hours"
     if problem is None:
-        append_summary(args.summary, f"### Atraso da versão fixada\n\nA versão {ref.tag} está dentro do atraso aceito (max_lag {pin.max_lag}).")
+        append_summary(args.summary, f"### Atraso da versão fixada\n\nA versão {ref.tag} está dentro do atraso aceito ({accepted}).")
         return 0
     refusal = Refusal(".ontology/version.yml", 0, "lag", "subir a versão e o digest", problem, problem)
     return report("Atraso da versão fixada", [refusal], "", args.summary)
@@ -770,6 +925,7 @@ def parser() -> argparse.ArgumentParser:
     lag = commands.add_parser("lag")
     lag.add_argument("--version-file", type=Path, required=True)
     lag.add_argument("--tags-file", type=Path)
+    lag.add_argument("--dates-file", type=Path)
     lag.add_argument("--summary", type=Path)
     return root
 
