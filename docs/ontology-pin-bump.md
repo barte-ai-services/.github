@@ -9,7 +9,7 @@ Um workflow reutilizável que abre sozinho o PR que sobe o pin do `platform-onto
 3. Se o pin está atrás, troca a referência antiga inteira (`platform-ontology:<v>@sha256:<d>`) pela nova e depois o digest antigo que sobrar pelo novo, em todo arquivo rastreado pelo git, menos o `index.json` do contrato e os globs de `exclude`. Arquivo binário é ignorado. Na mesma passada, a **versão antiga sem digest** vira a nova, onde um nome da ontologia a carrega (veja a seção da wheel abaixo).
 4. Copia `/ontology` e `/wheels` da imagem nova e gera o `index.json` de novo com `ontology_conformance.py index`, igual ao que o check de conformidade espera.
 5. Troca a wheel que o chamador carrega e regenera o `uv.lock` que aponta para ela, quando houver (seção da wheel abaixo). Sem wheel e sem lock, este passo não muda nada.
-6. Faz o commit na branch fixa `ci/ontology-pin-bump`, com push forçado, e abre o PR contra a branch padrão. Se já há um PR de bump aberto, atualiza título e corpo dele. Há um único PR de bump por repositório.
+6. Publica o commit na branch fixa `ci/ontology-pin-bump` pela API do GitHub, com o token do app, e abre o PR contra a branch padrão. Se já há um PR de bump aberto, atualiza título e corpo dele. Há um único PR de bump por repositório.
 
 São **dois jobs**, para que o código do chamador e a chave do app nunca dividam um runner (`#126`):
 
@@ -26,11 +26,13 @@ O título é `ci: bump platform-ontology to <versão>`. O corpo diz a versão e 
 
 O commit e o PR saem do app `argos-by-ahrena`, que já está instalado em toda a org com `contents: write` e `pull-requests: write`. O id vem da variable de org `ARGOS_APP_ID`, e o caller passa a chave em `secrets.ARGOS_APP_PRIVATE_KEY`. O motivo é que o PR aberto com o `GITHUB_TOKEN` não dispara o CI nem o Argos do componente, e o aberto por um app dispara. Nenhum app, permissão, secret ou ruleset da org muda.
 
-O `github.token` do job `rewrite` fica só com `contents: read` e `packages: read`: ele entra no `ghcr.io` por stdin e lê a imagem pelo ambiente. O do `open-pr` fica só com `contents: read`. O token do app é gerado só para o repositório do caller, no `open-pr`, e entra em um único passo, o do push e da API do PR, pelo ambiente. Nenhum dos dois vai por argumento.
+O `github.token` do job `rewrite` fica só com `contents: read` e `packages: read`: ele entra no `ghcr.io` por stdin e lê a imagem pelo ambiente. O do `open-pr` fica só com `contents: read`. O token do app é gerado só para o repositório do caller, no `open-pr`, e entra em um único passo, o da publicação do commit e da API do PR, pelo ambiente. Nenhum dos dois vai por argumento.
+
+O commit nasce pela API (blobs, árvore, commit e ref), e não por `git commit` e `git push`, para que o GitHub o assine: ele sai `Verified`, com o autor `argos-by-ahrena[bot]`, e o check de consumidor que exige commit assinado (o do backstage) o aceita. O pedido não leva autor, committer nem assinatura, porque o GitHub só assina o commit do app quando ele mesmo preenche a identidade. Se a resposta não vier com `verification.verified: true`, o bump falha e a branch não se move: nunca publica commit sem assinatura.
 
 ## A restrição de `.github/workflows/`
 
-O app não tem a permissão `workflows`, então o push dele não pode alterar arquivo de `.github/workflows/`. Se o digest antigo aparece em um arquivo dessa pasta, o bump falha antes de mexer em qualquer coisa e a mensagem diz o arquivo. A saída é fazer o workflow ler a imagem do `version.yml`, ou listar o arquivo em `exclude`.
+O app não tem a permissão `workflows`, então a publicação dele não pode alterar arquivo de `.github/workflows/`. Se o digest antigo aparece em um arquivo dessa pasta, o bump falha antes de mexer em qualquer coisa e a mensagem diz o arquivo. A saída é fazer o workflow ler a imagem do `version.yml`, ou listar o arquivo em `exclude`.
 
 ## A wheel, o lock e a versão sem digest (`#129`)
 
@@ -79,7 +81,7 @@ O `/wheels` é copiado em todo bump (a troca da wheel também o usa), e o script
 - Arquivo **novo** que o script cria e **não** adiciona ao índice (`git add`) **não** entra (continua sem rastreio). Arquivo novo que ele adiciona com `git add` **é recusado**: o `open-pr` só aceita mudança em arquivo rastreado no commit que ele mesmo baixou, o `index.json` do contrato, ou a wheel que troca a antiga (seção acima), e o erro nomeia o arquivo. Para um arquivo entrar, ele já existe no repositório, mesmo que vazio.
 - Symlink e submódulo são recusados, no patch, pela mesma razão.
 - O script **não deve commitar nem trocar de branch**: o patch é feito contra o commit do run, o `rewrite` falha quando o `HEAD` saiu dele, e o `open-pr` exige o `HEAD` na ponta da branch padrão e recusa o bump quando ele não está lá.
-- Alterar arquivo de `.github/workflows/` faz o job falhar, nomeando o arquivo (no `rewrite` e de novo no `open-pr`), pela mesma razão da seção acima: o app não tem a permissão `workflows` e o push dele seria rejeitado.
+- Alterar arquivo de `.github/workflows/` faz o job falhar, nomeando o arquivo (no `rewrite` e de novo no `open-pr`), pela mesma razão da seção acima: o app não tem a permissão `workflows` e a publicação dele seria rejeitada.
 - Saída diferente de zero falha o job e nenhum PR é aberto.
 
 **O modelo de confiança.** O script é código do chamador, na branch padrão, já confiável para o repositório. Mesmo assim ele não roda onde está a chave do app: o job `rewrite` não referencia secret nenhum, e a chave só existe no `open-pr`, que nunca roda código do chamador. Num runner hospedado o usuário do passo tem `sudo` sem senha, então qualquer coisa que o script faça (um processo em segundo plano, uma escrita em `GITHUB_ENV`, um `git` trocado no `PATH`) vale só dentro do `rewrite`, com o `github.token` somente leitura que ele tem.
@@ -148,7 +150,7 @@ O workflow **não liga o auto-merge** do PR que abre, e isso é de propósito. O
 2. O Argos de CI publica o comentário `<!-- ahrena-review -->`, do `argos-by-ahrena[bot]`, com o veredito, `**0** bloqueantes` e `<sub>commit <sha> · ...`. O `argos-verdict.jq` aceita como approve o veredito `approve` com 0 bloqueantes sobre o head atual: a regra não olha o autor nem a branch, só o comentário do app sobre o head. Quando o CI do PR está vermelho o Argos não aprova (o PR do Tessera, `tessera#600`, ficou em `request_changes` com 7 bloqueantes), então o herald espera.
 3. O herald liga o auto-merge com `--match-head-commit`, e o ruleset do repositório faz o resto: o PR entra quando os checks que ele exige passam.
 
-A seleção está provada por casos reais, em `.github/scripts/argos-verdict-cases/bump-pr-*.json` (os comentários do `guild#393`, aprovado, e do `tessera#600`, `request_changes`), rodados por `test-argos-verdict.sh` e por `ontology_bump_alert_test.py` (`#130/AC-1`). Um comentário do alerta (marcador `<!-- ontology-bump-alert ... -->`, do mesmo app) e a label `ontology-bump:red` não tiram o approve, e o comentário do alerta sozinho não é um approve. Um commit novo depois do approve o invalida, como em qualquer PR: o bump que o workflow atualiza por push forçado espera o Argos de novo.
+A seleção está provada por casos reais, em `.github/scripts/argos-verdict-cases/bump-pr-*.json` (os comentários do `guild#393`, aprovado, e do `tessera#600`, `request_changes`), rodados por `test-argos-verdict.sh` e por `ontology_bump_alert_test.py` (`#130/AC-1`). Um comentário do alerta (marcador `<!-- ontology-bump-alert ... -->`, do mesmo app) e a label `ontology-bump:red` não tiram o approve, e o comentário do alerta sozinho não é um approve. Um commit novo depois do approve o invalida, como em qualquer PR: o bump que o workflow atualiza ao mover a branch espera o Argos de novo.
 
 Se um repositório optar pelo gate de landing da `#131`, o PR de bump segue o gate dele: o herald não decide por cima de um gate que o repositório escolheu.
 
@@ -252,14 +254,14 @@ Sem o item 4 o PR recebe a label e o comentário, mas a issue não é aberta.
 
 **E se a versão fixada for igual à última, mas o digest mudou?** O bump não age. A comparação é por versão, e uma tag publicada não deve mudar de digest.
 
-**O que acontece se o PR de bump ficar parado e sair uma versão nova?** O workflow força o push na mesma branch e atualiza o mesmo PR para a versão nova.
+**O que acontece se o PR de bump ficar parado e sair uma versão nova?** O workflow move a mesma branch para um commit novo, sobre a base, e atualiza o mesmo PR para a versão nova.
 
 **Por que o `index.json` fica de fora da troca de texto?** Porque ele é gerado da imagem. O workflow o regenera, e o check de conformidade o compara byte a byte.
 
 **O PR fechado de propósito volta?** Volta. Na próxima rodada o bump abre outro, enquanto o pin estiver atrás. Para parar, suba o pin ou desligue a agenda do caller.
 
-**O que o bump faz quando nada mudou desde a última rodada?** Não faz push: ele compara a árvore nova com a da branch `ci/ontology-pin-bump` e, se for igual, só atualiza o PR. Assim as aprovações e o CI do PR não se perdem a cada hora.
+**O que o bump faz quando nada mudou desde a última rodada?** Não publica nada: ele compara a árvore nova com a da branch `ci/ontology-pin-bump` e, se for igual, só atualiza o PR. Assim as aprovações e o CI do PR não se perdem a cada hora.
 
-**E se uma pessoa empurrar um commit na branch do bump?** O bump recusa e não sobrescreve. O push usa `--force-with-lease`, e só vale quando a ponta da branch é um commit do app.
+**E se uma pessoa empurrar um commit na branch do bump?** O bump recusa e não sobrescreve. A branch só é movida quando a ponta é um commit do app, e a ponta lida é a única que ele sobrescreve: ele a lê de novo logo antes de mover a ref e recusa se mudou. Resta uma janela de milissegundos entre essa leitura e a atualização, porque a API REST não tem compare-and-swap.
 
-**E se eu rodar o workflow à mão em outra branch?** Ele recusa antes do push: o bump parte da ponta da branch padrão.
+**E se eu rodar o workflow à mão em outra branch?** Ele recusa antes de publicar: o bump parte da ponta da branch padrão.

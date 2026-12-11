@@ -7,8 +7,9 @@ Stdlib only: ontology-pin-bump.yml runs this script, and ontology_conformance.py
                                        the latest published version of the image against the pin: equal, nothing changes;
                                        behind, the pin is rewritten in every tracked file (REGISTRY_TOKEN in the environment)
     ontology_pin_bump.py open-pr --root DIR --repository OWNER/NAME [--path .ontology]
-                                       commits the working tree as the app, force-pushes the fixed branch and opens or
-                                       updates the one pull request (GH_TOKEN and APP_SLUG in the environment)
+                                       publishes the working tree as one commit through the GitHub API, as the app (the forge
+                                       signs it), moves the fixed branch to it and opens or updates the one pull request
+                                       (GH_TOKEN and APP_SLUG in the environment)
     ontology_pin_bump.py swap-wheels --root DIR --old-version V --version V --wheels-dir DIR [--path .ontology] [--exclude GLOBS]
                                        [--github-output FILE]
                                        #129: the tracked wheel of the old version is replaced by the image's, the hash that
@@ -26,8 +27,8 @@ Stdlib only: ontology-pin-bump.yml runs this script, and ontology_conformance.py
                                        to a fresh checkout only if every path is a tracked file of that commit (or the index.json),
                                        none under .github/workflows/, no link, else exit 1
 
-The registry token and the app token travel in the environment, never in argv. The app token reaches git through
-GIT_CONFIG_* variables and goes only to the forge.
+The registry token and the app token travel in the environment, never in argv. The app token goes only to the GitHub API:
+git here does local work (index, diff, write-tree), never a fetch, a commit or a push (barte-ai-services/.github#148).
 
 Exit codes: 0 done (or up to date), 1 a refusal (a workflow file would change), 2 usage or a bad input.
 """
@@ -77,6 +78,14 @@ API = "https://api.github.com"
 
 class GitFailure(oc.InputError):
     """A git command that exited non-zero."""
+
+
+class ApiError(oc.InputError):
+    """The forge answered a call with a failure; `status` is the HTTP status, or 0 when there was no answer."""
+
+    def __init__(self, kind: str, value: object, status: int) -> None:
+        super().__init__(kind, value)
+        self.status = status
 
 
 class Refusal(Exception):
@@ -436,15 +445,16 @@ def api_call(opener: Opener, method: str, url: str, token: str, payload: Json | 
             raw = response.read()
         return json.loads(raw) if raw else None
     except (OSError, ValueError) as error:
-        cause = error.code if isinstance(error, urllib.error.HTTPError) else type(error).__name__
-        raise oc.InputError("a chamada à API do GitHub falhou", f"{method} {urllib.parse.urlsplit(url).path} ({cause})") from None
+        status = error.code if isinstance(error, urllib.error.HTTPError) else 0
+        cause = status or type(error).__name__
+        raise ApiError("a chamada à API do GitHub falhou", f"{method} {urllib.parse.urlsplit(url).path} ({cause})", status) from None
 
 
 GitRunner = Callable[[list[str], Path, dict[str, str]], str]
 
 
 def default_git(args: list[str], cwd: Path, env: dict[str, str]) -> str:
-    # core.hooksPath: a hook planted in the checkout (by the caller's script, #126) must not run in the commit or the push
+    # core.hooksPath: a hook planted in the checkout (by the caller's script, #126) must not run in the staging
     result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True)
     if result.returncode != 0:
         # git's stderr names the remote and the refs, never the token (it travels in the environment)
@@ -452,15 +462,144 @@ def default_git(args: list[str], cwd: Path, env: dict[str, str]) -> str:
     return result.stdout
 
 
-def push_env(token: str) -> dict[str, str]:
-    """The token for the forge's https remote, by git's config environment: not in argv, not in .git/config."""
-    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-    return {
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
-        "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
-        "GIT_TERMINAL_PROMPT": "0",
-    }
+@dataclass(frozen=True)
+class Forge:
+    """The repository on the GitHub API, called with the app token (it never reaches git or argv)."""
+
+    opener: Opener
+    token: str
+    repository: str
+    api: str = API
+
+    def call(self, method: str, path: str, payload: Json | None = None) -> Any:  # reason: JSON from the forge (#91)
+        return api_call(self.opener, method, f"{self.api}/repos/{self.repository}{path}", self.token, payload)
+
+    def branch_sha(self, name: str) -> str | None:
+        """The commit a branch points to, or None when it does not exist."""
+        try:
+            return str(self.call("GET", f"/git/ref/heads/{name}")["object"]["sha"])
+        except ApiError as error:
+            if error.status == 404:
+                return None
+            raise
+
+
+@dataclass(frozen=True)
+class Tip:
+    """The commit the bump branch points to on the forge, and the tree it holds."""
+
+    sha: str
+    tree: str
+
+
+def read_bump_tip(forge: Forge, email: str) -> Tip | None:
+    """#148/AC-3: the lease. The branch is the app's to overwrite only while its commit is the app's (None: no branch yet).
+
+    The app's identity is the email GitHub gives a commit made with its token; the commits the previous version left
+    (a local commit under the same email) carry the same one, so those branches stay updatable.
+    """
+    sha = forge.branch_sha(BRANCH)
+    if sha is None:
+        return None
+    commit = forge.call("GET", f"/git/commits/{sha}")
+    if commit["author"]["email"] != email:
+        raise oc.InputError("a branch do bump tem um commit que não é do app, e o bump não o sobrescreve", BRANCH)
+    return Tip(sha, commit["tree"]["sha"])
+
+
+@dataclass(frozen=True)
+class Change:
+    """One path the index changes against HEAD: `mode` is the new one (the old one for a deletion), `sha` the new blob."""
+
+    status: str
+    mode: str
+    sha: str
+    path: str
+
+
+def staged_changes(root: Path, git: GitRunner) -> list[Change]:
+    raw = git(["diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "HEAD"], root, {}).split("\0")
+    changes = []
+    for meta, path in zip(raw[0::2], raw[1::2], strict=False):
+        old_mode, new_mode, _, new_sha, status = meta.removeprefix(":").split()
+        changes.append(Change(status, old_mode if status == "D" else new_mode, new_sha, path))
+    return changes
+
+
+def tree_entry(forge: Forge, root: Path, change: Change) -> Json:
+    """#148/AC-4: one entry of the new tree. A file goes up whole, as a base64 blob (a wheel is binary); a deletion has no sha."""
+    kind = "commit" if change.mode == "160000" else "blob"  # a submodule is a link to a commit, with nothing to upload
+    entry: Json = {"path": change.path, "mode": change.mode, "type": kind, "sha": None}
+    if change.status == "D":
+        return entry
+    if kind == "commit":
+        return {**entry, "sha": change.sha}
+    content = base64.b64encode(git_bytes(["cat-file", "blob", change.sha], root)).decode()
+    return {**entry, "sha": forge.call("POST", "/git/blobs", {"content": content, "encoding": "base64"})["sha"]}
+
+
+def create_commit(forge: Forge, root: Path, git: GitRunner, message: str) -> str:
+    """#148/AC-1 and AC-3: a tree on the base's tree, and one commit on the base (HEAD, the tip of the default branch).
+
+    The request names no author, committer or signature: GitHub signs a commit made with an app token only when it fills
+    the identity itself. The answer is read, and an unverified commit is refused before the branch can point to it.
+    """
+    entries = [tree_entry(forge, root, change) for change in staged_changes(root, git)]
+    base = git(["rev-parse", "HEAD"], root, {}).strip()
+    base_tree = git(["rev-parse", "HEAD^{tree}"], root, {}).strip()
+    tree = forge.call("POST", "/git/trees", {"base_tree": base_tree, "tree": entries})["sha"]
+    commit = forge.call("POST", "/git/commits", {"message": message, "tree": tree, "parents": [base]})
+    verification = commit.get("verification") or {}
+    if verification.get("verified") is not True:
+        raise oc.InputError("o GitHub não assinou o commit do bump, e o bump não publica commit sem assinatura", verification.get("reason", ""))
+    return str(commit["sha"])
+
+
+def move_branch(forge: Forge, sha: str, lease: Tip | None) -> None:
+    """#148/AC-3: create the branch, or force it from the tip the lease read to `sha`, never over another.
+
+    The REST update has no compare-and-swap, so the tip is read again right before the PATCH and a moved tip is
+    refused. A push that lands in the few milliseconds between that read and the PATCH is still overwritten: that
+    residual window is the price of the REST path (`git push --force-with-lease` checked and updated in one step).
+    Creating the ref is exact: the forge answers 422 for one that exists.
+    """
+    ref = f"refs/heads/{BRANCH}"
+    if lease is None:
+        try:
+            forge.call("POST", "/git/refs", {"ref": ref, "sha": sha})
+        except ApiError as error:
+            if error.status == 422:
+                raise oc.InputError("a branch do bump apareceu enquanto o commit era criado, e o bump não a sobrescreve", BRANCH) from None
+            raise
+        return
+    if forge.branch_sha(BRANCH) != lease.sha:
+        raise oc.InputError("a branch do bump mudou depois da leitura, e o bump não sobrescreve o que não leu", BRANCH)
+    forge.call("PATCH", f"/git/{ref}", {"sha": sha, "force": True})
+
+
+def stage_bump(root: Path, contract: str, git: GitRunner) -> list[str]:
+    """The index of the bump: tracked changes, the contract's index.json and the wheel replacements. Returns the files."""
+    clean: dict[str, str] = {}
+    git(["add", "-u", "--", "."], root, clean)
+    git(["add", "--", f"{contract.strip('/')}/index.json"], root, clean)
+    stage_wheel_replacements(root, contract, git)
+    files = sorted(line for line in git(["diff", "--cached", "--name-only"], root, clean).splitlines() if line)
+    if not files:
+        raise oc.InputError("não há nada para commitar", "")
+    refuse_workflow_changes(files)
+    return files
+
+
+def upsert_pull_request(forge: Forge, base: str, payload: Json) -> Json:
+    owner = forge.repository.split("/", 1)[0]
+    head = urllib.parse.quote(f"{owner}:{BRANCH}", safe=":")
+    open_prs = forge.call("GET", f"/pulls?state=open&head={head}")
+    pr: Json
+    if open_prs:
+        pr = forge.call("PATCH", f"/pulls/{open_prs[0]['number']}", payload)
+    else:
+        pr = forge.call("POST", "/pulls", {**payload, "head": BRANCH, "base": base})
+    return pr
 
 
 def open_pull_request(
@@ -473,50 +612,24 @@ def open_pull_request(
     git: GitRunner = default_git,
     api: str = API,
 ) -> Json:
-    """#91/AC-2 and AC-4: commit as the app, force-push the fixed branch, then create the PR or update the open one."""
+    """#91/AC-2 and AC-4, #148: publish the commit through the API (the forge signs it), then create the PR or update the open one."""
+    forge = Forge(opener, token, repository, api)
     clean: dict[str, str] = {}
     old_text = git(["show", f"HEAD:{contract.strip('/')}/version.yml"], root, clean)
     old = oc.parse_image(oc.read_version(old_text).image)
     new = oc.parse_image(oc.read_version(oc.read_text(root / contract / "version.yml")).image)
-    git(["add", "-u", "--", "."], root, clean)
-    git(["add", "--", f"{contract.strip('/')}/index.json"], root, clean)
-    stage_wheel_replacements(root, contract, git)
-    files = sorted(line for line in git(["diff", "--cached", "--name-only"], root, clean).splitlines() if line)
-    if not files:
-        raise oc.InputError("não há nada para commitar", "")
-    refuse_workflow_changes(files)
+    files = stage_bump(root, contract, git)
     user = api_call(opener, "GET", f"{api}/users/{urllib.parse.quote(slug + '[bot]')}", token)
     email = f"{user['id']}+{slug}[bot]@users.noreply.github.com"
-    identity = ["-c", f"user.name={slug}[bot]", "-c", f"user.email={email}"]
-    authed = push_env(token)
     base = api_call(opener, "GET", f"{api}/repos/{repository}", token)["default_branch"]
-    # the bump is built on the tip of the default branch: a manual run on another branch must not push that history
-    git(["fetch", "origin", f"refs/heads/{base}"], root, authed)
-    if git(["rev-parse", "FETCH_HEAD"], root, clean).strip() != git(["rev-parse", "HEAD"], root, clean).strip():
+    # the bump is built on the tip of the default branch: a manual run on another branch must not publish that history
+    if forge.branch_sha(base) != git(["rev-parse", "HEAD"], root, clean).strip():
         raise oc.InputError("o bump parte da ponta da branch padrão, e o checkout não está nela", base)
-    tree = git(["write-tree"], root, clean).strip()
-    lease = ""  # the branch must not exist yet
-    try:
-        git(["fetch", "origin", f"refs/heads/{BRANCH}"], root, authed)
-        remote = git(["rev-parse", "FETCH_HEAD"], root, clean).strip()
-        if git(["log", "-1", "--format=%ae", remote], root, clean).strip() != email:
-            raise oc.InputError("a branch do bump tem um commit que não é do app, e o bump não o sobrescreve", BRANCH)
-        lease = remote
-        unchanged = git(["rev-parse", f"{remote}^{{tree}}"], root, clean).strip() == tree
-    except GitFailure:  # the branch is not on the remote yet; a real failure then fails the push below
-        unchanged = False
-    if not unchanged:
+    tip = read_bump_tip(forge, email)
+    if tip is None or tip.tree != git(["write-tree"], root, clean).strip():  # an equal tree: nothing to publish
         message = f"{title_for(new.tag)}\n\nRefs {ISSUE}\n\nCo-Authored-By: {slug}[bot] <{email}>\n"
-        git(["checkout", "-B", BRANCH], root, clean)
-        git([*identity, "commit", "-m", message], root, clean)
-        git(["push", f"--force-with-lease=refs/heads/{BRANCH}:{lease}", "origin", f"HEAD:refs/heads/{BRANCH}"], root, authed)
-    owner = repository.split("/", 1)[0]
-    head = urllib.parse.quote(f"{owner}:{BRANCH}", safe=":")
-    open_prs = api_call(opener, "GET", f"{api}/repos/{repository}/pulls?state=open&head={head}", token)
-    payload = {"title": title_for(new.tag), "body": body_for(old, new, files)}
-    if open_prs:
-        return api_call(opener, "PATCH", f"{api}/repos/{repository}/pulls/{open_prs[0]['number']}", token, payload)
-    return api_call(opener, "POST", f"{api}/repos/{repository}/pulls", token, {**payload, "head": BRANCH, "base": base})
+        move_branch(forge, create_commit(forge, root, git, message), tip)
+    return upsert_pull_request(forge, base, {"title": title_for(new.tag), "body": body_for(old, new, files)})
 
 
 # --- the commands -------------------------------------------------------------------------------------------------

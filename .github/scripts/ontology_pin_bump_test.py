@@ -22,9 +22,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 import zipfile
 from collections.abc import Callable, Iterator
+from email.message import Message
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
@@ -113,12 +115,115 @@ class FakeRegistry:
         raise AssertionError(url)
 
 
-class FakeForge:
-    """api.github.com: the bot user, the open PRs, the repository and the PR writes."""
+BOT_EMAIL = "4242+argos-by-ahrena[bot]@users.noreply.github.com"
+REPO_API = "https://api.github.com/repos/o/r"
+BRANCH_REF = "refs/heads/ci/ontology-pin-bump"
+FIXED_DATE = "2026-01-01T00:00:00Z"
+IDENTITY_FIELDS = {"author", "committer", "signature"}
+# reason: the JSON the fake forge answers, untyped by design (#148)
+Json = dict[str, Any]
+# reason: a request payload the fake forge records: JSON, or None for a GET (#148)
+Body = Any
 
-    def __init__(self, open_prs: list[dict[str, Any]] | None = None) -> None:
+
+def http_error(url: str, code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(url, code, "forge answer", Message(), None)
+
+
+class FakeGitData:
+    """The git data API of the fake forge, backed by the bare `origin` of the test (`attach`).
+
+    Blobs, trees and commits are real objects: a tree id is the content hash a real forge would give, and the bytes of a
+    blob come back as they went in. Like the forge, it fills the identity of a commit made with an app token and signs
+    it, and it signs nothing when the request names an author, a committer or a signature of its own. `signed=False`
+    is a forge that does not sign.
+    """
+
+    def __init__(self, signed: bool) -> None:
+        self.signed = signed
+        self.remote: Path | None = None
+        self.verified: dict[str, bool] = {}
+        # runs right after a commit is created: the moment a concurrent push can land between the lease read and the ref update
+        self.after_commit: Callable[[], None] | None = None
+
+    def attach(self, remote: Path) -> None:
+        self.remote = remote
+
+    def run_git(self, *args: str, env: dict[str, str] | None = None, data: bytes | None = None) -> str:
+        assert self.remote is not None, "the forge needs the bare origin of the test: attach() it"
+        result = subprocess.run(["git", "-C", str(self.remote), *args], input=data, capture_output=True, env={**os.environ, **(env or {})})
+        assert result.returncode == 0, result.stderr.decode()
+        return result.stdout.decode().strip()
+
+    def ref(self, name: str) -> str | None:
+        assert self.remote is not None
+        done = subprocess.run(["git", "-C", str(self.remote), "rev-parse", "--verify", "-q", name], capture_output=True, text=True)
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    def commit_json(self, sha: str) -> Json:
+        tree, name, email = self.run_git("show", "-s", "--format=%T%n%an%n%ae", sha).split("\n")
+        verified = self.verified.get(sha, False)
+        return {
+            "sha": sha,
+            "tree": {"sha": tree},
+            "author": {"name": name, "email": email},
+            "verification": {"verified": verified, "reason": "valid" if verified else "unsigned"},
+        }
+
+    def handle(self, method: str, url: str, rest: str, body: Body) -> FakeResponse:
+        if method == "GET" and rest.startswith("ref/"):
+            sha = self.ref("refs/" + rest[len("ref/"):])
+            if sha is None:
+                raise http_error(url, 404)
+            return FakeResponse({"ref": "refs/" + rest[len("ref/"):], "object": {"sha": sha, "type": "commit"}})
+        if method == "GET" and rest.startswith("commits/"):
+            return FakeResponse(self.commit_json(rest[len("commits/"):]))
+        if rest == "blobs":
+            assert body["encoding"] == "base64"
+            return FakeResponse({"sha": self.run_git("hash-object", "-w", "--stdin", data=base64.b64decode(body["content"]))})
+        if rest == "trees":
+            return FakeResponse({"sha": self.make_tree(body)})
+        if rest == "commits":
+            return FakeResponse(self.make_commit(body))
+        if method == "POST" and rest == "refs":
+            if self.ref(body["ref"]) is not None:
+                raise http_error(url, 422)
+            self.run_git("update-ref", body["ref"], body["sha"])
+            return FakeResponse({"ref": body["ref"], "object": {"sha": body["sha"]}})
+        if method == "PATCH" and rest.startswith("refs/"):
+            self.run_git("update-ref", "refs/" + rest[len("refs/"):], body["sha"])
+            return FakeResponse({"object": {"sha": body["sha"]}})
+        raise AssertionError(f"{method} {url}")
+
+    def make_tree(self, body: Json) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"GIT_INDEX_FILE": str(Path(tmp) / "index"), "GIT_WORK_TREE": tmp}
+            self.run_git("read-tree", body["base_tree"], env=env)
+            for entry in body["tree"]:
+                assert entry["type"] == "blob" and set(entry) == {"path", "mode", "type", "sha"}
+                if entry["sha"] is None:
+                    self.run_git("update-index", "--force-remove", "--", entry["path"], env=env)
+                else:
+                    self.run_git("update-index", "--add", "--cacheinfo", f"{entry['mode']},{entry['sha']},{entry['path']}", env=env)
+            return self.run_git("write-tree", env=env)
+
+    def make_commit(self, body: Json) -> Json:
+        identity = {"GIT_AUTHOR_NAME": "argos-by-ahrena[bot]", "GIT_AUTHOR_EMAIL": BOT_EMAIL, "GIT_AUTHOR_DATE": FIXED_DATE}
+        env = {**identity, **{key.replace("AUTHOR", "COMMITTER"): value for key, value in identity.items()}}
+        parents = [flag for parent in body["parents"] for flag in ("-p", parent)]
+        sha = self.run_git("commit-tree", body["tree"], *parents, "-m", body["message"], env=env)
+        self.verified[sha] = self.signed and not (IDENTITY_FIELDS & set(body))
+        if self.after_commit is not None:
+            self.after_commit()
+        return self.commit_json(sha)
+
+class FakeForge:
+    """api.github.com: the bot user, the open PRs, the repository, the PR writes and, through `data`, the git data API."""
+
+    def __init__(self, open_prs: list[Json] | None = None, signed: bool = True) -> None:
         self.open_prs = open_prs or []
-        self.calls: list[tuple[str, str, Any]] = []
+        self.calls: list[tuple[str, str, Body]] = []
+        self.data = FakeGitData(signed)
 
     # reason: a fake of urllib's opener, called with a Request (#91)
     def __call__(self, request: Any) -> FakeResponse:
@@ -128,6 +233,8 @@ class FakeForge:
         assert request.get_header("Authorization") == f"Bearer {APP_TOKEN}"
         if "/users/" in url:
             return FakeResponse({"id": 4242})
+        if "/git/" in url:
+            return self.data.handle(method, url, url.split("/git/", 1)[1], body)
         if method == "GET" and "/pulls?" in url:
             return FakeResponse(self.open_prs)
         if method == "GET":
@@ -136,8 +243,15 @@ class FakeForge:
             return FakeResponse({"number": 7, "html_url": "https://github.com/o/r/pull/7"})
         return FakeResponse({"number": self.open_prs[0]["number"], "html_url": "https://github.com/o/r/pull/9"})
 
-    def writes(self) -> list[tuple[str, str, Any]]:
+    def writes(self) -> list[tuple[str, str, Body]]:
         return [call for call in self.calls if call[0] in ("POST", "PATCH")]
+
+    def pr_writes(self) -> list[tuple[str, str, Body]]:
+        return [call for call in self.writes() if "/pulls" in call[1]]
+
+    def git_writes(self) -> list[tuple[str, str, Body]]:
+        """The writes to the git data API, as (method, path under the repository, payload)."""
+        return [(method, url.removeprefix(REPO_API), body) for method, url, body in self.writes() if "/git/" in url]
 
 
 def git(root: Path, *args: str) -> str:
@@ -362,8 +476,21 @@ def prepare_bumped(root: Path) -> None:
     (root / ".ontology-pin-bump/scripts.py").write_text("untracked scripts checkout\n", encoding="utf-8")
 
 
-def open_pr(root: Path, forge: FakeForge) -> dict[str, Any]:
-    return pb.open_pull_request(root, ".ontology", "o/r", APP_TOKEN, "argos-by-ahrena", forge)
+def origin(root: Path) -> Path:
+    return Path(git(root, "remote", "get-url", "origin").strip())
+
+
+def open_pr(root: Path, forge: FakeForge, runner: pb.GitRunner = pb.default_git) -> Json:
+    forge.data.attach(origin(root))
+    return pb.open_pull_request(root, ".ontology", "o/r", APP_TOKEN, "argos-by-ahrena", forge, git=runner)
+
+
+def plant_foreign_commit(remote: Path, branch: str, email: str = "someone@example.com") -> str:
+    """A commit that is not the app's (or, with its email, one the old local-commit run left) on `branch` of the bare origin."""
+    tree = git(remote, "rev-parse", "main^{tree}").strip()
+    sha = git(remote, "-c", f"user.email={email}", "-c", "user.name=p", "commit-tree", tree, "-p", "main", "-m", "planted").strip()
+    git(remote, "update-ref", f"refs/heads/{branch}", sha)
+    return sha
 
 
 class PullRequest(unittest.TestCase):
@@ -379,7 +506,7 @@ class PullRequest(unittest.TestCase):
             author = git(remote, "log", "-1", "--format=%an <%ae>", "ci/ontology-pin-bump").strip()
             self.assertEqual(author, "argos-by-ahrena[bot] <4242+argos-by-ahrena[bot]@users.noreply.github.com>")
         self.assertEqual(pr["number"], 7)
-        (method, url, body), = forge.writes()
+        (method, url, body), = forge.pr_writes()
         self.assertEqual((method, url), ("POST", "https://api.github.com/repos/o/r/pulls"))
         self.assertEqual(body["head"], "ci/ontology-pin-bump")
         self.assertEqual(body["base"], "main")
@@ -393,28 +520,25 @@ class PullRequest(unittest.TestCase):
         with component({}) as root:
             prepare_bumped(root)
             open_pr(root, forge)
-        (method, url, body), = forge.writes()
+        (method, url, body), = forge.pr_writes()
         self.assertEqual((method, url), ("PATCH", "https://api.github.com/repos/o/r/pulls/5"))
         self.assertEqual(set(body), {"title", "body"})
         lookup = [call for call in forge.calls if "/pulls?" in call[1]][0]
         self.assertIn("head=o:ci%2Fontology-pin-bump", lookup[1].replace("%2F", "%2F"))
 
-    def test_a_second_run_force_pushes_over_the_first(self) -> None:
-        # #91/AC-4
+    def test_a_second_run_replaces_the_bump_commit_of_the_first_with_a_single_one(self) -> None:
+        # #91/AC-4, migrated by #148/AC-3: the stale commit is one the old local-commit run left, by the app's email
         with component({}) as root:
-            remote = Path(git(root, "remote", "get-url", "origin").strip())
-            git(root, "checkout", "-b", "ci/ontology-pin-bump")
-            git(root, "-c", "user.email=4242+argos-by-ahrena[bot]@users.noreply.github.com", "commit", "--allow-empty", "-m", "stale bump")
-            git(root, "push", "origin", "ci/ontology-pin-bump")
-            git(root, "checkout", "main")
+            remote = origin(root)
+            plant_foreign_commit(remote, "ci/ontology-pin-bump", BOT_EMAIL)
             prepare_bumped(root)
             open_pr(root, FakeForge(open_prs=[{"number": 5}]))
             self.assertEqual(git(remote, "rev-list", "--count", "main..ci/ontology-pin-bump").strip(), "1")
 
-    def test_an_unchanged_bump_does_not_push_again_but_still_updates_the_pr(self) -> None:
-        # #91/AC-4: the hourly run must not churn the branch (and the approvals) while the PR waits
+    def test_an_unchanged_bump_publishes_nothing_again_but_still_updates_the_pr(self) -> None:
+        # #91/AC-4, and #148/AC-3: the hourly run must not churn the branch (and the approvals) while the PR waits
         with component({}) as root:
-            remote = Path(git(root, "remote", "get-url", "origin").strip())
+            remote = origin(root)
             prepare_bumped(root)
             open_pr(root, FakeForge())
             tip = git(remote, "rev-parse", "ci/ontology-pin-bump")
@@ -423,32 +547,46 @@ class PullRequest(unittest.TestCase):
             forge = FakeForge(open_prs=[{"number": 5}])
             open_pr(root, forge)
             self.assertEqual(git(remote, "rev-parse", "ci/ontology-pin-bump"), tip)
+            self.assertEqual(forge.git_writes(), [])  # no blob, tree, commit or ref
             self.assertEqual([call[0] for call in forge.writes()], ["PATCH"])
 
     def test_a_commit_of_a_person_on_the_bump_branch_is_not_overwritten(self) -> None:
-        # #91/AC-4
+        # #91/AC-4, and #148/AC-3: the lease refuses a tip that is not the app's, before any write
+        forge = FakeForge()
         with component({}) as root:
-            git(root, "checkout", "-b", "ci/ontology-pin-bump")
-            git(root, "commit", "--allow-empty", "-m", "human fixup")
-            git(root, "push", "origin", "ci/ontology-pin-bump")
-            git(root, "checkout", "main")
+            tip = plant_foreign_commit(origin(root), "ci/ontology-pin-bump")
             prepare_bumped(root)
             with self.assertRaises(oc.InputError):
-                open_pr(root, FakeForge())
+                open_pr(root, forge)
+            self.assertEqual(git(origin(root), "rev-parse", "ci/ontology-pin-bump").strip(), tip)
+        self.assertEqual(forge.writes(), [])
 
-    def test_a_checkout_that_is_not_the_tip_of_the_default_branch_pushes_nothing(self) -> None:
-        # #91/AC-2: a manual run on another branch must not carry that history into the bump
+    def test_a_checkout_that_is_not_the_tip_of_the_default_branch_publishes_nothing(self) -> None:
+        # #91/AC-2, and #148/AC-3: a manual run on another branch must not carry that history into the bump
+        forge = FakeForge()
         with component({}) as root:
-            remote = Path(git(root, "remote", "get-url", "origin").strip())
             git(root, "checkout", "-b", "feature")
             git(root, "commit", "--allow-empty", "-m", "unrelated")
             prepare_bumped(root)
             with self.assertRaises(oc.InputError):
-                open_pr(root, FakeForge())
-            self.assertEqual(git(remote, "branch", "--list", "ci/ontology-pin-bump").strip(), "")
+                open_pr(root, forge)
+            self.assertEqual(git(origin(root), "branch", "--list", "ci/ontology-pin-bump").strip(), "")
+        self.assertEqual(forge.writes(), [])
 
-    def test_the_token_reaches_git_by_the_environment_and_never_argv(self) -> None:
-        # #91/AC-6
+    def test_a_default_branch_that_moved_after_the_checkout_publishes_nothing(self) -> None:
+        # #148/AC-3: the tip of the default branch is read through the API, and the commit's parent is that sha
+        forge = FakeForge()
+        with component({}) as root:
+            prepare_bumped(root)
+            tree = git(root, "rev-parse", "HEAD^{tree}").strip()
+            moved = git(origin(root), "-c", "user.email=p@p", "-c", "user.name=p", "commit-tree", tree, "-p", "main", "-m", "moved").strip()
+            git(origin(root), "update-ref", "refs/heads/main", moved)
+            with self.assertRaises(oc.InputError):
+                open_pr(root, forge)
+        self.assertEqual(forge.writes(), [])
+
+    def test_git_does_local_work_only_and_the_token_goes_to_the_api_alone(self) -> None:
+        # #91/AC-6, migrated by #148/AC-1: no fetch, no push, no commit; the token is in no git argument or environment
         seen: list[tuple[list[str], dict[str, str]]] = []
 
         def spy(args: list[str], cwd: Path, env: dict[str, str]) -> str:
@@ -457,14 +595,11 @@ class PullRequest(unittest.TestCase):
 
         with component({}) as root:
             prepare_bumped(root)
-            pb.open_pull_request(root, ".ontology", "o/r", APP_TOKEN, "argos-by-ahrena", FakeForge(), git=spy)
-        basic = base64.b64encode(f"x-access-token:{APP_TOKEN}".encode()).decode()
-        self.assertFalse([args for args, _ in seen if APP_TOKEN in " ".join(args) or basic in " ".join(args)])
-        pushes = [env for args, env in seen if args[0] == "push"]
-        self.assertEqual(len(pushes), 1)
-        self.assertIn(basic, pushes[0]["GIT_CONFIG_VALUE_0"])
-        self.assertTrue(all("GIT_CONFIG_VALUE_0" not in env for args, env in seen if args[0] not in ("push", "fetch")))
-        self.assertIn("--force-with-lease", " ".join(next(args for args, _ in seen if args[0] == "push")))
+            open_pr(root, FakeForge(), spy)
+        self.assertTrue(seen)
+        self.assertEqual({args[0] for args, _ in seen} - {"show", "add", "diff", "rev-parse", "ls-files", "write-tree"}, set())
+        self.assertFalse([1 for args, env in seen if APP_TOKEN in " ".join(args) or APP_TOKEN in " ".join(env.values())])
+        self.assertFalse(hasattr(pb, "push_env"))
 
     def test_the_command_needs_the_app_token_in_the_environment(self) -> None:
         # #91/AC-6
@@ -473,6 +608,147 @@ class PullRequest(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 code = pb.main(["open-pr", "--root", str(root), "--repository", "o/r"], FakeForge(), env={})
             self.assertEqual(code, 2)
+
+
+class PublishedThroughTheApi(unittest.TestCase):
+    """#148: the bump commit is created by the forge with the app token, which signs it; git never commits or pushes."""
+
+    def test_a_new_branch_is_a_blob_per_file_a_tree_on_the_base_one_commit_and_a_created_ref(self) -> None:
+        """#148/AC-1 and #148/AC-3: the commit is parented on the base, carries no identity of its own, and the ref is created"""
+        forge = FakeForge()
+        with component({}) as root:
+            prepare_bumped(root)
+            base = head(root)
+            open_pr(root, forge)
+            remote = origin(root)
+            tip = git(remote, "rev-parse", "ci/ontology-pin-bump").strip()
+            self.assertEqual(git(remote, "rev-list", "--parents", "-1", tip).split(), [tip, base])
+            self.assertEqual(git(remote, "rev-list", "--count", "main..ci/ontology-pin-bump").strip(), "1")
+            self.assertEqual(head(root), base)  # no local commit, no local branch
+            self.assertEqual(git(root, "branch", "--list", "ci/*").strip(), "")
+            tree = git(remote, "rev-parse", f"{tip}^{{tree}}").strip()
+            base_tree = git(root, "rev-parse", "HEAD^{tree}").strip()
+        calls = forge.git_writes()
+        self.assertEqual([(method, path) for method, path, _ in calls], [("POST", "/git/blobs")] * 2 + [("POST", "/git/trees"), ("POST", "/git/commits"), ("POST", "/git/refs")])
+        _, _, trees, commit, ref = calls
+        self.assertEqual(trees[2]["base_tree"], base_tree)
+        self.assertEqual(sorted(entry["path"] for entry in trees[2]["tree"]), [".ontology/index.json", ".ontology/version.yml"])
+        self.assertEqual(set(commit[2]), {"message", "tree", "parents"})  # no author, committer or signature: the forge fills and signs
+        self.assertEqual((commit[2]["tree"], commit[2]["parents"]), (tree, [base]))
+        message = commit[2]["message"]
+        self.assertTrue(message.startswith("ci: bump platform-ontology to 0.5.0\n\nRefs barte-ai-services/.github#89\n\n"))
+        self.assertTrue(message.endswith(f"Co-Authored-By: argos-by-ahrena[bot] <{BOT_EMAIL}>\n"))
+        self.assertEqual(ref[2], {"ref": BRANCH_REF, "sha": tip})
+
+    def test_an_existing_branch_is_moved_by_a_forced_patch_to_one_commit_on_the_base(self) -> None:
+        """#148/AC-3: a stale bump commit is replaced, not stacked; the ref is patched with force, not created"""
+        forge = FakeForge(open_prs=[{"number": 5}])
+        with component({}) as root:
+            stale = plant_foreign_commit(origin(root), "ci/ontology-pin-bump", BOT_EMAIL)
+            prepare_bumped(root)
+            base = head(root)
+            open_pr(root, forge)
+            remote = origin(root)
+            tip = git(remote, "rev-parse", "ci/ontology-pin-bump").strip()
+            self.assertNotEqual(tip, stale)
+            self.assertEqual(git(remote, "rev-list", "--parents", "-1", tip).split(), [tip, base])
+        *_, (method, path, body) = forge.git_writes()
+        self.assertEqual((method, path, body), ("PATCH", "/git/refs/heads/ci/ontology-pin-bump", {"sha": tip, "force": True}))
+        self.assertNotIn("/git/refs", [path for _, path, _ in forge.git_writes()])
+
+    def test_the_tip_the_lease_read_is_the_only_one_the_ref_update_overwrites(self) -> None:
+        """#148/AC-3: a push that lands between the lease read and the update is not overwritten"""
+        forge = FakeForge()
+        with component({}) as root:
+            remote = origin(root)
+            plant_foreign_commit(remote, "ci/ontology-pin-bump", BOT_EMAIL)
+            intruder: list[str] = []
+            forge.data.after_commit = lambda: intruder.append(plant_foreign_commit(remote, "ci/ontology-pin-bump", "someone@example.com"))
+            prepare_bumped(root)
+            with self.assertRaises(oc.InputError):
+                open_pr(root, forge)
+            self.assertEqual(git(remote, "rev-parse", "ci/ontology-pin-bump").strip(), intruder[0])
+        self.assertNotIn("PATCH", [method for method, _, _ in forge.git_writes()])
+        self.assertEqual(forge.pr_writes(), [])
+
+    def test_a_branch_that_appears_after_the_lease_read_is_not_overwritten_by_the_create(self) -> None:
+        """#148/AC-3: the branch was absent when read; creating the ref over one that appeared meanwhile fails"""
+        forge = FakeForge()
+        with component({}) as root:
+            remote = origin(root)
+            intruder: list[str] = []
+            forge.data.after_commit = lambda: intruder.append(plant_foreign_commit(remote, "ci/ontology-pin-bump"))
+            prepare_bumped(root)
+            with self.assertRaises(oc.InputError):
+                open_pr(root, forge)
+            self.assertEqual(git(remote, "rev-parse", "ci/ontology-pin-bump").strip(), intruder[0])
+        self.assertEqual(forge.pr_writes(), [])
+
+    def test_a_commit_the_forge_did_not_verify_never_moves_the_ref(self) -> None:
+        """#148/AC-1: fail closed, an unsigned bump is never published"""
+        forge = FakeForge(signed=False)
+        with component({}) as root:
+            prepare_bumped(root)
+            with self.assertRaises(oc.InputError) as caught:
+                open_pr(root, forge)
+            self.assertEqual(git(origin(root), "branch", "--list", "ci/ontology-pin-bump").strip(), "")
+        self.assertIn("assin", caught.exception.kind)
+        self.assertNotIn("/git/refs", [path for _, path, _ in forge.git_writes()])
+        self.assertEqual(forge.pr_writes(), [])
+
+    def test_an_unverified_commit_does_not_move_an_existing_branch_either(self) -> None:
+        """#148/AC-1"""
+        forge = FakeForge(signed=False)
+        with component({}) as root:
+            stale = plant_foreign_commit(origin(root), "ci/ontology-pin-bump", BOT_EMAIL)
+            prepare_bumped(root)
+            with self.assertRaises(oc.InputError):
+                open_pr(root, forge)
+            self.assertEqual(git(origin(root), "rev-parse", "ci/ontology-pin-bump").strip(), stale)
+        self.assertNotIn("PATCH", [method for method, _, _ in forge.git_writes()])
+
+    def test_a_deleted_file_is_a_tree_entry_without_a_sha_and_is_gone_from_the_branch(self) -> None:
+        """#148/AC-3 and #148/AC-4"""
+        forge = FakeForge()
+        with component({"src/gone.txt": "bye\n"}) as root:
+            prepare_bumped(root)
+            (root / "src/gone.txt").unlink()
+            open_pr(root, forge)
+            files = git(origin(root), "ls-tree", "-r", "--name-only", "ci/ontology-pin-bump").split()
+        (trees,) = [body for _, path, body in forge.git_writes() if path == "/git/trees"]
+        self.assertIn({"path": "src/gone.txt", "mode": "100644", "type": "blob", "sha": None}, trees["tree"])
+        self.assertNotIn("src/gone.txt", files)
+        self.assertIn(".ontology/version.yml", files)
+
+    def test_a_binary_file_arrives_with_the_exact_bytes_as_a_base64_blob(self) -> None:
+        """#148/AC-4: the wheel is binary; line endings and NUL bytes must survive the trip"""
+        old, new = bytes(range(256)) + b"\r\n\x00PK", bytes(range(255, -1, -1)) + b"\r\n\x00PK\x03\x04"
+        forge = FakeForge()
+        with component({}) as root:
+            commit_files(root, {"data/blob.bin": old})
+            prepare_bumped(root)
+            (root / "data/blob.bin").write_bytes(new)
+            open_pr(root, forge)
+            stored = subprocess.run(["git", "cat-file", "blob", "ci/ontology-pin-bump:data/blob.bin"], cwd=origin(root), capture_output=True, check=True).stdout
+        sent = [body for _, path, body in forge.git_writes() if path == "/git/blobs"]
+        self.assertIn({"content": base64.b64encode(new).decode(), "encoding": "base64"}, sent)
+        self.assertEqual(stored, new)
+
+    def test_the_executable_bit_is_the_mode_of_the_tree_entry(self) -> None:
+        """#148/AC-4: a rewritten script stays 100755, and a file that only gained the bit gets it"""
+        forge = FakeForge()
+        with component({"tools/plain.txt": "plain\n"}) as root:
+            add_file(root, "tools/run.sh", "#!/bin/sh\necho old\n")
+            git(root, "push", "origin", "main")
+            prepare_bumped(root)
+            (root / "tools/run.sh").write_text("#!/bin/sh\necho new\n", encoding="utf-8")
+            (root / "tools/plain.txt").chmod(0o755)
+            open_pr(root, forge)
+            modes = git(origin(root), "ls-tree", "-r", "ci/ontology-pin-bump", "tools/").splitlines()
+        (trees,) = [body for _, path, body in forge.git_writes() if path == "/git/trees"]
+        sent = {entry["path"]: entry["mode"] for entry in trees["tree"]}
+        self.assertEqual((sent["tools/run.sh"], sent["tools/plain.txt"], sent[".ontology/version.yml"]), ("100755", "100755", "100644"))
+        self.assertEqual(sorted(line.split()[0] for line in modes), ["100755", "100755"])
 
 
 class Paths(unittest.TestCase):
@@ -496,7 +772,7 @@ class PostRewriteChanges(unittest.TestCase):
             remote = Path(git(root, "remote", "get-url", "origin").strip())
             files = git(remote, "diff", "--name-only", "main", "ci/ontology-pin-bump").split()
         self.assertEqual(sorted(files), [".ontology/index.json", ".ontology/version.yml", "src/generated.txt", "src/gone.txt"])
-        (_, _, body), = forge.writes()
+        (_, _, body), = forge.pr_writes()
         for name in ("src/generated.txt", "src/gone.txt"):
             self.assertIn(f"- `{name}`", body["body"])
         self.assertNotIn("src/created.txt", body["body"])
@@ -510,11 +786,11 @@ class PostRewriteChanges(unittest.TestCase):
             files = git(remote, "diff", "--name-only", "main", "ci/ontology-pin-bump").split()
         self.assertEqual(sorted(files), [".ontology/index.json", ".ontology/version.yml"])
 
-    def test_a_change_under_workflows_is_refused_naming_the_file_and_nothing_is_pushed(self) -> None:
+    def test_a_change_under_workflows_is_refused_naming_the_file_and_nothing_is_published(self) -> None:
         # #126/AC-3 and AC-6: the app has no `workflows` permission, so its push would fail; say it before
         forge = FakeForge()
         with component({".github/workflows/ci.yml": "on: push\n"}) as root:
-            remote = Path(git(root, "remote", "get-url", "origin").strip())
+            remote = origin(root)
             prepare_bumped(root)
             (root / ".github/workflows/ci.yml").write_text("on: pull_request\n", encoding="utf-8")
             with self.assertRaises(pb.Refusal) as caught:
@@ -526,8 +802,8 @@ class PostRewriteChanges(unittest.TestCase):
 
 @RUNS_SCRIPTS
 class PlantedGitHook(unittest.TestCase):
-    def test_a_git_hook_planted_in_the_checkout_does_not_run_during_the_commit_and_the_push(self) -> None:
-        # #126/AC-5: defense in depth, the caller's script runs before the push credential exists
+    def test_a_git_hook_planted_in_the_checkout_does_not_run_while_the_bump_is_staged(self) -> None:
+        # #126/AC-5: defense in depth, the caller's script runs before the push credential exists (#148: git no longer commits or pushes)
         with component({}) as root:
             prepare_bumped(root)
             marker = root.parent / "hook-ran"
@@ -612,7 +888,7 @@ class PatchHandoff(unittest.TestCase):
                 pb.apply_patch(clone, ".ontology", patch)
                 open_pr(clone, split)
             self.assertEqual(git(remote, "rev-parse", "ci/ontology-pin-bump"), tip)  # the same tree: no new push (#126)
-        self.assertEqual(single.writes(), split.writes())
+        self.assertEqual(single.pr_writes(), split.pr_writes())
 
     def test_a_patch_without_a_caller_script_holds_the_two_files_of_today(self) -> None:
         # #126/AC-1
@@ -1317,6 +1593,25 @@ class WorkflowContract(unittest.TestCase):
         block = run_block(step_text(HOOK_STEP))
         self.assertLess(block.index("check-hook"), block.index('"./$script"'))
         self.assertRegex(step_text(OPEN_PR_STEP), r'python3 -E -s "\$GITHUB_WORKSPACE/\.ontology-pin-bump/\.github/scripts/ontology_pin_bump\.py" open-pr')
+
+    def test_the_open_pr_step_needs_nothing_new_to_publish_through_the_api(self) -> None:
+        # #148/AC-5: the callers repin and nothing else changes; the git data API takes the contents: write the app already has
+        self.assertEqual(set(step_env(step_text(OPEN_PR_STEP))), {"CONTRACT_PATH", "REPOSITORY", "APP_SLUG", "GH_TOKEN"})
+        self.assertIn("permission-contents: write", step_text(APP_STEP))
+        self.assertNotIn("permission-workflows", WORKFLOW)
+
+    def test_the_header_and_the_doc_say_the_commit_is_published_through_the_api_and_signed(self) -> None:
+        # #148/AC-1
+        header = WORKFLOW.split("\non:\n", 1)[0]
+        for text in ("git data API", "signs it", "never fetches, commits or pushes"):
+            with self.subTest(text=text):
+                self.assertIn(text, header)
+        for text in ("pela API do GitHub", "Verified", "verification.verified: true", "compare-and-swap"):
+            with self.subTest(text=text):
+                self.assertIn(text, DOC)
+        for text in ("push forçado", "--force-with-lease", "o do push"):
+            with self.subTest(absent=text):
+                self.assertNotIn(text, DOC)
 
     def test_the_header_describes_the_two_jobs_and_what_the_script_still_has(self) -> None:
         # #126/AC-5 and AC-6: the claim that the script receives no token was true of a step, not of a job
