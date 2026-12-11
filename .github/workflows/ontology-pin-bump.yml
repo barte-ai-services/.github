@@ -28,8 +28,10 @@ name: ontology-pin-bump
 #   - `open-pr` runs only when `rewrite` found a bump, and never runs code of the caller. It checks out the same commit again
 #     (no change of `rewrite` is there), downloads the artifact, and takes it as data: the patch is applied only if every
 #     path is a file tracked at that commit (or the contract's index.json), none is under .github/workflows/, and none is
-#     a link. Only then is the app token minted, for this repository only, in a single step, and the push and the pull request
-#     API are called with it, by the environment and never by argv. It is the only job that references the secret.
+#     a link. Only then is the app token minted, for this repository only, in a single step, and the git data API (blobs, tree,
+#     commit, ref) and the pull request API are called with it, by the environment and never by argv. The commit is created
+#     by the API, not by `git commit`, so GitHub signs it (verified, as the app) and a consumer that requires signed commits
+#     accepts it (#148); git never fetches, commits or pushes. It is the only job that references the secret.
 #   - The `rewrite` job's output is data, not a path to run: `open-pr` reads only `bump` from it.
 #
 # The logic is this repository's own scripts, at the commit the caller pinned: the `job` context gives the repository and the
