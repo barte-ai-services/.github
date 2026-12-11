@@ -30,6 +30,7 @@ OWNER = "barte-ai-services"
 WORKFLOW = (REPO / ".github" / "workflows" / "argos.yml").read_text(encoding="utf-8")
 TEMPLATE = (REPO / "workflow-templates" / "argos.yml").read_text(encoding="utf-8")
 SCRIPTS_TEST = (REPO / ".github" / "workflows" / "scripts-test.yml").read_text(encoding="utf-8")
+DIGEST_V160 = "sha256:9974fb0f82ca7b2180c8cd78ced9b5ca9a8b706d4b6f9db5474e97fb053a5d0a"
 DIGEST_V150 = "sha256:364597ed2d430e8b3a049b62d3a33a871bbf97c1dc6a15640ab09cacba2691ae"
 APP_TOKEN_SHA = "64ab729a6294000f5aa4a4bc0b73d1f32bc45510"
 
@@ -380,10 +381,12 @@ def run_body(step: str) -> str:
 
 
 class WorkflowContract(unittest.TestCase):
-    def test_image_is_ahrena_agents_v1_5_0_by_digest(self) -> None:
-        """#81/AC-6: v1.5.0 by digest, with the multi-arch comment, and the old digest is gone."""
-        self.assertIn(f"ARGOS_IMAGE: ghcr.io/ahrenatechnology/ahrena-agents@{DIGEST_V150}", WORKFLOW)
-        self.assertIn("ahrenatechnology/ahrena-agents v1.5.0 (multi-arch), pelo digest", WORKFLOW)
+    def test_image_is_ahrena_agents_v1_6_0_by_digest(self) -> None:
+        """#152/AC-1: v1.6.0 by digest, with the multi-arch comment, and the old digests are gone."""
+        self.assertIn(f"ARGOS_IMAGE: ghcr.io/ahrenatechnology/ahrena-agents@{DIGEST_V160}", WORKFLOW)
+        self.assertIn("ahrenatechnology/ahrena-agents v1.6.0 (multi-arch), pelo digest", WORKFLOW)
+        self.assertNotIn(DIGEST_V150, WORKFLOW)
+        self.assertNotIn("v1.5.0", WORKFLOW)
         self.assertNotIn("06c59d9cb50eb6742a7178e2bbd73df0e648cbdeff64e927afbef92852aece7c", WORKFLOW)
         self.assertNotIn("v1.4.1", WORKFLOW)
 

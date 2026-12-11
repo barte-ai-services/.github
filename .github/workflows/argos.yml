@@ -338,8 +338,8 @@ jobs:
       group: argos-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: ${{ github.event.sender.login != 'argos-by-ahrena[bot]' }}
     env:
-      # ahrenatechnology/ahrena-agents v1.5.0 (multi-arch), pelo digest: uma tag no registry pode ser movida.
-      ARGOS_IMAGE: ghcr.io/ahrenatechnology/ahrena-agents@sha256:364597ed2d430e8b3a049b62d3a33a871bbf97c1dc6a15640ab09cacba2691ae
+      # ahrenatechnology/ahrena-agents v1.6.0 (multi-arch), pelo digest: uma tag no registry pode ser movida.
+      ARGOS_IMAGE: ghcr.io/ahrenatechnology/ahrena-agents@sha256:9974fb0f82ca7b2180c8cd78ced9b5ca9a8b706d4b6f9db5474e97fb053a5d0a
       PR: ${{ github.event.pull_request.number }}
       BASE: ${{ github.event.pull_request.base.sha }}
       HEAD: ${{ github.event.pull_request.head.sha }}
