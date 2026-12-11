@@ -528,7 +528,7 @@ def staged_changes(root: Path, git: GitRunner) -> list[Change]:
 
 def tree_entry(forge: Forge, root: Path, change: Change) -> Json:
     """#148/AC-4: one entry of the new tree. A file goes up whole, as a base64 blob (a wheel is binary); a deletion has no sha."""
-    kind = "commit" if change.mode == "160000" else "blob"  # a submodule is a link to a commit, with nothing to upload
+    kind = "commit" if change.mode == "160000" else "blob"  # a submodule is a link to a commit, with nothing to upload (#148)
     entry: Json = {"path": change.path, "mode": change.mode, "type": kind, "sha": None}
     if change.status == "D":
         return entry
@@ -622,11 +622,11 @@ def open_pull_request(
     user = api_call(opener, "GET", f"{api}/users/{urllib.parse.quote(slug + '[bot]')}", token)
     email = f"{user['id']}+{slug}[bot]@users.noreply.github.com"
     base = api_call(opener, "GET", f"{api}/repos/{repository}", token)["default_branch"]
-    # the bump is built on the tip of the default branch: a manual run on another branch must not publish that history
+    # the bump is built on the tip of the default branch: a manual run on another branch must not publish that history (#91)
     if forge.branch_sha(base) != git(["rev-parse", "HEAD"], root, clean).strip():
         raise oc.InputError("o bump parte da ponta da branch padrão, e o checkout não está nela", base)
     tip = read_bump_tip(forge, email)
-    if tip is None or tip.tree != git(["write-tree"], root, clean).strip():  # an equal tree: nothing to publish
+    if tip is None or tip.tree != git(["write-tree"], root, clean).strip():  # an equal tree: nothing to publish (#148/AC-3)
         message = f"{title_for(new.tag)}\n\nRefs {ISSUE}\n\nCo-Authored-By: {slug}[bot] <{email}>\n"
         move_branch(forge, create_commit(forge, root, git, message), tip)
     return upsert_pull_request(forge, base, {"title": title_for(new.tag), "body": body_for(old, new, files)})

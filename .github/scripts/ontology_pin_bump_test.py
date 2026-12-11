@@ -82,7 +82,7 @@ RUNS_SCRIPTS = unittest.skipUnless(temp_dir_runs_scripts(), "the temp dir is mou
 
 
 class FakeResponse:
-    def __init__(self, body: Any = b"", headers: dict[str, str] | None = None) -> None:
+    def __init__(self, body: Any = b"", headers: dict[str, str] | None = None) -> None:  # reason: a canned response body is bytes, str or a decoded object (#148)
         self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.headers = headers or {}
 
@@ -143,7 +143,7 @@ class FakeGitData:
         self.signed = signed
         self.remote: Path | None = None
         self.verified: dict[str, bool] = {}
-        # runs right after a commit is created: the moment a concurrent push can land between the lease read and the ref update
+        # runs right after a commit is created: the moment a concurrent push can land between the lease read and the ref update (#148)
         self.after_commit: Callable[[], None] | None = None
 
     def attach(self, remote: Path) -> None:
@@ -547,7 +547,7 @@ class PullRequest(unittest.TestCase):
             forge = FakeForge(open_prs=[{"number": 5}])
             open_pr(root, forge)
             self.assertEqual(git(remote, "rev-parse", "ci/ontology-pin-bump"), tip)
-            self.assertEqual(forge.git_writes(), [])  # no blob, tree, commit or ref
+            self.assertEqual(forge.git_writes(), [])  # no blob, tree, commit or ref (#148/AC-3)
             self.assertEqual([call[0] for call in forge.writes()], ["PATCH"])
 
     def test_a_commit_of_a_person_on_the_bump_branch_is_not_overwritten(self) -> None:
@@ -624,7 +624,7 @@ class PublishedThroughTheApi(unittest.TestCase):
             tip = git(remote, "rev-parse", "ci/ontology-pin-bump").strip()
             self.assertEqual(git(remote, "rev-list", "--parents", "-1", tip).split(), [tip, base])
             self.assertEqual(git(remote, "rev-list", "--count", "main..ci/ontology-pin-bump").strip(), "1")
-            self.assertEqual(head(root), base)  # no local commit, no local branch
+            self.assertEqual(head(root), base)  # no local commit, no local branch (#148)
             self.assertEqual(git(root, "branch", "--list", "ci/*").strip(), "")
             tree = git(remote, "rev-parse", f"{tip}^{{tree}}").strip()
             base_tree = git(root, "rev-parse", "HEAD^{tree}").strip()
@@ -633,7 +633,7 @@ class PublishedThroughTheApi(unittest.TestCase):
         _, _, trees, commit, ref = calls
         self.assertEqual(trees[2]["base_tree"], base_tree)
         self.assertEqual(sorted(entry["path"] for entry in trees[2]["tree"]), [".ontology/index.json", ".ontology/version.yml"])
-        self.assertEqual(set(commit[2]), {"message", "tree", "parents"})  # no author, committer or signature: the forge fills and signs
+        self.assertEqual(set(commit[2]), {"message", "tree", "parents"})  # no author, committer or signature: the forge fills and signs (#148/AC-1)
         self.assertEqual((commit[2]["tree"], commit[2]["parents"]), (tree, [base]))
         message = commit[2]["message"]
         self.assertTrue(message.startswith("ci: bump platform-ontology to 0.5.0\n\nRefs barte-ai-services/.github#89\n\n"))
