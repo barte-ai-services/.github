@@ -338,8 +338,8 @@ jobs:
       group: argos-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: ${{ github.event.sender.login != 'argos-by-ahrena[bot]' }}
     env:
-      # ahrenatechnology/ahrena-agents v1.6.0 (multi-arch), pelo digest: uma tag no registry pode ser movida.
-      ARGOS_IMAGE: ghcr.io/ahrenatechnology/ahrena-agents@sha256:9974fb0f82ca7b2180c8cd78ced9b5ca9a8b706d4b6f9db5474e97fb053a5d0a
+      # ahrenatechnology/ahrena-agents v1.7.0 (multi-arch), pelo digest: uma tag no registry pode ser movida.
+      ARGOS_IMAGE: ghcr.io/ahrenatechnology/ahrena-agents@sha256:6b6a1ae9a6fa50a1f845314df324acba9ff4af5bce839314ecf560c6690bdfaf
       PR: ${{ github.event.pull_request.number }}
       BASE: ${{ github.event.pull_request.base.sha }}
       HEAD: ${{ github.event.pull_request.head.sha }}
@@ -656,6 +656,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare-api-token }}
+          # #163: the Decisor's model; empty means the image default, clef-2. The shadow also asks clef over the same dossier,
+          # for the comparison window; a later issue removes it.
+          CLEF_MODEL: ${{ vars.ARGOS_CLEF_MODEL }}
+          CLEF_SHADOW_MODEL: clef
           # The Erodos pushes only with the app's token: a push by the github.token would not start the new review.
           ARGOS_FIX: ${{ inputs.fix && steps.push.outputs.token != '' }}
           ARGOS_MAX_ROUNDS: ${{ inputs.max-rounds }}
@@ -891,7 +895,7 @@ jobs:
           # and diff from opening a gitlink the model recorded. (#50)
           docker run --rm --read-only --tmpfs /tmp --tmpfs /root \
             -e CLAUDE_CODE_OAUTH_TOKEN -e ANTHROPIC_API_KEY -e ARGOS_MODEL -e GH_TOKEN \
-            -e CLOUDFLARE_ACCOUNT_ID -e CLOUDFLARE_API_TOKEN \
+            -e CLOUDFLARE_ACCOUNT_ID -e CLOUDFLARE_API_TOKEN -e CLEF_MODEL -e CLEF_SHADOW_MODEL \
             -e ARGOS_FIX -e ARGOS_MAX_ROUNDS -e ARGOS_PUSH_TOKEN \
             -e GITHUB_ACTIONS -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_API_URL -e GITHUB_SERVER_URL \
             -v "$GITHUB_EVENT_PATH:/github/event.json:ro" -e GITHUB_EVENT_PATH=/github/event.json \
