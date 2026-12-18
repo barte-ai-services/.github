@@ -384,7 +384,7 @@ class NothingElseOpens(unittest.TestCase):
         self.assertEqual(writable, ["$repo_copy:/repo"])
 
     def test_no_environment_variable_is_added_to_the_container(self) -> None:
-        """#90/AC-3: the same -e list as before, so no token is added."""
+        """#90/AC-3: the same -e list as before, so no token is added; #163 adds the two Clef model names, which are not secrets."""
         names = sorted(re.findall(r"-e ([A-Z_0-9]+)", docker_run()))
         self.assertEqual(
             names,
@@ -392,7 +392,7 @@ class NothingElseOpens(unittest.TestCase):
                 "CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ARGOS_MODEL GH_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN "
                 "ARGOS_FIX ARGOS_MAX_ROUNDS ARGOS_PUSH_TOKEN GITHUB_ACTIONS GITHUB_REPOSITORY GITHUB_RUN_ID GITHUB_API_URL "
                 "GITHUB_SERVER_URL GITHUB_EVENT_PATH GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 "
-                "GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1".split()
+                "GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 CLEF_MODEL CLEF_SHADOW_MODEL".split()
             ),
         )
 
