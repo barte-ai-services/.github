@@ -143,6 +143,18 @@ class Verdict(unittest.TestCase):
         """#108/AC-2 #168/AC-2 #167/AC-2"""
         self.assertFalse(decide(pr(held=True)).passed)
 
+    def test_a_hold_is_pending_not_failure(self) -> None:
+        """#135/AC-2 #135/AC-3: the hold waits for a person; it neither passes nor fails."""
+        verdict = decide(pr(held=True))
+        self.assertTrue(verdict.pending)
+        self.assertFalse(verdict.passed)
+
+    def test_a_failed_pipeline_stays_failure_under_a_hold(self) -> None:
+        """#135/AC-2: pending only for the hold itself; a failed Argos job is still red."""
+        verdict = decide(pr(held=True, argos_result="failure"))
+        self.assertFalse(verdict.pending)
+        self.assertFalse(verdict.passed)
+
     def test_fails_on_a_draft(self) -> None:
         """#108/AC-2 #168/AC-2"""
         self.assertFalse(decide(pr(draft=True)).passed)
@@ -331,8 +343,23 @@ class ReasonFile(unittest.TestCase):
             target = Path(tmp) / "reason.txt"
             self.assertEqual(self.run_main(pr(), str(target)), 0)
             self.assertIn("approved", target.read_text())
-            self.assertEqual(self.run_main(pr(held=True), str(target)), 1)
+            self.assertEqual(self.run_main(pr(held=True), str(target)), 0)
             self.assertIn("argos:hold", target.read_text())
+            self.assertEqual(self.run_main(pr(draft=True), str(target)), 1)
+
+    def test_writes_the_state_when_the_file_is_asked_for(self) -> None:
+        """#135/AC-2: the hold is pending, a pass is success, anything else is failure."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state, reason = Path(tmp) / "state.txt", Path(tmp) / "reason.txt"
+            for loaded, expected in ((pr(), "success"), (pr(held=True), "pending"), (pr(draft=True), "failure")):
+                env = {
+                    "REPO": "o/r", "PR": "7", "BASE": OTHER, "HEAD": HEAD, "ARGOS_RESULT": "success",
+                    "VERDICT_STATE_FILE": str(state), "VERDICT_REASON_FILE": str(reason),
+                }
+                with mock.patch.dict(os.environ, env, clear=True):
+                    with mock.patch("argos_verdict.load", return_value=loaded):
+                        argos_verdict.main()
+                self.assertEqual(state.read_text().strip(), expected)
 
     def test_runs_without_the_file(self) -> None:
         """#108/AC-1: the file is optional."""
@@ -435,6 +462,7 @@ class CheckRun(unittest.TestCase):
         root = Path(self.tmp.name)
         self.calls = root / "calls.txt"
         self.reason = root / "reason.txt"
+        self.state = root / "state.txt"
         # A shell function stands in for gh, so the test needs no executable file (a temp dir may be noexec). (#108)
         fake_gh = 'gh() { printf \'%s\\n\' "$*" >> "$FAKE_GH_CALLS"; }\n'
         self.script = fake_gh + step_script(WORKFLOW.read_text(), "Publishes argos/verdict")
@@ -442,7 +470,10 @@ class CheckRun(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def publish(self, outcome: str, reason: str | None) -> str:
+    def publish(self, outcome: str, reason: str | None, state: str | None = None) -> str:
+        self.state.unlink(missing_ok=True)
+        if state is not None:
+            self.state.write_text(state + "\n")
         if reason is not None:
             self.reason.write_text(reason + "\n")
         env = {
@@ -453,6 +484,7 @@ class CheckRun(unittest.TestCase):
             "HEAD": HEAD,
             "DECIDE_OUTCOME": outcome,
             "REASON_FILE": str(self.reason),
+            "STATE_FILE": str(self.state),
         }
         script = Path(self.tmp.name) / "publish.sh"
         script.write_text(self.script)
@@ -474,6 +506,19 @@ class CheckRun(unittest.TestCase):
         call = self.publish("failure", "the CI Argos holds the pull request (argos:hold)")
         self.assertIn("conclusion=failure", call)
         self.assertIn("argos:hold", call)
+
+    def test_a_hold_creates_a_pending_check_run(self) -> None:
+        """#135/AC-2 #135/AC-3: in progress with no conclusion: pending, and a required check does not merge."""
+        call = self.publish("success", "the CI Argos holds the pull request (argos:hold)", "pending")
+        self.assertIn("name=argos/verdict", call)
+        self.assertIn("status=in_progress", call)
+        self.assertNotIn("conclusion=", call)
+        self.assertNotIn("status=completed", call)
+
+    def test_a_pending_state_does_not_rescue_a_script_that_failed(self) -> None:
+        """#135/AC-2: the state file only counts when the script itself succeeded."""
+        call = self.publish("failure", None, "pending")
+        self.assertIn("conclusion=failure", call)
 
     def test_a_script_that_never_ran_fails_closed(self) -> None:
         """#108/AC-2: skipped, cancelled or no reason file: failure, never success."""
