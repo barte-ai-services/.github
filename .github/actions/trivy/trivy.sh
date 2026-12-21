@@ -47,7 +47,13 @@ for target in "${targets[@]}"; do
     echo "::warning::trivy $SCAN: $target has $SEVERITY findings"
     { echo "### trivy $SCAN: \`$target\`"; echo '```'; cat "$out"; echo '```'; } >>"$SUMMARY"
   elif [ "$rc" -ne 0 ]; then
-    echo "::error::trivy $SCAN failed on $target (exit $rc)"; exit "$rc"
+    # report mode: a Trivy error (disk, DB download) is a warning, so it never blocks a merge; block mode fails
+    if [ "$EXIT_CODE" = 0 ]; then
+      echo "::warning::trivy $SCAN failed on $target (exit $rc); report mode, not blocking"
+      echo "### trivy $SCAN: \`$target\` não rodou (exit $rc)" >>"$SUMMARY"
+    else
+      echo "::error::trivy $SCAN failed on $target (exit $rc)"; exit "$rc"
+    fi
   else
     echo "### trivy $SCAN: \`$target\` sem achados $SEVERITY" >>"$SUMMARY"
   fi
