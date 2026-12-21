@@ -9,7 +9,7 @@ description: >-
 # Trivy runs from its image, fixed by version and digest, the one the gatekeeper's CI already ran (0.67.2).
 #
 # Modes (input `exit-code`): "0" reports, "1" blocks. In both, every finding goes to the step summary and a target with
-# findings is a warning; with "1" the step fails. The block becomes a required check only through the caller's ruleset.
+# findings is a warning; with "1" the step fails. A Trivy error is a warning with "0" and a failure with "1". The block becomes a required check only through the caller's ruleset.
 #
 # image: `--scanners vuln --ignore-unfixed`, the severity of the input (CRITICAL,HIGH): only what has a fix counts.
 # config: the misconfigurations of the folder (Terraform and the other IaC Trivy reads), same severity.

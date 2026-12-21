@@ -33,8 +33,13 @@ expect "$work/log" "/var/run/docker.sock"
 # Fase B: block mode fails on a finding
 check "image block with findings fails" 1 SCAN=image TARGETS="app:ci" FAKE_RC=10 EXIT_CODE=1
 check "image block without findings passes" 0 SCAN=image TARGETS="app:ci" FAKE_RC=0 EXIT_CODE=1
-# a Trivy error is never a pass, even in report mode
-check "trivy error fails in report mode" 1 SCAN=image TARGETS="app:ci" FAKE_RC=1
+# a Trivy error warns in report mode (never blocks) and fails in block mode
+check "trivy error warns in report mode" 0 SCAN=image TARGETS="app:ci" FAKE_RC=1
+expect "$work/out" "::warning::trivy image failed on app:ci"
+expect "$work/summary" "não rodou"
+check "trivy error fails in block mode" 1 SCAN=image TARGETS="app:ci" FAKE_RC=1 EXIT_CODE=1
+check "an error on the first target still reads the second" 0 SCAN=image TARGETS="a:ci b:ci" FAKE_RC=1
+[ "$(wc -l <"$work/log")" -eq 2 ] || { echo "FAIL error then next: $(wc -l <"$work/log") runs"; fail=1; }
 # every target is read
 check "two images, both read" 0 SCAN=image TARGETS="a:ci b:ci" FAKE_RC=10
 [ "$(wc -l <"$work/log")" -eq 2 ] || { echo "FAIL two images: $(wc -l <"$work/log") runs"; fail=1; }

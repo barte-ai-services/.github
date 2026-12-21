@@ -15,7 +15,7 @@ sai na release pelo Syft.
 | `"1"` | bloqueio: o mesmo relatório, e o passo falha |
 
 O bloqueio só impede o merge quando o check vira obrigatório no ruleset da `main` do repositório. Um erro do próprio
-Trivy falha nos dois modos.
+Trivy (disco cheio, falha ao baixar o banco) é só aviso no relatório e falha no bloqueio.
 
 ## O que conta
 
