@@ -4,6 +4,7 @@ name: scripts-test
 #   - auto-merge.yml, #56: the Argos verdict and the head that only merges the base;
 #   - dependency-audit.yml, #67: the evaluator and the workflow's contract, offline, and the script against fixture
 #     lockfiles, which downloads the pinned osv-scanner and queries api.osv.dev;
+#   - actions/trivy, backstage#2353 and #2354: the script and the action's contract, offline, against a fake docker;
 #   - ontology-check.yml, platform-ontology#69: the script and the workflow's contract, offline, against a fake reader;
 #   - agents-block-check.yml and agents-sync.yml, #77: the managed blocks of AGENTS.md and the contract of the two workflows;
 #   - handbook-check.yml, #71: the handbook block points to the /docs zone of the Backstage and to the MCP `docs`;
@@ -48,6 +49,8 @@ on:
       - "docs/agents-blocks.md"
       - "docs/claude-settings.md"
       - "docs/dependency-audit.md"
+      - ".github/actions/trivy/**"
+      - "docs/trivy.md"
       - "docs/ontology-check.md"
       - "docs/ontology-conformance.md"
       - "docs/ontology-pin-bump.md"
@@ -78,6 +81,17 @@ jobs:
       # Only this module: the test_argos_*.py of the folder are not run by this job (the argos-hold job runs test_argos_release.py).
       - run: python3 -m unittest discover -s .github/scripts -p dependency_audit_test.py -v
       - run: bash .github/scripts/test-dependency-audit.sh
+
+  trivy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: bash .github/scripts/test-trivy.sh
 
   handbook-block:
     runs-on: ubuntu-latest

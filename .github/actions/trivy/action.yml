@@ -1,0 +1,58 @@
+name: trivy
+description: >-
+  The Trivy scan of the org (barte-ai-services/backstage#2352): the images a job just built (scan image) or the
+  infrastructure as code of the repository (scan config), in the caller's own job. Report by default.
+
+# A composite action, not a reusable workflow: it runs in the caller's job, so it reads the image that job built
+# without pushing it anywhere (backstage#2353). The same action reads the Terraform with `trivy config` (backstage#2354).
+#
+# Trivy runs from its image, fixed by version and digest, the one the gatekeeper's CI already ran (0.67.2).
+#
+# Modes (input `exit-code`): "0" reports, "1" blocks. In both, every finding goes to the step summary and a target with
+# findings is a warning; with "1" the step fails. The block becomes a required check only through the caller's ruleset.
+#
+# image: `--scanners vuln --ignore-unfixed`, the severity of the input (CRITICAL,HIGH): only what has a fix counts.
+# config: the misconfigurations of the folder (Terraform and the other IaC Trivy reads), same severity.
+# Exceptions: a .trivyignore of the caller (input `ignorefile`), one id per line, read when it exists.
+#
+# Ativação no repo chamador (pinned by SHA, as every action):
+#   - run: docker build -t app:ci .
+#   - uses: barte-ai-services/.github/.github/actions/trivy@<sha> # <date>
+#     with:
+#       scan: image
+#       targets: app:ci
+#
+#   - uses: barte-ai-services/.github/.github/actions/trivy@<sha> # <date>
+#     with:
+#       scan: config
+#       targets: terraform
+
+inputs:
+  scan:
+    description: "image (local image refs) or config (folders, relative to the workspace)."
+    required: true
+  targets:
+    description: "What to read, separated by space: image refs for image, folders for config."
+    required: true
+  severity:
+    description: "Severities that count, as Trivy takes them."
+    default: "CRITICAL,HIGH"
+  exit-code:
+    description: '"0" reports, "1" fails the step on a finding.'
+    default: "0"
+  ignorefile:
+    description: "Exceptions file of the caller, relative to the workspace; read when it exists."
+    default: ".trivyignore"
+
+runs:
+  using: composite
+  steps:
+    - name: Trivy ${{ inputs.scan }}
+      shell: bash
+      env:
+        SCAN: ${{ inputs.scan }}
+        TARGETS: ${{ inputs.targets }}
+        SEVERITY: ${{ inputs.severity }}
+        EXIT_CODE: ${{ inputs.exit-code }}
+        IGNOREFILE: ${{ inputs.ignorefile }}
+      run: bash "$GITHUB_ACTION_PATH/trivy.sh"
