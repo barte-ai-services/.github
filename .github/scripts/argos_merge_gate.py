@@ -54,9 +54,11 @@ DEPENDABOT = "dependabot[bot]"
 COMMITS_LISTED = 250
 RUNNING = "an Argos run on the head is still running"
 NO_REVIEW = "no Argos review ran on the head"
+# Any: the GitHub API's JSON; each reader takes the fields it needs, and a missing one raises, which refuses.
+Json = dict[str, Any]
 
 
-def pull_refusal(pull: dict[str, Any], repo: str, head: str) -> str | None:
+def pull_refusal(pull: Json, repo: str, head: str) -> str | None:
     base, source = pull["base"], pull["head"]
     default = base["repo"]["default_branch"]
     if pull["state"] != "open":
@@ -74,12 +76,13 @@ def pull_refusal(pull: dict[str, Any], repo: str, head: str) -> str | None:
     return None
 
 
-def author(comment: dict[str, Any]) -> str:
+def author(comment: Json) -> str:
     # The account of a deleted user comes as null.
-    return (comment["user"] or {}).get("login", "")
+    login: str = (comment["user"] or {}).get("login", "")
+    return login
 
 
-def only_dependabot(commits: list[dict[str, Any]], head: str) -> bool:
+def only_dependabot(commits: list[Json], head: str) -> bool:
     """Every commit is one that GitHub made and signed for Dependabot.
 
     The author is not enough, even on a signed commit: a writer can put Dependabot's e-mail there and sign
@@ -106,7 +109,7 @@ def writes(repo: str, login: str) -> bool:
         raise
 
 
-def session_refusal(comments: list[dict[str, Any]], repo: str, number: str, commits: list[str]) -> str | None:
+def session_refusal(comments: list[Json], repo: str, number: str, commits: list[str]) -> str | None:
     for comment in sorted(comments, key=lambda c: c["updated_at"], reverse=True):
         if not comment["body"].startswith(SESSION):
             continue
@@ -120,7 +123,7 @@ def session_refusal(comments: list[dict[str, Any]], repo: str, number: str, comm
     return None
 
 
-def ci_refusal(comment: dict[str, Any]) -> str | None:
+def ci_refusal(comment: Json) -> str | None:
     review = Review(comment["body"], comment["updated_at"], trusted=True)
     if not approves(review, reviewed(review) or ""):
         return "the CI Argos has not approved with 0 blockers"
@@ -129,7 +132,7 @@ def ci_refusal(comment: dict[str, Any]) -> str | None:
     return None
 
 
-def decisor_refusal(comment: dict[str, Any]) -> str | None:
+def decisor_refusal(comment: Json) -> str | None:
     header = HEADER.search(comment["body"])
     decisor = DECISOR.search(header.group(0)) if header else None
     decision = decisor.group(1).split(":")[0].strip() if decisor else ""
@@ -152,7 +155,7 @@ def run_refusal(repo: str, head: str) -> str | None:
     return refusal
 
 
-def ended_refusal(repo: str, runs: list[dict[str, Any]]) -> str | None:
+def ended_refusal(repo: str, runs: list[Json]) -> str | None:
     verdict_read = False
     for run in sorted(runs, key=lambda r: r["run_started_at"], reverse=True):
         jobs = gh(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]

@@ -10,6 +10,7 @@ library only. Needs bash and jq on the PATH.
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -124,7 +125,7 @@ class HoldScript(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def hold(self, verdict: str, blocking: str, **env: str):
+    def hold(self, verdict: str, blocking: str, **env: str) -> subprocess.CompletedProcess[str]:
         return self.run_step(
             self.script, GH_TOKEN="app", VERDICT=verdict, BLOCKING=blocking, FIXED="false",
             DECISION="auto_merge: risco=low", AUTOMERGE="true", **env,

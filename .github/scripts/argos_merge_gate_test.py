@@ -24,6 +24,9 @@ import argos_verdict
 from argos_permissions_test import jobs, permissions
 from test_argos_release import TEXT, step
 
+# Any: JSON in the shape of the GitHub API's answers, built here for the fake gh.
+Json = dict[str, Any]
+
 HERE = Path(__file__).resolve().parent
 GATE = HERE / "argos_merge_gate.py"
 CASES = HERE / "argos-verdict-cases"
@@ -44,36 +47,38 @@ HEAD = "f6e6c0a9d383516c16f809da82e892e23eb7f736"
 OLD = "1234567" + "0" * 33
 APP = "argos-by-ahrena[bot]"
 AUTO_MERGE = "auto_merge: risco=low, auto_merge=0.97, regressão=0.05"
-# The text names auto_merge too, as the real one does: only the word before the colon is the decision (#116).
+# The text names auto_merge too, as the real one does: only the word before the colon is the decision.
 HOLD_FOR_HUMAN = "hold_for_human: risco=medium, auto_merge=0.16, regressão=0.30"
 
 
-def ci(verdict: str = "approve", decision: str | None = AUTO_MERGE, blocking: int = 0, commit: str = HEAD, at: str = "2026-12-21T10:12:00Z") -> dict[str, Any]:
+def ci(verdict: str = "approve", decision: str | None = AUTO_MERGE, blocking: int = 0, commit: str = HEAD) -> Json:
     """The CI Argos's comment, in the shape the runtime publishes."""
     decisor = "" if decision is None else f"  ·  **Decisor:** `{decision}`"
     body = (
         f"<!-- ahrena-review -->\n## Ahrena · Code Review\n\n**Verdict:** `{verdict}`{decisor}\n\n"
         f"🔴 **{blocking}** bloqueantes · 🟡 **2** warnings\n\n<sub>commit {commit} · modo comment</sub>\n"
     )
+    at = "2026-12-21T10:12:00Z"
     return {"user": {"login": APP}, "node_id": "N", "body": body, "created_at": at, "updated_at": at}
 
 
-def session(verdict: str, commit: str = HEAD[:7], at: str = "2026-12-21T10:07:27Z", login: str = "writer") -> dict[str, Any]:
+def session(verdict: str, commit: str = HEAD[:7], at: str = "2026-12-21T10:07:27Z", login: str = "writer") -> Json:
     body = f"<!-- ahrena-review:5:{commit} verdict={verdict} -->\n\nopinion\n"
     return {"user": {"login": login}, "node_id": "S", "body": body, "created_at": at, "updated_at": at}
 
 
-def run(number: int = 1, status: str = "completed", argos: str | None = "success", verdict: str | None = "success", conclusion: str = "success") -> dict[str, Any]:
+def run(number: int = 1, status: str = "completed", argos: str | None = "success", verdict: str | None = "success") -> Json:
     """An Argos run of the head; verdict None is a caller pinned to a version without the verdict job."""
     names = {"argos / argos": argos, "argos / verdict": verdict}
     return {
-        "id": number, "event": "pull_request", "status": status, "conclusion": conclusion if status == "completed" else None,
+        "id": number, "event": "pull_request", "status": status, "conclusion": "success" if status == "completed" else None,
         "run_started_at": f"2026-12-21T10:{number:02d}:00Z",
         "jobs": [{"name": n, "conclusion": c, "status": "completed"} for n, c in names.items() if c is not None],
     }
 
 
-def state(**changes: Any) -> dict[str, Any]:
+# Any: each change replaces one JSON value of the fake state, of any shape.
+def state(**changes: Any) -> Json:
     """A pull request every bot may merge, with the changes a test makes to it."""
     pull = {
         "state": "open", "draft": False, "labels": [], "user": {"login": "writer"},
@@ -81,7 +86,7 @@ def state(**changes: Any) -> dict[str, Any]:
         "base": {"ref": "main", "repo": {"full_name": "o/r", "default_branch": "main"}},
     }
     pull.update(changes.pop("pull", {}))
-    base: dict[str, Any] = {"pull": pull, "comments": [ci()], "permissions": {"writer": "write"}, "runs": [run()], "auto": False}
+    base: Json = {"pull": pull, "comments": [ci()], "permissions": {"writer": "write"}, "runs": [run()], "auto": False}
     base.update(changes)
     return base
 
@@ -90,21 +95,22 @@ def state(**changes: Any) -> dict[str, Any]:
 ENABLERS = ("User", "Bot", True)
 
 
-def bump(author: str = "dependabot[bot]", committer: str = "web-flow", verified: bool = True, sha: str = HEAD) -> dict[str, Any]:
+def bump(author: str = "dependabot[bot]", committer: str = "web-flow", verified: bool = True, sha: str = HEAD) -> Json:
     """A commit as Dependabot pushes it: GitHub commits and signs it."""
     return {"sha": sha, "author": {"login": author}, "committer": {"login": committer}, "commit": {"verification": {"verified": verified}}}
 
 
-def dependabot(*commits: dict[str, Any], **pull: Any) -> dict[str, Any]:
+# Any: each field replaces one JSON value of the pull request, of any shape.
+def dependabot(*commits: Json, **pull: Any) -> Json:
     """A Dependabot pull request: the Argos never reviews it."""
     return state(comments=[], runs=[], commits=list(commits), pull={"user": {"login": "dependabot[bot]"}, **pull})
 
 
-def held() -> dict[str, Any]:
+def held() -> Json:
     return {"labels": [{"name": "argos:hold"}]}
 
 
-def based_on(branch: str) -> dict[str, Any]:
+def based_on(branch: str) -> Json:
     return {"base": {"ref": branch, "repo": {"full_name": "o/r", "default_branch": "main"}}}
 
 
@@ -128,7 +134,7 @@ class Forge(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.log = self.root / "log"
 
-    def execute(self, command: list[str], given: dict[str, Any], **env: str) -> subprocess.CompletedProcess[str]:
+    def execute(self, command: list[str], given: Json, **env: str) -> subprocess.CompletedProcess[str]:
         (self.root / "state.json").write_text(json.dumps(given))
         self.log.write_text("")
         base = {
@@ -146,19 +152,19 @@ class Forge(unittest.TestCase):
 
 
 class Gate(Forge):
-    def gate(self, given: dict[str, Any], **env: str) -> tuple[bool, str]:
+    def gate(self, given: Json, **env: str) -> tuple[bool, str]:
         done = self.execute([sys.executable, "-I", str(GATE)], given, **env)
         self.assertEqual(len(done.stdout.splitlines()), 1, done.stdout + done.stderr)
         line = done.stdout.strip()
         self.assertEqual(done.returncode == 0, line.startswith("approve "), line)
         return done.returncode == 0, line
 
-    def refused(self, given: dict[str, Any], why: str, **env: str) -> None:
+    def refused(self, given: Json, why: str, **env: str) -> None:
         allowed, line = self.gate(given, **env)
         self.assertFalse(allowed, line)
         self.assertIn(why, line)
 
-    def allowed(self, given: dict[str, Any], **env: str) -> None:
+    def allowed(self, given: Json, **env: str) -> None:
         allowed, line = self.gate(given, **env)
         self.assertTrue(allowed, line)
 
@@ -238,7 +244,7 @@ class Gate(Forge):
             line = self.gate(given, REQUIRE_RUN="true")[1]
             self.assertTrue(line.startswith("wait "), line)
 
-    def assertPerson(self, given: dict[str, Any], why: str, **env: str) -> None:
+    def assertPerson(self, given: Json, why: str, **env: str) -> None:
         allowed, line = self.gate(given, **env)
         self.assertFalse(allowed, line)
         self.assertTrue(line.startswith("person ") and why in line, line)
@@ -311,7 +317,7 @@ class Gate(Forge):
             "old pin failed": [run(argos="failure", verdict=None)],
             "a newer label event failed the verdict": [run(1), run(2, argos="skipped", verdict="failure")],
             "a newer run is queued": [run(1), run(2, status="queued", argos=None, verdict=None)],
-            "the newest run has no job": [run(1), run(2, argos=None, verdict=None, conclusion="cancelled")],
+            "the newest run has no job": [run(1), run(2, argos=None, verdict=None)],
         }
         for name, runs in refused.items():
             with self.subTest(name):
@@ -353,12 +359,12 @@ class Gate(Forge):
 class ReusableMerge(Forge):
     """The merge job of argos.yml."""
 
-    def merge(self, given: dict[str, Any], **env: str) -> list[str]:
+    def merge(self, given: Json, **env: str) -> list[str]:
         done = self.attempt(given, **env)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         return self.writes()
 
-    def attempt(self, given: dict[str, Any], **env: str) -> subprocess.CompletedProcess[str]:
+    def attempt(self, given: Json, **env: str) -> subprocess.CompletedProcess[str]:
         bin_dir = self.root / "argos-merge-gate-bin"
         bin_dir.mkdir(exist_ok=True)
         for name in ("argos_merge_gate.py", "argos_verdict.py"):
@@ -537,7 +543,7 @@ class Herald(Forge):
 
     git_env: dict[str, str] = {}
 
-    def sweep(self, given: dict[str, Any], author: str = "writer") -> tuple[list[str], str]:
+    def sweep(self, given: Json, author: str = "writer") -> tuple[list[str], str]:
         given = copy.deepcopy(given)
         pull = given["pull"]
         given["list"] = [{
@@ -556,7 +562,7 @@ class Herald(Forge):
     MERGE = f"gh pr merge 5 -R o/r --auto --squash --match-head-commit {HEAD} [token=job]"
     DISABLE = "gh pr merge 5 -R o/r --disable-auto [token=job]"
 
-    def assertRefused(self, given: dict[str, Any], why: str) -> None:
+    def assertRefused(self, given: Json, why: str) -> None:
         """Never enabled, and turned off when it was on, whoever turned it on."""
         writes, out = self.sweep(given)
         self.assertEqual(writes, [], out)
@@ -566,7 +572,7 @@ class Herald(Forge):
                 writes, out = self.sweep({**given, "auto": auto})
                 self.assertEqual(writes, [self.DISABLE], out)
 
-    def assertLeftToAPerson(self, given: dict[str, Any], why: str) -> None:
+    def assertLeftToAPerson(self, given: Json, why: str) -> None:
         """Never enabled; left on when a person turned it on, and off otherwise."""
         self.assertEqual(self.sweep(given)[0], [])
         writes, out = self.sweep({**given, "auto": "User"})
@@ -632,7 +638,7 @@ class Herald(Forge):
                 writes, out = self.sweep({**given, "auto": "Bot"}, author="app/dependabot")
                 self.assertEqual(writes, [self.DISABLE], out)
 
-    def updated_twice(self) -> tuple[dict[str, Any], str, str]:
+    def updated_twice(self) -> tuple[Json, str, str]:
         """A real history: A approved, then M1 and M2, two updates of the branch. The state, A and M1."""
         origin = self.root / "origin"
         config = self.root / "gitconfig"
