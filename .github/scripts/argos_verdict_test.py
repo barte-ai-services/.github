@@ -160,6 +160,16 @@ class Verdict(unittest.TestCase):
         early = unlabeled(at="2026-11-02T21:50:00Z")
         self.assertFalse(decide(pr(review=HELD_FOR_HUMAN, opinions=refused, hold_event=early)).passed)
 
+    def test_the_round_limit_is_read_before_auto_merge(self) -> None:
+        """#173/AC-6: after three refused commits, a fourth waits for a person whatever the Decisor said."""
+        refused = tuple(second(False, digit * 40) for digit in "123")
+        for opinions in (refused, (*refused, second(True))):
+            with self.subTest(opinions=len(opinions)):
+                verdict = decide(pr(opinions=opinions, second_result="skipped"))
+                self.assertFalse(verdict.passed)
+                self.assertIn("a person decides", verdict.reason)
+                self.assertTrue(decide(pr(opinions=opinions, hold_event=unlabeled(), second_result="skipped")).passed)
+
     def test_fails_with_a_blocker_or_no_approve(self) -> None:
         """#108/AC-2 #456/AC-2"""
         self.assertFalse(decide(pr(review=HELD)).passed)

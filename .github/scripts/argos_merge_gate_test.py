@@ -357,6 +357,13 @@ class Gate(Forge):
         self.assertAnswer("approve", state(comments=[ci(), second("request_changes", commit=OLD)]), "released")
         self.assertAnswer("approve", state(comments=[ci(), second("request_changes"), second()]), "released")
 
+    def test_the_round_limit_is_read_before_auto_merge(self) -> None:
+        """#173/AC-6: after three refused commits, a fourth waits for a person whatever the Decisor said."""
+        refused = [second("request_changes", digit * 40) for digit in "123"]
+        self.assertAnswer("wait", state(comments=[*refused, ci()]), "a person decides")
+        self.assertAnswer("wait", state(comments=[*refused, ci(), second()]), "a person decides")
+        self.allowed(state(comments=[*refused[:2], *refused[:2], ci()]))
+
     def test_only_the_argos_app_speaks_for_the_second_review(self) -> None:
         """#173/AC-2: another account, an edited comment, and a marker that is not the first line."""
         first = ci(decision=HOLD_FOR_HUMAN)

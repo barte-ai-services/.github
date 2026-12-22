@@ -53,7 +53,8 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from argos_verdict import (  # noqa: E402
-    ARGOS, HOLD, MARKER, Review, approves, decided, gh, newest, pages, read_opinions, reviewed, trusted,
+    ARGOS, HOLD, MARKER, MAX_ROUNDS, PERSON_DECIDES, Review, approves, decided, gh, newest, pages, read_opinions,
+    reviewed, rounds, trusted,
 )
 
 SESSION = "<!-- ahrena-review:"
@@ -218,7 +219,10 @@ def released(comment: Json, pull: Json, comments: list[Json], commits: list[str]
     when no second review spoke and the Decisor did not answer `auto_merge`.
     """
     head = pull["head"]["sha"][:7]
-    opinion = newest(read_opinions(comments), commits)
+    opinions = read_opinions(comments)
+    if rounds(opinions) >= MAX_ROUNDS:
+        return f"wait {PERSON_DECIDES}"
+    opinion = newest(opinions, commits)
     if opinion is not None and not opinion.approved:
         return f"wait the second review asked for changes on {opinion.commit[:7]}"
     if decided(comment["body"]) == "auto_merge":

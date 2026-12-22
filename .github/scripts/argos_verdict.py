@@ -79,6 +79,7 @@ SECOND = re.compile(
 )
 # After this many commits the second review asked to change, a person decides (#173).
 MAX_ROUNDS = 3
+PERSON_DECIDES = f"the second review asked for changes on {MAX_ROUNDS} commits: a person decides"
 
 
 @dataclass(frozen=True)
@@ -181,19 +182,19 @@ def rounds(opinions: Iterable[Opinion]) -> int:
 def second_refusal(pr: PullRequest) -> str | None:
     """Why the second review does not release an approved head, or None when it does. (#173)
 
-    The newest opinion about the head is read first: one that asks for changes refuses. Without one, a head the
-    Decisor answered `auto_merge` for needs no second review.
+    The round limit is read first, then the newest opinion about the head: one that asks for changes refuses.
+    Without one, a head the Decisor answered `auto_merge` for needs no second review.
     """
     if pr.review is None:
         return None
+    if rounds(pr.opinions) >= MAX_ROUNDS:
+        return PERSON_DECIDES
     # Under a head that only merges the base, what was said about the commit the review names still holds. (#173)
     opinion = newest(pr.opinions, (pr.head, reviewed(pr.review)))
     if opinion is None and decided(pr.review.body) == "auto_merge":
         return None
     if opinion is not None and opinion.approved:
         return None
-    if rounds(pr.opinions) >= MAX_ROUNDS:
-        return f"the second review asked for changes on {MAX_ROUNDS} commits: a person decides"
     if opinion is not None:
         return f"the second review asked for changes on {opinion.commit}"
     return f"the Decisor did not answer auto_merge, and no second review approved {pr.head}"
