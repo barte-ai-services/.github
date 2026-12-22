@@ -446,7 +446,8 @@ def selection_input(name: str) -> Json:
 
 def selects(case: Json) -> str:
     pull = {
-        "state": "open", "draft": False, "labels": [{"name": name} for name in case["labels"]],
+        "state": "open", "draft": False, "user": {"login": f"{SLUG}[bot]"},
+        "labels": [{"name": name} for name in case["labels"]],
         "head": {"sha": case["head"], "repo": {"full_name": REPOSITORY}},
         "base": {"ref": "main", "repo": {"default_branch": "main"}},
     }
