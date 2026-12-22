@@ -457,7 +457,7 @@ def selects(case: Json) -> str:
         mock.patch.object(argos_merge_gate, "pages", return_value=comments),
         mock.patch.object(argos_merge_gate, "trusted", return_value=True),
     ):
-        return argos_merge_gate.gate(REPOSITORY, str(case["pr"]), case["head"], "", False)
+        return argos_merge_gate.gate(REPOSITORY, str(case["pr"]), [case["head"]], False)
 
 
 class BumpPullRequestSelection(unittest.TestCase):

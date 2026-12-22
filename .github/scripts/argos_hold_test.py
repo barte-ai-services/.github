@@ -148,6 +148,15 @@ class HoldScript(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.run_step.calls(), [])
 
+    def test_an_approve_the_decisor_did_not_release_leaves_auto_merge_on(self) -> None:
+        """#116/AC-1"""
+        done = self.run_step(
+            self.script, GH_TOKEN="app", VERDICT="approve", BLOCKING="0", FIXED="false",
+            DECISION="hold_for_human: risco=medium", AUTOMERGE="true",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.run_step.calls(), [])
+
     def test_an_empty_verdict_adds_no_label_and_fails(self) -> None:
         """#100/AC-4 #100/AC-5: the script, called with no VERDICT, touches neither label nor auto-merge."""
         for blocking in ("", "0", "1"):

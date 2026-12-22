@@ -59,6 +59,8 @@ if re.fullmatch(r"repos/o/r/pulls/\d+", path):
     answer({**state["pull"], "auto_merge": {"enabled_by": enabled_by} if auto else None})
 if re.fullmatch(r"repos/o/r/issues/\d+/comments", path):
     answer([state["comments"]] if "--slurp" in args else state["comments"])
+if re.fullmatch(r"repos/o/r/issues/\d+/labels", path) and "-f" in args:
+    answer([{"name": args[args.index("-f") + 1].removeprefix("labels[]=")}])
 if match := re.fullmatch(r"repos/o/r/collaborators/(.+)/permission", path):
     if match.group(1) not in state["permissions"]:
         fail("gh: Not Found (HTTP 404)")
