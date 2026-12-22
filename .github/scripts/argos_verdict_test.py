@@ -13,7 +13,7 @@ from unittest import mock
 WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "argos.yml"
 
 import argos_verdict
-from argos_verdict import HoldEvent, PullRequest, Review, decide, patch_id, same_diff
+from argos_verdict import HoldEvent, Opinion, PullRequest, Review, decide, patch_id, same_diff
 
 HEAD = "e53da8a1286e27cb673b063ec1519b64c396daed"
 OTHER = "0000000000000000000000000000000000000000"
@@ -54,6 +54,8 @@ def pr(
     hold_event: HoldEvent | None = None,
     argos_result: str = "success",
     same_diff: bool = False,
+    opinions: tuple[Opinion, ...] = (),
+    second_result: str = "success",
 ) -> PullRequest:
     return PullRequest(
         draft=draft,
@@ -63,7 +65,14 @@ def pr(
         hold_event=hold_event,
         argos_result=argos_result,
         same_diff=same_diff,
+        opinions=opinions,
+        second_result=second_result,
     )
+
+
+def second(approved: bool, commit: str = HEAD, at: str = "2026-11-02T21:55:00Z") -> Opinion:
+    """What the second review said about a commit. (#173)"""
+    return Opinion(commit=commit, base="b" * 40, approved=approved, at=at)
 
 
 class Verdict(unittest.TestCase):
@@ -81,9 +90,47 @@ class Verdict(unittest.TestCase):
         self.assertFalse(decide(pr(review=None)).passed)
         self.assertFalse(decide(pr(review=review(body("approve", "auto_merge:", OTHER)))).passed)
 
-    def test_passes_when_the_decisor_holds_for_a_human(self) -> None:
-        """#108/AC-2 #456/AC-1: the Decisor only informs; an approve with 0 blockers releases."""
-        self.assertTrue(decide(pr(review=HELD_FOR_HUMAN)).passed)
+    def test_without_auto_merge_the_second_review_decides(self) -> None:
+        """#173/AC-2 #173/AC-3 #173/AC-4: also when the Decisor did not answer, or cannot be read."""
+        for decision in ("hold_for_human: risco=medium", "hold_for_human: sem decisor", "—", "", "later: x"):
+            with self.subTest(decision=decision):
+                first = review(body("approve", decision))
+                self.assertFalse(decide(pr(review=first)).passed)
+                self.assertFalse(decide(pr(review=first, second_result="skipped")).passed)
+                self.assertFalse(decide(pr(review=first, opinions=(second(True, OTHER),))).passed)
+                self.assertTrue(decide(pr(review=first, opinions=(second(True),))).passed)
+                refused = decide(pr(review=first, opinions=(second(True), second(False))))
+                self.assertFalse(refused.passed)
+                self.assertIn("asked for changes", refused.reason)
+
+    def test_with_auto_merge_the_second_review_is_not_needed(self) -> None:
+        """#173/AC-1"""
+        self.assertTrue(decide(pr(second_result="skipped")).passed)
+
+    def test_a_second_review_that_did_not_conclude_refuses(self) -> None:
+        """#173/AC-5: an opinion left before does not cover for the job that failed now."""
+        for result in ("failure", "cancelled", ""):
+            with self.subTest(result=result):
+                verdict = decide(pr(review=HELD_FOR_HUMAN, opinions=(second(True),), second_result=result))
+                self.assertFalse(verdict.passed)
+                self.assertIn("run the failed jobs again", verdict.reason)
+
+    def test_the_second_review_never_turns_a_refusal_into_a_pass(self) -> None:
+        """#173/AC-3"""
+        approve = (second(True),)
+        self.assertFalse(decide(pr(review=HELD, opinions=approve)).passed)
+        self.assertFalse(decide(pr(review=None, opinions=approve)).passed)
+        self.assertFalse(decide(pr(review=HELD_FOR_HUMAN, opinions=approve, held=True)).passed)
+
+    def test_after_three_refused_commits_a_person_decides(self) -> None:
+        """#173/AC-6: commits count once, and an admin who lifts the hold after the last opinion releases it."""
+        refused = tuple(second(False, digit * 40) for digit in "123")
+        self.assertIn("a person decides", decide(pr(review=HELD_FOR_HUMAN, opinions=refused)).reason)
+        repeated = (*refused[:2], *refused[:2])
+        self.assertNotIn("a person decides", decide(pr(review=HELD_FOR_HUMAN, opinions=repeated)).reason)
+        self.assertTrue(decide(pr(review=HELD_FOR_HUMAN, opinions=refused, hold_event=unlabeled())).passed)
+        early = unlabeled(at="2026-11-02T21:50:00Z")
+        self.assertFalse(decide(pr(review=HELD_FOR_HUMAN, opinions=refused, hold_event=early)).passed)
 
     def test_fails_with_a_blocker_or_no_approve(self) -> None:
         """#108/AC-2 #456/AC-2"""
@@ -180,6 +227,13 @@ class BaseMerge(unittest.TestCase):
         verdict = decide(pr(review=approved, same_diff=True))
         self.assertTrue(verdict.passed)
         self.assertIn("only merges the base", verdict.reason)
+
+    def test_the_second_opinion_holds_under_the_merge_too(self) -> None:
+        """#173/AC-3 #173/AC-4"""
+        first = review(body("approve", "hold_for_human: risco=medium", OTHER))
+        for approved in (True, False):
+            opinions = (second(approved, OTHER),)
+            self.assertEqual(decide(pr(review=first, same_diff=True, opinions=opinions)).passed, approved)
 
     def test_the_same_diff_carries_only_what_the_review_said(self) -> None:
         """#108/AC-2 #235/AC-2: no approve, a hold or a forged comment still fail."""
@@ -318,7 +372,7 @@ class ReasonFile(unittest.TestCase):
     """#108/AC-1: the script hands its reason to the step that publishes the check run."""
 
     def run_main(self, loaded: PullRequest, reason_file: str | None) -> int:
-        env = {"REPO": "o/r", "PR": "7", "BASE": OTHER, "HEAD": HEAD, "ARGOS_RESULT": "success"}
+        env = {"REPO": "o/r", "PR": "7", "BASE": OTHER, "HEAD": HEAD, "ARGOS_RESULT": "success", "SECOND_RESULT": "skipped"}
         if reason_file is not None:
             env["VERDICT_REASON_FILE"] = reason_file
         with mock.patch.dict(os.environ, env, clear=True):
@@ -363,7 +417,7 @@ class Workflow(unittest.TestCase):
 
     def test_the_reusable_has_the_verdict_job_after_the_review(self) -> None:
         """#108/AC-1"""
-        self.assertIn("needs: review", self.verdict)
+        self.assertIn("needs: [review, second]", self.verdict)
         self.assertIn("if: ${{ always() }}", self.verdict)
         self.assertIn("timeout-minutes: 5", self.verdict)
         self.assertRegex(self.verdict, r"checks: write")

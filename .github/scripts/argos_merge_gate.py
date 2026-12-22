@@ -5,17 +5,22 @@ One rule for the two bots that merge: the merge job of the reusable argos.yml (a
 auto-merge.yml (herald-barte). It allows a merge only when all of this holds for the current head:
 - the pull request is open, not a draft, not from a fork, at the head the caller read, based on the
   repository's default branch, and without argos:hold;
-- the newest comment of the CI Argos, edited by no one else, approves that head with 0 blockers, is
-  not a `fixed:` one, and carries a decision of its Decisor that can be read;
+- the newest comment of the CI Argos, edited by no one else, approves that head with 0 blockers, and is
+  not a `fixed:` one;
+- its Decisor answered `auto_merge`, or else the newest opinion of the second review on that head approves
+  it (#173). The second review is a job of argos.yml, and its opinion a comment of the same app;
 - the newest marker the review sessions left on that head, if any, is an approve.
 The two sources are read apart: a later CI approve does not hide a session that asked for changes, as
 in infra#665; a later session approve on the same head does. Only a writer of the repository speaks
 for a session. What is missing, unreadable or unknown refuses.
 
-No answer waits for a person because of the Decisor. When it decided anything but `auto_merge`, the merge
-is released once the caller adds argos:second-review, and the caller does not merge if it cannot. The label
-records that the Decisor saw a risk, or did not answer. Nothing examines it before the merge; a second
-automated review will. A missing or unreadable decision refuses.
+A Decisor that did not answer `auto_merge`, or that cannot be read, never waits for a person: the second review
+decides. The one exception is a head whose Argos run had no job for it, because the caller pins a version from
+before #173 or the run is older than it. Such a head can only be told apart with REQUIRE_RUN, and it keeps the
+rule it was reviewed under: a decision that can be read releases it once the caller adds argos:second-review,
+and the caller does not merge if it cannot. A pull request that changes its own argos.yml does not get the
+exception, since it picks the version that reviews it. Remove the exception, `approve-with-risk` and the label
+when no repository pins a version without the job.
 
 Environment: GH_TOKEN, REPO, PR, HEAD, and optionally
 - BASE_MERGE_OF: every commit the head carries over, separated by whitespace, once the caller proved that
@@ -26,7 +31,7 @@ Environment: GH_TOKEN, REPO, PR, HEAD, and optionally
 
 It prints one line and exits 0 only on approve:
 - `approve <why>`: a bot may merge;
-- `approve-with-risk <why>`: the same, after the caller added argos:second-review. The
+- `approve-with-risk <why>`: the exception above, after the caller added argos:second-review. The
   exit code is 1, so that a caller that does not know this answer does not merge;
 - `running <why>`: all that is missing is an Argos run on the head that has not ended. An auto-merge that a
   person turned on stays;
@@ -47,20 +52,25 @@ from typing import Any
 # `python3 -I` leaves this directory off sys.path, and argos_verdict.py is next to this file.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from argos_verdict import ARGOS, HEADER, HOLD, MARKER, Review, approves, gh, pages, reviewed, trusted  # noqa: E402
+from argos_verdict import (  # noqa: E402
+    ARGOS, HOLD, MARKER, Review, approves, decided, gh, newest, pages, read_opinions, reviewed, trusted,
+)
 
-DECISOR = re.compile(r"\*\*Decisor:\*\*\s*`([^`]*)`")
 SESSION = "<!-- ahrena-review:"
 SESSION_MARKER = re.compile(r"<!-- ahrena-review:(\d+):([0-9a-f]{7,40})?(?: verdict=([a-z_-]+) -->)?")
 WRITERS = ("admin", "maintain", "write")
 DEPENDABOT = "dependabot[bot]"
 SECOND_REVIEW = "argos:second-review"
-# What the Decisor can say on an approve. A word that is not here is not a decision that was read.
-DECISIONS = ("auto_merge", "hold_for_human")
+# The name argos.yml gives the second review's job. A skipped job is listed too.
+SECOND_JOB = "second-review"
+CALLER = ".github/workflows/argos.yml"
+# The API lists at most this many files of a pull request.
+FILES_LISTED = 3000
 # The API lists at most this many commits of a pull request.
 COMMITS_LISTED = 250
 RUNNING = "an Argos run on the head is still running"
 NO_REVIEW = "no Argos review ran on the head"
+NO_VERDICT = "the Argos verdict job on the head did not succeed"
 # Any: the GitHub API's JSON; each reader takes the fields it needs, and a missing one raises, which refuses.
 Json = dict[str, Any]
 
@@ -139,50 +149,58 @@ def ci_refusal(comment: Json) -> str | None:
     return None
 
 
-def decided(comment: Json) -> str | None:
-    header = HEADER.search(comment["body"])
-    decisor = DECISOR.search(header.group(0)) if header else None
-    decision = decisor.group(1).split(":")[0].strip() if decisor else None
-    return decision if decision in DECISIONS else None
+def run_answer(repo: str, head: str) -> tuple[str | None, bool]:
+    """Why the runs on the head refuse, and whether the one that reviewed it knows the second review.
 
-
-def run_refusal(repo: str, head: str) -> str | None:
-    """The review job, and the verdict job where the caller's version has one, ended well on the head."""
+    The review job, and the verdict job where the caller's version has one, must have ended well.
+    """
     listed = gh(f"repos/{repo}/actions/workflows/argos.yml/runs?head_sha={head}&per_page=100")
     runs = [r for r in listed["workflow_runs"] if r["event"] in ("pull_request", "pull_request_target")]
     if not runs:
-        return "no Argos run on the head"
+        return "no Argos run on the head", True
     if listed["total_count"] > 100:
-        return "too many Argos runs on the head to read"
+        return "too many Argos runs on the head to read", True
     ended = [r for r in runs if r["status"] == "completed"]
     # A failure already known is the reason, also while another run is still going.
-    refusal = ended_refusal(repo, ended) if ended else NO_REVIEW
+    refusal, second = ended_answer(repo, ended) if ended else (NO_REVIEW, True)
     if len(ended) < len(runs) and refusal in (None, NO_REVIEW):
-        return RUNNING
-    return refusal
+        return RUNNING, True
+    return refusal, second
 
 
-def ended_refusal(repo: str, runs: list[Json]) -> str | None:
-    verdict_read = False
+def ended_answer(repo: str, runs: list[Json]) -> tuple[str | None, bool]:
+    # When each verdict ended, and how.
+    verdicts: list[tuple[str, bool]] = []
     for run in sorted(runs, key=lambda r: r["run_started_at"], reverse=True):
         jobs = gh(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
         if not jobs:
             # GitHub cancels a run that waits in a concurrency group when a newer event arrives: it said nothing.
             if run["conclusion"] == "cancelled":
                 continue
-            return "an Argos run on the head has no job"
+            return "an Argos run on the head has no job", True
         # `argos / verdict`, or `argos/verdict`: a caller's own job, or the check run listed with the jobs.
         ended = [(job["name"].split("/")[-1].strip(), job["conclusion"]) for job in jobs]
-        verdicts = [conclusion for name, conclusion in ended if name == "verdict"]
-        if verdicts and not verdict_read:
-            verdict_read = True
-            if any(conclusion != "success" for conclusion in verdicts):
-                return "the Argos verdict job on the head did not succeed"
+        said = [(job.get("completed_at") or run["run_started_at"], conclusion == "success")
+                for job, (name, conclusion) in zip(jobs, ended) if name == "verdict"]
+        if said:
+            verdicts.append((max(at for at, _ in said), all(good for _, good in said)))
         # A label event skips the review: the one before it decides.
         reviews = [conclusion for name, conclusion in ended if name == "argos" and conclusion != "skipped"]
         if reviews:
-            return None if all(c == "success" for c in reviews) else "the Argos review job on the head did not succeed"
-    return NO_REVIEW
+            # The verdict that ended last is the one the check shows. A label event that came in while the reviews
+            # ran started later and ended first.
+            if verdicts and not max(verdicts)[1]:
+                return NO_VERDICT, True
+            if any(conclusion != "success" for conclusion in reviews):
+                return "the Argos review job on the head did not succeed", True
+            return None, SECOND_JOB in [name for name, _ in ended]
+    return (NO_VERDICT if verdicts and not max(verdicts)[1] else NO_REVIEW), True
+
+
+def picks_its_reviewer(repo: str, number: str) -> bool:
+    """The pull request changes the workflow that calls the Argos, or has too many files to tell."""
+    files = pages(f"repos/{repo}/pulls/{number}/files?per_page=100")
+    return len(files) >= FILES_LISTED or any(CALLER in (f["filename"], f.get("previous_filename")) for f in files)
 
 
 def dependabot_answer(ci: list[Json], commits: list[str]) -> str:
@@ -193,13 +211,24 @@ def dependabot_answer(ci: list[Json], commits: list[str]) -> str:
     return f"wait {refusal}" if refusal else "dependabot every commit is Dependabot's own: its workflow decides"
 
 
-def released(comment: Json, pull: Json) -> str:
-    """The answer when everything but the Decisor allows the merge."""
-    decision, head = decided(comment), pull["head"]["sha"][:7]
-    if decision is None:
-        return "wait the Decisor left no decision that can be read"
-    if decision == "auto_merge":
+def released(comment: Json, pull: Json, comments: list[Json], commits: list[str]) -> str | None:
+    """The answer the two reviews give, when everything else allows the merge; None when no second review spoke."""
+    head = pull["head"]["sha"][:7]
+    if decided(comment["body"]) == "auto_merge":
         return f"approve the Argos released {head}"
+    opinion = newest(read_opinions(comments), commits)
+    if opinion is None:
+        return None
+    if opinion.approved:
+        return f"approve the Argos released {head}, and so did the second review"
+    return f"wait the second review asked for changes on {opinion.commit[:7]}"
+
+
+def released_before(decision: str | None, repo: str, number: str, pull: Json) -> str | None:
+    """The answer for a head whose run had no job for the second review (the exception of the docstring)."""
+    if decision is None or picks_its_reviewer(repo, number):
+        return None
+    head = pull["head"]["sha"][:7]
     if SECOND_REVIEW in [label["name"] for label in pull["labels"]]:
         return f"approve the Argos released {head}, and {SECOND_REVIEW} records that the Decisor said {decision}"
     return f"approve-with-risk the Argos released {head}, and the Decisor said {decision}"
@@ -225,10 +254,13 @@ def gate(repo: str, number: str, commits: list[str], require_run: bool) -> str:
     commit = reviewed(Review(ci[-1]["body"], ci[-1]["updated_at"], trusted=True))
     if commit not in commits:
         return f"stale {commit} the approve is of {str(commit)[:7]}, not of the head {head[:7]}"
-    refusal = run_refusal(repo, head) if require_run else None
+    refusal, second = run_answer(repo, head) if require_run else (None, True)
     if refusal:
         return f"{'running' if refusal == RUNNING else 'wait'} {refusal}"
-    return released(ci[-1], pull)
+    answer = released(ci[-1], pull, comments, commits)
+    if answer is None and not second:
+        answer = released_before(decided(ci[-1]["body"]), repo, number, pull)
+    return answer or f"wait the Decisor did not answer auto_merge, and no second review approved {head[:7]}"
 
 
 def main() -> int:

@@ -10,8 +10,11 @@ It passes only on positive evidence:
   decision is not `fixed:` (the Erodos pushed a commit, and that commit's review decides);
 - the pull request has no argos:hold.
 
-The Decisor (the Clef) does not hold the merge: its answer is information in the opinion
-(barte-ai-services/.github#45, Fernando's decision of 12/11/2026).
+The Decisor (the Clef) makes no pull request wait for a person (barte-ai-services/.github#45, #116). When it
+answers anything but `auto_merge`, or its answer cannot be read, the approve above is not enough: a second
+automated review, focused on the risk, decides (#173). It leaves its own comment, bound to one commit, and
+the check passes only when the newest one about the head approves. After MAX_ROUNDS commits it asked to
+change, a person decides.
 
 The absence of the hold is not enough. Between ready and the comment there is no
 label, and that is the window the org's auto-merge cron merged #163 through.
@@ -25,7 +28,7 @@ numbers do not count, whitespace does, a binary counts by its content). The org'
 reusable applies the same rule (barte-ai-services/.github#39, merged by #40) and then
 leaves the comment alone, so an admin's lift outlives the merge too.
 
-The one bypass is an admin who removes argos:hold after the Argos last spoke. The
+The one bypass is an admin who removes argos:hold after the Argos last spoke, the second review included. The
 check reads the bypass from the timeline, not from the event that started the run,
 because a waiting run can be replaced by a later one. A removal by anyone else
 (other than the Argos app, through which the reusable lifts the hold when it approves)
@@ -33,7 +36,7 @@ gets the label back.
 
 Run by the verdict job of the reusable .github/workflows/argos.yml (barte-ai-services/.github#108),
 from the commit of that workflow and never from the pull request, with GH_TOKEN, REPO, PR, BASE,
-HEAD and ARGOS_RESULT in the environment, in a checkout of the head with its history. It exits 1
+HEAD, ARGOS_RESULT and SECOND_RESULT in the environment, in a checkout of the head with its history. It exits 1
 when the check fails. When VERDICT_REASON_FILE is set, the reason is written there too, for the
 step that publishes it in the argos/verdict check run.
 """
@@ -45,6 +48,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -64,6 +68,16 @@ FIXED = re.compile(r"\*\*Decisor:\*\*\s*`fixed[:`]")
 BLOCKERS = re.compile(r"^\*\*Verdict:\*\*[^\n]*\n\n🔴 \*\*(\d+)\*\* bloqueante", re.MULTILINE)
 # The reusable appends this line last, after the model's text. (#108)
 FOOTER = re.compile(r"^<sub>commit ([0-9a-f]{40}) · ", re.MULTILINE)
+DECISOR = re.compile(r"\*\*Decisor:\*\*\s*`([^`]*)`")
+# What the Decisor can say on an approve. A word that is not here is not a decision that was read.
+DECISIONS = ("auto_merge", "hold_for_human")
+# The first line of the second review's comment, which argos_second_review.py writes before any text of the
+# model (#173). `base` is the merge base of the diff it read.
+SECOND = re.compile(
+    r"\A<!-- argos-second-review commit=([0-9a-f]{40}) base=([0-9a-f]{40}) verdict=(approve|request_changes) -->\n"
+)
+# After this many commits the second review asked to change, a person decides (#173).
+MAX_ROUNDS = 3
 
 
 @dataclass(frozen=True)
@@ -72,6 +86,16 @@ class Review:
     updated_at: str
     # No one but the Argos edited the comment: editing does not change the author. (#108)
     trusted: bool
+
+
+@dataclass(frozen=True)
+class Opinion:
+    """What the second review said about one commit, in a comment that no one but the Argos wrote. (#173)"""
+
+    commit: str
+    base: str
+    approved: bool
+    at: str
 
 
 @dataclass(frozen=True)
@@ -95,6 +119,9 @@ class PullRequest:
     argos_result: str
     # The head only merges the base into the commit the review names: same diff against the base. (#108)
     same_diff: bool = False
+    # Every opinion of the second review, oldest first, and the result of its job in this run. (#173)
+    opinions: tuple[Opinion, ...] = ()
+    second_result: str = "skipped"
 
 
 @dataclass(frozen=True)
@@ -131,13 +158,51 @@ def approves(review: Review | None, head: str, same_diff: bool = False) -> bool:
     )
 
 
+def decided(body: str) -> str | None:
+    """The word of the Decisor in the header of the Argos comment, or None when it cannot be read."""
+    header = HEADER.search(body)
+    decisor = DECISOR.search(header.group(0)) if header else None
+    decision = decisor.group(1).split(":")[0].strip() if decisor else None
+    return decision if decision in DECISIONS else None
+
+
+def newest(opinions: Iterable[Opinion], commits: Iterable[str | None]) -> Opinion | None:
+    """The last thing the second review said about any of these commits."""
+    about = set(commits)
+    return next((o for o in reversed(tuple(opinions)) if o.commit in about), None)
+
+
+def rounds(opinions: Iterable[Opinion]) -> int:
+    """How many commits the second review asked to change. A run that did not conclude leaves no opinion."""
+    return len({o.commit for o in opinions if not o.approved})
+
+
+def second_refusal(pr: PullRequest) -> str | None:
+    """Why the second review does not release an approved head, or None when it does, or was not due. (#173)"""
+    if pr.review is None or decided(pr.review.body) == "auto_merge":
+        return None
+    if pr.second_result not in ("success", "skipped"):
+        return f"the second review ended {pr.second_result}: run the failed jobs again"
+    # Under a head that only merges the base, what was said about the commit the review names still holds.
+    opinion = newest(pr.opinions, (pr.head, reviewed(pr.review)))
+    if opinion is not None and opinion.approved:
+        return None
+    if rounds(pr.opinions) >= MAX_ROUNDS:
+        return f"the second review asked for changes on {MAX_ROUNDS} commits: a person decides"
+    if opinion is not None:
+        return f"the second review asked for changes on {opinion.commit}"
+    return f"the Decisor did not answer auto_merge, and no second review approved {pr.head}"
+
+
 def lifted_by_admin(pr: PullRequest) -> bool:
     event = pr.hold_event
+    spoke = [pr.review.updated_at] if pr.review is not None else []
+    spoke += [opinion.at for opinion in pr.opinions]
     return (
         event is not None
         and event.action == "unlabeled"
         and event.by_admin
-        and (pr.review is None or event.at > pr.review.updated_at)
+        and all(event.at > at for at in spoke)
     )
 
 
@@ -168,12 +233,15 @@ def decide(pr: PullRequest) -> Verdict:
             "the Argos comment has no Verdict header or commit footer: the reusable's "
             "comment format changed, and this check reads the one pinned in argos.yml",
         )
-    if approved:
+    refusal = second_refusal(pr) if approved else None
+    if approved and refusal is None:
         commit = reviewed(pr.review)
         merged = "" if commit == pr.head else f", and {pr.head} only merges the base into it"
         return Verdict(True, f"the CI Argos approved {commit}{merged} with 0 blockers")
     if lifted_by_admin(pr):
         return Verdict(True, f"an admin lifted {HOLD} after the CI Argos last spoke")
+    if refusal is not None:
+        return Verdict(False, refusal)
     return Verdict(False, f"the CI Argos has not approved {pr.head}")
 
 
@@ -287,12 +355,28 @@ def trusted(node_id: str) -> bool:
     )
 
 
-def load(repo: str, number: str, base: str, head: str, argos_result: str) -> PullRequest:
+def read_opinions(comments: Iterable[Any]) -> tuple[Opinion, ...]:
+    """The opinions of the second review among the comments of a pull request, in their order. (#173)
+
+    Only the Argos app's account counts, and only a comment no one else edited: anyone can post the marker.
+    """
+    marked = [
+        (c, SECOND.match(c["body"])) for c in comments if (c["user"] or {}).get("login") == ARGOS
+    ]
+    return tuple(
+        Opinion(match.group(1), match.group(2), match.group(3) == "approve", c["updated_at"])
+        for c, match in marked
+        if match is not None and trusted(c["node_id"])
+    )
+
+
+def load(
+    repo: str, number: str, base: str, head: str, argos_result: str, second_result: str
+) -> PullRequest:
     pull = gh(f"repos/{repo}/pulls/{number}")
+    listed = pages(f"repos/{repo}/issues/{number}/comments")
     comments = [
-        c
-        for c in pages(f"repos/{repo}/issues/{number}/comments")
-        if c["user"]["login"] == ARGOS and c["body"].startswith(MARKER)
+        c for c in listed if (c["user"] or {}).get("login") == ARGOS and c["body"].startswith(MARKER)
     ]
     review = None
     if comments:
@@ -319,13 +403,16 @@ def load(repo: str, number: str, base: str, head: str, argos_result: str) -> Pul
         hold_event=hold_event,
         argos_result=argos_result,
         same_diff=commit is not None and same_diff(base, commit, head),
+        opinions=read_opinions(listed),
+        second_result=second_result,
     )
 
 
 def main() -> int:
     env = os.environ
     repo, number = env["REPO"], env["PR"]
-    verdict = decide(load(repo, number, env["BASE"], env["HEAD"], env["ARGOS_RESULT"]))
+    pr = load(repo, number, env["BASE"], env["HEAD"], env["ARGOS_RESULT"], env["SECOND_RESULT"])
+    verdict = decide(pr)
     if verdict.restore_hold:
         gh("-X", "POST", f"repos/{repo}/issues/{number}/labels", "-f", f"labels[]={HOLD}")
     print(("pass: " if verdict.passed else "fail: ") + verdict.reason)

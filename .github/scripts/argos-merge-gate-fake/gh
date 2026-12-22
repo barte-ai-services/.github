@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A fake `gh` for argos_merge_gate_test.py (#116, #168): it answers from the JSON file in FAKE_GH_STATE.
+"""A fake `gh` for argos_merge_gate_test.py and argos_second_review_test.py (#116, #168, #173): it answers from the JSON file in FAKE_GH_STATE.
 
 Each call is appended to FAKE_GH_LOG with the token it ran under. A call it does not know fails, so
 that a test never passes on an answer the forge would not give. It is a committed executable because a
@@ -35,6 +35,10 @@ def fail(message: str) -> None:
     sys.exit(1)
 
 
+if "POST" in args and re.search(r"issues/\d+/comments ", call):
+    # The comment as it goes out, for the test to read whole.
+    with open(os.environ["FAKE_GH_LOG"] + ".body", "w", encoding="utf-8") as posted:
+        posted.write(args[args.index("-f") + 1].removeprefix("body="))
 for denied in state.get("deny", []):
     if denied in call:
         fail("gh: Resource not accessible by integration (HTTP 403)")
@@ -48,7 +52,9 @@ if call.startswith("pr view"):
 if call.startswith(("pr merge", "pr update-branch", "pr comment")):
     sys.exit(0)
 if call.startswith("api graphql"):
-    answer([{"data": {"node": {"author": {"login": "argos-by-ahrena"}, "userContentEdits": {"nodes": [{"editor": {"login": e}} for e in state.get("editors", [])]}}}}])
+    # editors: who edited every comment; edited: who edited the comment of a node id.
+    editors = [*state.get("editors", []), *(who for node, who in state.get("edited", {}).items() if f"id={node}" in args)]
+    answer([{"data": {"node": {"author": {"login": "argos-by-ahrena"}, "userContentEdits": {"nodes": [{"editor": {"login": e}} for e in editors]}}}}])
 path = next((a for a in args if a.startswith("repos/")), "")
 if path == "repos/o/r":
     answer({"allow_auto_merge": True, "allow_merge_commit": False, "allow_squash_merge": True, "default_branch": "main"})
@@ -57,6 +63,8 @@ if re.fullmatch(r"repos/o/r/pulls/\d+", path):
     auto = state.get("auto")
     enabled_by = {"type": auto} if isinstance(auto, str) else None
     answer({**state["pull"], "auto_merge": {"enabled_by": enabled_by} if auto else None})
+if re.fullmatch(r"repos/o/r/issues/\d+/comments", path) and "POST" in args:
+    answer({"user": {"login": state.get("posts_as", "argos-by-ahrena[bot]")}})
 if re.fullmatch(r"repos/o/r/issues/\d+/comments", path):
     answer([state["comments"]] if "--slurp" in args else state["comments"])
 if re.fullmatch(r"repos/o/r/issues/\d+/labels", path) and "-f" in args:
@@ -73,6 +81,8 @@ if match := re.match(r"repos/o/r/actions/runs/(\d+)/jobs", path):
     answer({"jobs": next(r["jobs"] for r in state["runs"] if r["id"] == int(match.group(1)))})
 if re.fullmatch(r"repos/o/r/pulls/\d+/commits", path):
     answer([state["commits"]])
+if re.match(r"repos/o/r/pulls/\d+/files", path):
+    answer([[{"filename": name} for name in state.get("files", [])]])
 if (name := path.removeprefix("repos/o/r/commits/")) in state.get("graph", {}):
     answer(state["graph"][name])
 if re.fullmatch(r"repos/o/r/commits/\w+", path):

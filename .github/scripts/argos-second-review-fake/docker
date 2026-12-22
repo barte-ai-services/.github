@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""A fake `docker` for argos_second_review_test.py (#173): it plays the model's container.
+
+It writes to FAKE_DOCKER_LOG what the container would see (the arguments, the environment it was given
+and the files mounted in it), then does what FAKE_DOCKER_STATE says: print an answer, exit with a code or
+hang. It is a committed executable because a temporary directory may be noexec.
+"""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+args = sys.argv[1:]
+log = Path(os.environ["FAKE_DOCKER_LOG"])
+if args[0] == "kill":
+    log.with_suffix(".killed").write_text(args[1])
+    sys.exit(0)
+
+options = list(zip(args, args[1:]))
+mounts = {target: source for source, target, *_ in (value.split(":") for flag, value in options if flag == "-v")}
+passed = [value for flag, value in options if flag == "-e"]
+repo = Path(mounts["/repo"])
+log.write_text(json.dumps({
+    "args": args,
+    "env": {name.split("=")[0]: name.split("=", 1)[1] if "=" in name else os.environ.get(name) for name in passed},
+    "volumes": [value for flag, value in options if flag == "-v"],
+    "files": {target: Path(source).read_text() for target, source in mounts.items() if target != "/repo"},
+    "repo": sorted(str(path.relative_to(repo)) for path in repo.rglob("*") if ".git" not in path.relative_to(repo).parts),
+}))
+
+state = json.loads(os.environ["FAKE_DOCKER_STATE"])
+time.sleep(state.get("hang", 0))
+sys.stdout.write(state["out"])
+sys.exit(state.get("code", 0))
