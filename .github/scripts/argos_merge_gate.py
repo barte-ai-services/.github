@@ -311,12 +311,10 @@ def gate(repo: str, number: str, head: Head, require_run: bool) -> str:
         return f"wait {refusal}"
     comments = pages(f"repos/{repo}/issues/{number}/comments")
     ci = [c for c in comments if author(c) == ARGOS and c["body"].startswith(MARKER)]
-    refusal = session_refusal(comments, repo, number, head.commits)
+    said = spoken(repo, number, comments)
+    refusal = session_refusal(comments, repo, number, head.commits) or (ALTERED if said.altered_at else None)
     if refusal:
         return f"wait {refusal}"
-    said = spoken(repo, number, comments)
-    if said.altered_at:
-        return f"wait {ALTERED}"
     if author(pull) == DEPENDABOT and only_dependabot(pages(f"repos/{repo}/pulls/{number}/commits"), head.sha):
         return dependabot_answer(ci, head.commits)
     refusal = ci_refusal(ci[-1]) if ci else "no CI Argos comment"

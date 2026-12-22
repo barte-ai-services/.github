@@ -39,13 +39,12 @@ def comment(
     verdict: str = "approve",
     decision: str = "auto_merge: risco=low",
     blocking: int = 0,
-    base: str = "",
 ) -> str:
     return (
         "<!-- ahrena-review -->\n## Ahrena · Code Review\n\n"
         f"**Verdict:** `{verdict}`  ·  **Decisor:** `{decision}`\n\n"
         f"🔴 **{blocking}** bloqueantes · 🟡 **3** warnings\n\n"
-        f"<sub>commit {commit} · modo comment{f' · base {base}' if base else ''}</sub>\n"
+        f"<sub>commit {commit} · modo comment</sub>\n"
     )
 
 
@@ -166,7 +165,7 @@ class Inherit(unittest.TestCase):
         read = subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
         for base, inherited in ((read, "true"), ("c" * 40, "false")):
             with self.subTest(inherited=inherited):
-                self.f.opinion(comment(self.f.reviewed, base=base))
+                self.f.opinion(comment(self.f.reviewed).replace("modo comment", f"modo comment · base {base}"))
                 self.assertEqual(self.f.run(head)["inherited"], inherited)
 
     def test_an_approve_with_no_blocking_inherits(self) -> None:

@@ -518,7 +518,7 @@ class Gate(Forge):
         given = state(comments=[ci(decision=HOLD_FOR_HUMAN)], **OLD_PIN)
         self.assertAnswer("approve-with-risk", given, "hold_for_human", REQUIRE_RUN="true")
         has_the_job, by_its_id = (OLD_PIN["reusable"][PIN] + job for job in ("  second:\n    name: second-review\n", "  second-review:\n"))
-        for name, change in {
+        refused: dict[str, Json] = {
             "the run ran another commit": {"runs": [{**ran, **referenced(OLD)}]},
             "the run ran two commits": {"runs": [{**ran, **referenced(PIN, OLD)}]},
             "the run ran no reusable": {"runs": [run(second=None)]},
@@ -527,10 +527,12 @@ class Gate(Forge):
             "the pinned commit has the job": {"reusable": {PIN: has_the_job}}, "by its id": {"reusable": {PIN: by_its_id}},
             "the pinned commit has no jobs": {"reusable": {PIN: "on: workflow_call\n"}},
             "cancelled": {"runs": [{**ran, "conclusion": "cancelled"}]}, "failed": {"runs": [{**ran, "conclusion": "failure"}]},
-        }.items():
+        }
+        for name, change in refused.items():
             with self.subTest(name):
                 self.assertAnswer("wait", {**given, **change}, "no second review approved", REQUIRE_RUN="true")
-        for name, change in {"no caller": {"caller": None}, "no reusable": {"reusable": {}}}.items():
+        unread: dict[str, Json] = {"no caller": {"caller": None}, "no reusable": {"reusable": {}}}
+        for name, change in unread.items():
             with self.subTest(name):
                 self.assertAnswer("wait", {**given, **change}, "could not read", REQUIRE_RUN="true")
         going = {**ran, "id": 2, "status": "in_progress", "conclusion": None}

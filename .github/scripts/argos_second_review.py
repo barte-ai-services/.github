@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -190,7 +191,7 @@ class Said:
     """An opinion of the model, whole. (#173)"""
 
     approved: bool
-    findings: list[Json]
+    findings: tuple[Json, ...]
     # What the model wrote above its verdict line. (#173)
     narration: str
 
@@ -395,7 +396,7 @@ def opinion(answer: Json) -> Said:
         raise NotConcluded("o texto do modelo e os campos lidos dele não dizem o mesmo")
     if verdict == "approve" and blocking(findings):
         raise NotConcluded("o modelo aprovou com um achado blocking")
-    return Said(verdict == "approve", findings, text[: end.start()].strip())
+    return Said(verdict == "approve", tuple(findings), text[: end.start()].strip())
 
 
 def findings_in(block: str) -> list[Json]:
@@ -418,7 +419,7 @@ def compared(findings: object) -> list[tuple[object, ...]] | None:
     return [(f.get("severity"), f.get("title"), f["file"] if isinstance(f.get("file"), str) else None) for f in findings]
 
 
-def blocking(findings: list[Json]) -> list[Json]:
+def blocking(findings: Iterable[Json]) -> list[Json]:
     return [f for f in findings if f["severity"] == "blocking"]
 
 

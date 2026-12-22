@@ -36,7 +36,7 @@ KEY = "sk-ant-oat01-not-a-real-key"
 FINDING = {"severity": "blocking", "title": "A migração apaga a coluna em uso", "file": "db/migrations/1.sql", "line": 3}
 
 
-def ending(verdict: str, findings: Any) -> str:
+def ending(verdict: str, findings: object) -> str:
     """How the model ends its text: the verdict line, then the block of findings. (#173)"""
     return f"Verdict: {verdict}\n\n```findings\n{json.dumps(findings, ensure_ascii=False)}\n```"
 
@@ -315,7 +315,7 @@ class Model(SecondReview):
             with self.subTest(name), self.assertRaises(argos_second_review.NotConcluded):
                 argos_second_review.opinion({"verdict": "approve", "findings": [], "summary": text})
         said = argos_second_review.opinion(answered("request_changes", [warning, FINDING], "Li.").copy())
-        self.assertEqual((said.approved, said.findings, said.narration), (False, [warning, FINDING], "Li."))
+        self.assertEqual((said.approved, said.findings, said.narration), (False, (warning, FINDING), "Li."))
         spaced = {**APPROVES, "summary": "Li.\n\n**Verdict:** `approve`\n``` findings\n[]\n```\n\n"}
         self.assertTrue(argos_second_review.opinion(spaced).approved)
 

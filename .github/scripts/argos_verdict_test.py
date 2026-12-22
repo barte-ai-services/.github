@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "argos.yml"
@@ -48,32 +49,22 @@ def unlabeled(at: str = "2026-11-02T22:00:00Z", admin: bool = True) -> HoldEvent
     return HoldEvent(action="unlabeled", at=at, by_admin=admin, by_reusable=False)
 
 
-def pr(
-    review: Review | None = APPROVED,
-    held: bool = False,
-    draft: bool = False,
-    hold_event: HoldEvent | None = None,
-    argos_result: str = "success",
-    same_diff: bool = False,
-    opinions: tuple[Opinion, ...] = (),
-    second_result: str = "success",
-    other_base: bool = False,
-    altered_at: str = "",
-    rebased_at: str = "",
-) -> PullRequest:
-    return PullRequest(
-        draft=draft,
-        held=held,
-        head=HEAD,
-        review=review,
-        hold_event=hold_event,
-        argos_result=argos_result,
-        same_diff=same_diff,
-        opinions=opinions,
-        second_result=second_result,
-        other_base=other_base,
-        altered_at=altered_at,
-        rebased_at=rebased_at,
+# Any: the fields of PullRequest, each with its own type; `replace` refuses a name that is not one. (#173)
+def pr(**changes: Any) -> PullRequest:
+    """A pull request whose head the CI Argos approved with auto_merge, but for what the test changes."""
+    return replace(
+        PullRequest(
+            draft=False,
+            held=False,
+            head=HEAD,
+            review=APPROVED,
+            hold_event=None,
+            argos_result="success",
+            same_diff=False,
+            opinions=(),
+            second_result="success",
+        ),
+        **changes,
     )
 
 
@@ -144,7 +135,8 @@ class Verdict(unittest.TestCase):
     def test_an_admin_lift_waits_for_the_second_review_that_is_due(self) -> None:
         """#173/AC-5: the lift counts once the second review spoke about this diff, or when none is due."""
         old_base = replace(second(False), current=False)
-        for opinions in ((), (second(False, OTHER),), (old_base,)):
+        due: list[tuple[Opinion, ...]] = [(), (second(False, OTHER),), (old_base,)]
+        for opinions in due:
             with self.subTest(opinions=opinions):
                 verdict = decide(self.lifted(*opinions))
                 self.assertFalse(verdict.passed)

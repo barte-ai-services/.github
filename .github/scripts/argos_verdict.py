@@ -327,6 +327,7 @@ def gh(*args: str) -> Any:
     return json.loads(out) if out.strip() else None
 
 
+# Any: the items of a list endpoint, as `gh` returns them. (#173)
 def pages(path: str) -> list[Any]:
     return [item for page in gh("--paginate", "--slurp", path) for item in page]
 
