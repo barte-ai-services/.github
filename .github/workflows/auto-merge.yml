@@ -14,8 +14,13 @@ name: auto-merge
 #   for changes, or in doubt, the PR waits. A new commit after the approve voids it; the one exception is a head that
 #   only merges the base into the approved commit (the criterion of argos.yml, #39).
 # - Turns it on with --match-head-commit, and reads again the PRs that already have it on: a push by someone with write
-#   access does not turn auto-merge off in GitHub, so a PR the gate refuses, a held one included, has it turned off.
-# - Leaves Dependabot's PRs alone: the Argos never reviews them, and dependabot-auto-merge.yml turns their auto-merge on.
+#   access does not turn auto-merge off in GitHub, so a PR the gate refuses, a held one included, has it turned off,
+#   whoever turned it on. One exception: when all that refuses is a Decisor that did not answer auto_merge, or an Argos
+#   run still going after an approve of the head, an auto-merge that a person turned on is that person's decision and
+#   stays on. A bot's, or one GitHub does not say who turned on, is turned off.
+# - Leaves a Dependabot PR alone while it is on the default branch, without argos:hold, and every commit in it is one
+#   GitHub made and signed for Dependabot: the Argos never reviews it, and dependabot-auto-merge.yml turns its
+#   auto-merge on. With anyone else's commit, or if the commits cannot be read, the rule above applies.
 # - Um PR atrás da main (BEHIND), num repo que exige a branch atualizada, tem a branch atualizada depois
 #   de o auto-merge estar ligado. O update mescla a base, nunca faz rebase: o head novo herda o approve.
 # - A stacked PR (its base is not the default branch) is never merged by this workflow (#168): GitHub accepts auto-merge
@@ -77,10 +82,10 @@ jobs:
             # PR de fork fica de fora: o sha curto do marcador das sessões não basta contra um commit
             # forjado com o mesmo prefixo.
             prs="$(gh pr list -R "$OWNER/$repo" --state open --limit 200 \
-              --json number,isDraft,isCrossRepository,autoMergeRequest,mergeStateStatus,headRefOid,baseRefName,author \
+              --json number,isDraft,isCrossRepository,autoMergeRequest,mergeStateStatus,headRefOid,baseRefName \
               --jq '.[] | select(.isDraft | not) | select(.isCrossRepository | not)
-                | "\(.number)\t\(.autoMergeRequest != null)\t\(.mergeStateStatus)\t\(.headRefOid)\t\(.baseRefName)\t\(.author.login)"')" || continue
-            while IFS=$'\t' read -r n auto state head base_ref author; do
+                | "\(.number)\t\(.autoMergeRequest != null)\t\(.mergeStateStatus)\t\(.headRefOid)\t\(.baseRefName)"')" || continue
+            while IFS=$'\t' read -r n auto state head base_ref; do
               [ -n "$n" ] || continue
               # The gate decides on the current head, also for a PR that already has auto-merge on (#56, #116).
               gate=(env REPO="$OWNER/$repo" PR="$n" HEAD="$head" REQUIRE_RUN=true python3 -I "$scripts/argos_merge_gate.py")
@@ -95,8 +100,10 @@ jobs:
                 if [ "$(gh api "repos/$OWNER/$repo/commits/$head" --jq '.parents | length' 2>/dev/null)" = 2 ] \
                   && base="$(gh api "repos/$OWNER/$repo/commits/$base_ref" --jq '.sha')" \
                   && timeout 120 git --git-dir="$gitdir" fetch -q --no-tags "https://github.com/$OWNER/$repo" "$head" "$base" 2>/dev/null \
-                  && bash "$scripts/only-base-merges.sh" "$gitdir" "$approved" "$head" "$base" 2>/dev/null; then
-                  decision="$(BASE_MERGE_OF="$approved" "${gate[@]}" </dev/null)" || true
+                  && bash "$scripts/only-base-merges.sh" "$gitdir" "$approved" "$head" "$base" 2>/dev/null \
+                  && carried="$(git --git-dir="$gitdir" rev-list --first-parent "$approved..$head")"; then
+                  # A session may have spoken about any of the updates in between, not only the last.
+                  decision="$(BASE_MERGE_OF="$approved $carried" "${gate[@]}" </dev/null)" || true
                 else
                   decision="wait $why"
                 fi
@@ -104,8 +111,11 @@ jobs:
               decision="${decision:-wait the gate did not run}"
               if [ "${decision%% *}" != approve ]; then
                 waiting=$((waiting + 1)); echo "$repo#$n: espera — ${decision#* }"
-                if [ "$auto" = true ] && [ "$author" != app/dependabot ]; then
-                  if gh pr merge "$n" -R "$OWNER/$repo" --disable-auto >/dev/null 2>&1; then
+                if [ "$auto" = true ] && [ "${decision%% *}" != dependabot ]; then
+                  if [ "${decision%% *}" = person ] \
+                    && [ "$(gh api "repos/$OWNER/$repo/pulls/$n" --jq '.auto_merge.enabled_by.type // "unknown"' 2>/dev/null)" = User ]; then
+                    echo "$repo#$n: auto-merge ligado por uma pessoa: fica ligado"
+                  elif gh pr merge "$n" -R "$OWNER/$repo" --disable-auto >/dev/null 2>&1; then
                     disabled=$((disabled + 1)); echo "$repo#$n: auto-merge desligado"
                   else
                     echo "::warning::$repo#$n: o auto-merge está ligado sem liberação e não desligou"

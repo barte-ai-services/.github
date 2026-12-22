@@ -65,7 +65,7 @@ name: argos
 #     check that can be re-run, and auto-merge stays as it is (#100).
 # The Decisor asks the Clef for the risk and the probabilities. Its answer stops the bots, not people (#116): only
 # `auto_merge` lets a bot merge. With `hold_for_human`, or no answer, `argos/verdict` stays green on the approve and a
-# person merges.
+# person merges: an auto-merge that a person turned on stays on, when nothing else refuses.
 # `argos:hold` is a person's label (#116): this workflow neither adds it nor takes it off on an approve, and no bot
 # merges a PR that carries it. One exception, from #108: the verdict puts it back when someone who is not an admin
 # took it off.
@@ -959,6 +959,10 @@ jobs:
             note='O diff deste PR passou do limite de leitura e foi cortado: o Argos não leu tudo e por isso não aprova. O PR fica segurado até uma pessoa revisar o que veio depois do corte.'
             if ! jq --arg note "$note" '
                 (.comment | if type == "string" then . else "" end) as $c
+                # The gate and the verdict read only the body: the header of the runtime cannot keep its approve (#116).
+                | ($c | split("\n") | map(if startswith("**Verdict:**")
+                    then "**Verdict:** `comment`  ·  **Decisor:** `hold_for_human: o diff passou do limite e foi cortado`"
+                    else . end) | join("\n")) as $c
                 | .verdict = "comment"
                 | .comment = (if ($c | startswith("<!-- ahrena-review -->")) then $c
                               else "<!-- ahrena-review -->\n**Argos** · verdict `comment`\n\n" + $c end) + "\n\n> " + $note' \
@@ -1092,7 +1096,15 @@ jobs:
           FOLLOWUPS: ${{ steps.followups.outputs.list }}
           VERDICT: ${{ steps.argos.outputs.verdict }}
           MODE: ${{ inputs.mode }}
+          APP_ID: ${{ vars.ARGOS_APP_ID }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
         run: |
+          # Published by another author, the opinion would leave the app's older one on this head as the one that is
+          # read, and that may be an approve (#116). An org without the app publishes as github-actions[bot].
+          if [ -n "$APP_ID" ] && [ -z "$APP_TOKEN" ]; then
+            echo "::error::a org tem o app do Argos, mas ele não deu token: o parecer não foi publicado; rode o job de novo"
+            exit 1
+          fi
           body="$RUNNER_TEMP/comment.md"
           jq -r '.comment // empty' "$RUNNER_TEMP/review.json" > "$body"
           if [ ! -s "$body" ]; then
@@ -1141,7 +1153,9 @@ jobs:
             fi
             exit 0
           fi
-          if [ "$(gh pr view "$PR" -R "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" = true ]; then
+          # On its own line, so that a failed read fails the step instead of reading as "off".
+          auto="$(gh pr view "$PR" -R "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')"
+          if [ "$auto" = true ]; then
             gh pr merge "$PR" -R "$REPO" --disable-auto >/dev/null
             echo "auto-merge desligado" >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -1327,13 +1341,18 @@ jobs:
       - name: Merges only what the gate allows
         env:
           GH_TOKEN: ${{ github.token }}
+          APP_ID: ${{ vars.ARGOS_APP_ID }}
           APP_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ -z "$APP_TOKEN" ]; then
-            echo "::warning::o Argos aprova, mas o app do Argos não deu token: o PR espera um humano"
+            if [ -n "$APP_ID" ]; then
+              echo "::error::o app do Argos não deu token: um auto-merge já ligado pode ter ficado ligado; rode o job de novo"
+              exit 1
+            fi
+            echo "::warning::o Argos aprova, mas a org não tem o app do Argos: o PR espera um humano"
             exit 0
           fi
           answer="$(python3 -I "$RUNNER_TEMP/argos-merge-gate-bin/argos_merge_gate.py")" || true
@@ -1347,8 +1366,18 @@ jobs:
             fi
             exit 0
           fi
-          # An earlier head may have turned it on.
-          if [ "$(gh pr view "$PR" -R "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" = true ]; then
-            gh pr merge "$PR" -R "$REPO" --disable-auto >/dev/null
+          # An earlier head may have turned it on. Empty when it is off, and a failed read is not "off".
+          if ! enabler="$(gh api "repos/$REPO/pulls/$PR" --jq 'if has("auto_merge") | not then error("no auto_merge")
+              elif .auto_merge then .auto_merge.enabled_by.type // "unknown" else "" end')"; then
+            echo "::error::não deu para ler se o auto-merge está ligado: ele pode ter ficado ligado sem liberação"
+            exit 1
+          fi
+          [ -n "$enabler" ] || exit 0
+          if [ "${answer%% *}" = person ] && [ "$enabler" = User ]; then
+            echo "auto-merge ligado por uma pessoa: fica ligado" >> "$GITHUB_STEP_SUMMARY"
+          elif gh pr merge "$PR" -R "$REPO" --disable-auto >/dev/null; then
             echo "auto-merge desligado" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::o auto-merge está ligado sem liberação e não desligou"
+            exit 1
           fi
