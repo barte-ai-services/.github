@@ -13,7 +13,9 @@ description: >-
 #
 # image: `--scanners vuln --ignore-unfixed`, the severity of the input (CRITICAL,HIGH): only what has a fix counts.
 # config: the misconfigurations of the folder (Terraform and the other IaC Trivy reads), same severity.
-# Exceptions: a .trivyignore of the caller (input `ignorefile`), one id per line, read when it exists.
+# Exceptions: a .trivyignore of the caller (input `ignorefile`), one id per line, read when it exists; a
+# .trivyignore.yaml carries a path and a statement per id. Folders that never reach an account, as test data or the
+# emulator's environment, leave the scan by `skip-dirs` (backstage#2534).
 #
 # Ativação no repo chamador (pinned by SHA, as every action):
 #   - run: docker build -t app:ci .
@@ -43,6 +45,9 @@ inputs:
   ignorefile:
     description: "Exceptions file of the caller, relative to the workspace; read when it exists."
     default: ".trivyignore"
+  skip-dirs:
+    description: "Folders Trivy skips, separated by space: globs as Trivy takes them, as **/tests/testdata."
+    default: ""
 
 runs:
   using: composite
@@ -55,4 +60,5 @@ runs:
         SEVERITY: ${{ inputs.severity }}
         EXIT_CODE: ${{ inputs.exit-code }}
         IGNOREFILE: ${{ inputs.ignorefile }}
+        SKIP_DIRS: ${{ inputs.skip-dirs }}
       run: bash "$GITHUB_ACTION_PATH/trivy.sh"

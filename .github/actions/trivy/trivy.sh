@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The Trivy scan of the org (barte-ai-services/backstage#2353, #2354). Inputs by environment: SCAN, TARGETS,
-# SEVERITY, EXIT_CODE, IGNOREFILE. TRIVY_IMAGE and DOCKER can be overridden by the tests.
+# SEVERITY, EXIT_CODE, IGNOREFILE, SKIP_DIRS (backstage#2534). TRIVY_IMAGE and DOCKER can be overridden by the tests.
 set -euo pipefail
 
 TRIVY_IMAGE="${TRIVY_IMAGE:-aquasec/trivy:0.67.2@sha256:e2b22eac59c02003d8749f5b8d9bd073b62e30fefaef5b7c8371204e0a4b0c08}"
@@ -16,10 +16,15 @@ case "$EXIT_CODE" in 0|1) ;; *) echo "::error::exit-code must be 0 or 1, not '$E
 [[ "$SEVERITY" =~ ^[A-Z,]+$ ]] || { echo "::error::severity must be like CRITICAL,HIGH, not '$SEVERITY'"; exit 2; }
 read -r -a targets <<< "${TARGETS:-}"
 [ "${#targets[@]}" -gt 0 ] || { echo "::error::targets is empty"; exit 2; }
+read -r -a skip_dirs <<< "${SKIP_DIRS:-}"
+for dir in ${skip_dirs[@]+"${skip_dirs[@]}"}; do
+  [[ "$dir" =~ ^[A-Za-z0-9_./*-]+$ && "$dir" != *..* ]] || { echo "::error::skip-dirs must be globs inside the workspace, not '$dir'"; exit 2; }
+done
 
 run=("$DOCKER" run --rm -v "$WORKSPACE:/work:ro" -w /work)
 args=(--severity "$SEVERITY" --exit-code 10 --format table)
 [ -f "$WORKSPACE/$IGNOREFILE" ] && args+=(--ignorefile "/work/$IGNOREFILE")
+for dir in ${skip_dirs[@]+"${skip_dirs[@]}"}; do args+=(--skip-dirs "$dir"); done
 if [ "$SCAN" = image ]; then
   run+=(-v /var/run/docker.sock:/var/run/docker.sock)
   args=(image --scanners vuln --ignore-unfixed --no-progress "${args[@]}")
