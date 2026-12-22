@@ -45,7 +45,7 @@ if call.startswith("pr list"):
     answer(state["list"])
 if call.startswith("pr view"):
     answer({"autoMergeRequest": {} if state.get("auto") else None})
-if call.startswith(("pr merge", "pr update-branch")):
+if call.startswith(("pr merge", "pr update-branch", "pr comment")):
     sys.exit(0)
 if call.startswith("api graphql"):
     answer([{"data": {"node": {"author": {"login": "argos-by-ahrena"}, "userContentEdits": {"nodes": [{"editor": {"login": e}} for e in state.get("editors", [])]}}}}])
@@ -53,9 +53,12 @@ path = next((a for a in args if a.startswith("repos/")), "")
 if path == "repos/o/r":
     answer({"allow_auto_merge": True, "allow_merge_commit": False, "allow_squash_merge": True, "default_branch": "main"})
 if re.fullmatch(r"repos/o/r/pulls/\d+", path):
-    answer(state["pull"])
+    # auto: False, the type of who turned auto-merge on, or True when the forge does not say who.
+    auto = state.get("auto")
+    enabled_by = {"type": auto} if isinstance(auto, str) else None
+    answer({**state["pull"], "auto_merge": {"enabled_by": enabled_by} if auto else None})
 if re.fullmatch(r"repos/o/r/issues/\d+/comments", path):
-    answer([state["comments"]])
+    answer([state["comments"]] if "--slurp" in args else state["comments"])
 if match := re.fullmatch(r"repos/o/r/collaborators/(.+)/permission", path):
     if match.group(1) not in state["permissions"]:
         fail("gh: Not Found (HTTP 404)")
@@ -66,6 +69,10 @@ if path.startswith("repos/o/r/actions/workflows/argos.yml/runs?"):
     answer({"total_count": len(state["runs"]), "workflow_runs": [{k: v for k, v in r.items() if k != "jobs"} for r in state["runs"]]})
 if match := re.match(r"repos/o/r/actions/runs/(\d+)/jobs", path):
     answer({"jobs": next(r["jobs"] for r in state["runs"] if r["id"] == int(match.group(1)))})
+if re.fullmatch(r"repos/o/r/pulls/\d+/commits", path):
+    answer([state["commits"]])
+if (name := path.removeprefix("repos/o/r/commits/")) in state.get("graph", {}):
+    answer(state["graph"][name])
 if re.fullmatch(r"repos/o/r/commits/\w+", path):
     answer({"sha": "f" * 40, "parents": [{"sha": "1"}] * state.get("parents", 1)})
 fail(f"fake gh: unknown call: {call}")
