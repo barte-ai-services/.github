@@ -56,6 +56,7 @@ def pr(
     same_diff: bool = False,
     opinions: tuple[Opinion, ...] = (),
     second_result: str = "success",
+    other_base: bool = False,
 ) -> PullRequest:
     return PullRequest(
         draft=draft,
@@ -67,6 +68,7 @@ def pr(
         same_diff=same_diff,
         opinions=opinions,
         second_result=second_result,
+        other_base=other_base,
     )
 
 
@@ -169,6 +171,32 @@ class Verdict(unittest.TestCase):
                 self.assertFalse(verdict.passed)
                 self.assertIn("a person decides", verdict.reason)
                 self.assertTrue(decide(pr(opinions=opinions, hold_event=unlabeled(), second_result="skipped")).passed)
+
+    def test_an_approve_of_another_base_does_not_pass(self) -> None:
+        """#173/AC-3: with auto_merge, and with an approve of the second review."""
+        for first, opinions in ((APPROVED, ()), (HELD_FOR_HUMAN, (second(True),))):
+            verdict = decide(pr(review=first, opinions=opinions, other_base=True))
+            self.assertFalse(verdict.passed)
+            self.assertIn("another base", verdict.reason)
+
+    def test_the_review_is_about_the_base_its_footer_names(self) -> None:
+        """#173/AC-3: a footer without a base is about the base at that time, until the base changes."""
+        named = review(APPROVED.body.replace(" · modo comment</sub>", f" · modo comment · base {'b' * 40}</sub>"))
+        self.assertEqual(argos_verdict.read(named), (HEAD, "b" * 40))
+        self.assertEqual(argos_verdict.read(APPROVED), (HEAD, None))
+        later, earlier = "2026-11-02T22:00:00Z", "2026-11-02T21:00:00Z"
+        for given, base, rebased_at, other in (
+            (named, "b" * 40, later, False), (named, "c" * 40, "", True), (APPROVED, "c" * 40, "", False),
+            (APPROVED, "c" * 40, earlier, False), (APPROVED, "c" * 40, later, True),
+        ):
+            with self.subTest(base=base, rebased_at=rebased_at, other=other):
+                self.assertEqual(argos_verdict.read_another_base(given, base, rebased_at), other)
+
+    def test_a_second_opinion_approves_only_the_base_it_read(self) -> None:
+        """#173/AC-3 #173/AC-4: a request for changes counts on any base."""
+        opinions = (second(True), second(False, OTHER))
+        self.assertEqual([o.commit for o in argos_verdict.counted(opinions, {HEAD: "b" * 40})], [HEAD, OTHER])
+        self.assertEqual([o.commit for o in argos_verdict.counted(opinions, {HEAD: "c" * 40})], [OTHER])
 
     def test_fails_with_a_blocker_or_no_approve(self) -> None:
         """#108/AC-2 #456/AC-2"""

@@ -4,7 +4,8 @@
 #
 # When the head is a clean merge of the default branch ("Update branch"), it says nothing new about the pull request:
 # what a review said about the commit before it still holds, also when the CI Argos has already approved the new head.
-# So the gate is asked again with that chain of commits in BASE_MERGE_OF.
+# So the gate is asked again with that chain of commits in BASE_MERGE_OF, and with those whose diff against the base is
+# the head's in SAME_DIFF_AS: an approve is carried over only from them. (#173)
 #
 # Environment: what the gate reads (GH_TOKEN, REPO, PR, HEAD, REQUIRE_RUN), RUNNER_TEMP, and the git credentials for
 # github.com, which the caller exports as GIT_CONFIG_*. It prints one line, an answer of the gate, and never `stale`:
@@ -73,7 +74,13 @@ while :; do
 done
 
 if [ "${#carried[@]}" -gt 0 ]; then
-  answer="$(BASE_MERGE_OF="${carried[*]}" ask)" || true
+  patch() { git diff --binary --no-color --no-ext-diff "$base...$1" 2>/dev/null | git patch-id --verbatim | cut -d' ' -f1; }
+  diff="$(patch "$HEAD")" || finish "$unreadable"
+  same=()
+  for commit in "${carried[@]}"; do
+    if [ -n "$diff" ] && [ "$(patch "$commit")" = "$diff" ]; then same+=("$commit"); fi
+  done
+  answer="$(BASE_MERGE_OF="${carried[*]}" SAME_DIFF_AS="${same[*]}" ask)" || true
   answer="${answer:-wait the gate did not run}"
 fi
 [ "${answer%% *}" != stale ] || finish "wait ${answer#stale * }"

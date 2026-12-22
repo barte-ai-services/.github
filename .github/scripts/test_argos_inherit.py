@@ -39,12 +39,13 @@ def comment(
     verdict: str = "approve",
     decision: str = "auto_merge: risco=low",
     blocking: int = 0,
+    base: str = "",
 ) -> str:
     return (
         "<!-- ahrena-review -->\n## Ahrena · Code Review\n\n"
         f"**Verdict:** `{verdict}`  ·  **Decisor:** `{decision}`\n\n"
         f"🔴 **{blocking}** bloqueantes · 🟡 **3** warnings\n\n"
-        f"<sub>commit {commit} · modo comment</sub>\n"
+        f"<sub>commit {commit} · modo comment{f' · base {base}' if base else ''}</sub>\n"
     )
 
 
@@ -156,6 +157,17 @@ class Inherit(unittest.TestCase):
         self.assertEqual(out["verdict"], "approve")
         self.assertEqual(out["decision"], "hold_for_human: 3 warnings")
         self.assertEqual(out["blocking"], "0")
+
+    def test_the_opinion_is_inherited_for_the_base_it_read(self) -> None:
+        """#173/AC-3: the footer names the merge base of the reviewed commit, or the commit is reviewed again."""
+        self.f.on_main()
+        head = self.f.merge_main()
+        command = ["git", "-C", str(self.f.repo), "merge-base", f"{head}^2", self.f.reviewed]
+        read = subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+        for base, inherited in ((read, "true"), ("c" * 40, "false")):
+            with self.subTest(inherited=inherited):
+                self.f.opinion(comment(self.f.reviewed, base=base))
+                self.assertEqual(self.f.run(head)["inherited"], inherited)
 
     def test_an_approve_with_no_blocking_inherits(self) -> None:
         """#101/AC-1: approve with 0 blocking, and a head that only merges the base, is inherited."""

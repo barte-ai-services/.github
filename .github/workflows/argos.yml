@@ -430,6 +430,8 @@ jobs:
                   else [.[] as $n | $n.userContentEdits.nodes[] | .editor.login != $n.author.login] | any end')"
           fi
           reviewed="$(grep -oE '^<sub>commit [0-9a-f]{40} · ' <<<"$comment" | tail -n1 | cut -d' ' -f2 || true)"
+          # The merge base the opinion read (#173). A version from before that names none.
+          read_base="$(grep -oE '^<sub>commit [0-9a-f]{40} · .*' <<<"$comment" | tail -n1 | grep -oE ' base [0-9a-f]{40}</sub>' | cut -c7-46 || true)"
           header="$(grep -m1 -E '^\*\*Verdict:\*\*' <<<"$comment" || true)"
           verdict="$(sed -nE 's/^\*\*Verdict:\*\* *`([a-z_]+)`.*/\1/p' <<<"$header")"
           decision="$(sed -nE 's/.*\*\*Decisor:\*\* *`([^`]+)`.*/\1/p' <<<"$header")"
@@ -462,7 +464,8 @@ jobs:
           inherited=false
           if [ "$edited_by_others" = false ] && [ -n "$reviewed" ] && [ "$reviewed" != "$HEAD" ] \
             && [ "$verdict" = approve ] && [ -n "$decision" ] && [ "$blocking" = "0" ] \
-            && git cat-file -e "$reviewed^{commit}" 2>/dev/null && merges_only; then
+            && git cat-file -e "$reviewed^{commit}" 2>/dev/null \
+            && { [ -z "$read_base" ] || [ "$read_base" = "$(git merge-base "$BASE" "$reviewed")" ]; } && merges_only; then
             before="$(patch "$reviewed")"
             if [ -n "$before" ] && [ "$before" = "$(patch "$HEAD")" ]; then
               inherited=true
@@ -1119,7 +1122,9 @@ jobs:
           if [ -n "$FOLLOWUPS" ] && [ -s "$FOLLOWUPS" ]; then
             { echo; cat "$FOLLOWUPS"; } >> "$body"
           fi
-          printf '\n<sub>commit %s · modo %s</sub>\n' "$HEAD" "$MODE" >> "$body"
+          # argos_verdict.py and argos_merge_gate.py compare this base with the merge base the head has later. (#173)
+          diff_base="$(git merge-base "$BASE" "$HEAD")"
+          printf '\n<sub>commit %s · modo %s · base %s</sub>\n' "$HEAD" "$MODE" "$diff_base" >> "$body"
           id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
             --jq '[.[] | select(.user.login == env.AUTHOR and (.body | startswith("<!-- ahrena-review -->")))] | last | .id // empty')
           if [ -n "$id" ]; then

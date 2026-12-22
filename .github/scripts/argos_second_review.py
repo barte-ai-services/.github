@@ -36,8 +36,7 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from argos_verdict import (  # noqa: E402
-    ARGOS, DECISOR, HEADER, MARKER, MAX_ROUNDS, Review, approves, decided, gh, newest, pages, read_opinions, reviewed,
-    rounds, trusted,
+    ARGOS, DECISOR, HEADER, MAX_ROUNDS, approves, counted, decided, gh, newest, pages, read_opinions, reviewed, rounds, spoken,
 )
 
 # Any: JSON of the GitHub API and of the model's runtime; `opinion` checks each field it reads. (#173)
@@ -218,26 +217,24 @@ def output(**values: str) -> None:
 def plan() -> int:
     env = os.environ
     repo, number, head = env["REPO"], env["PR"], env["HEAD"]
-    comments = pages(f"repos/{repo}/issues/{number}/comments")
-    base = git("merge-base", env["BASE"], head).decode().strip()
-    ci = [c for c in comments if (c["user"] or {}).get("login") == ARGOS and c["body"].startswith(MARKER)]
-    if not ci:
+    said = spoken(repo, number, pages(f"repos/{repo}/issues/{number}/comments"))
+    commit = reviewed(said.review)
+    if said.review is None:
         return skip("o Argos não deixou parecer neste PR")
-    last = Review(ci[-1]["body"], ci[-1]["updated_at"], trusted(ci[-1]["node_id"]))
     # The review job proved that an inherited opinion is about the same diff. (#173)
-    commit = reviewed(last)
-    if not approves(last, head, same_diff=env.get("INHERITED") == "true"):
+    if commit is None or not approves(said.review, head, same_diff=env.get("INHERITED") == "true"):
         return skip("o parecer do Argos não aprova este head")
-    if decided(last.body) == "auto_merge":
+    if decided(said.review.body) == "auto_merge":
         return skip("o Decisor respondeu auto_merge")
-    opinions = read_opinions(comments)
     # The same diff is not read twice: a run repeated until it approves would not be a review. (#173)
-    said = newest([o for o in opinions if o.commit != head or o.base == base], {head, commit})
-    if said is not None:
-        return skip(f"a segunda revisão já {'aprovou' if said.approved else 'pediu mudanças em'} {said.commit[:7]}")
-    if rounds(opinions) >= MAX_ROUNDS:
+    bases = {c: git("merge-base", env["BASE"], c).decode().strip() for c in {head, commit}}
+    opinion = newest([o for o in counted(said.opinions, bases) if o.current], bases)
+    if opinion is not None:
+        return skip(f"a segunda revisão já {'aprovou' if opinion.approved else 'pediu mudanças em'} {opinion.commit[:7]}")
+    if rounds(said.opinions) >= MAX_ROUNDS:
         return skip(f"a segunda revisão já pediu mudanças em {MAX_ROUNDS} commits: uma pessoa decide")
-    header = HEADER.search(last.body)
+    base = bases[head]
+    header = HEADER.search(said.review.body)
     decisor = DECISOR.search(header.group(0)) if header else None
     names = git("diff", "--name-only", "--no-renames", "-z", f"{base}...{head}").decode("utf-8", "replace")
     areas = areas_of(decisor.group(1) if decisor else "", [name for name in names.split("\0") if name])

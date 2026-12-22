@@ -86,7 +86,8 @@ class SecondReview(unittest.TestCase):
 
     # Any: each change replaces one JSON value of the fake state, of any shape. (#173)
     def given(self, *comments: Json, **changes: Any) -> Json:
-        return state(pull={"head": {"sha": self.head, "repo": {"full_name": "o/r"}}}, comments=list(comments), **changes)
+        pull = {"head": {"sha": self.head, "repo": {"full_name": "o/r"}}}
+        return state(pull=pull, comments=list(comments), **{"merge_base": self.fork, **changes})
 
     # Any: each change is one argument of ci(), of its own type. (#173)
     def first(self, decision: str | None = HOLD_FOR_HUMAN, **changes: Any) -> Json:
@@ -170,10 +171,16 @@ class Plan(SecondReview):
 
     def test_an_inherited_approve_runs_it_once_for_the_same_diff(self) -> None:
         """#173/AC-2 #173/AC-3"""
-        inherited = self.first(commit=OLD)
+        reviewed = self.head
+        inherited = self.first(commit=reviewed)
+        self.git("merge", "-q", "--no-edit", "main")
+        self.head = self.git("rev-parse", "HEAD")
         self.assertEqual(self.plan(self.given(inherited), INHERITED="true")["run"], "true")
         for verdict in ("approve", "request_changes"):
-            self.assertEqual(self.plan(self.given(inherited, self.said(verdict, OLD)), INHERITED="true"), {"run": "false"})
+            self.assertEqual(self.plan(self.given(inherited, self.said(verdict, reviewed)), INHERITED="true"), {"run": "false"})
+            # An opinion about that commit over another base is about another diff. (#173)
+            another_base = second(verdict, commit=reviewed)
+            self.assertEqual(self.plan(self.given(inherited, another_base), INHERITED="true")["run"], "true")
 
     def test_the_same_diff_is_not_reviewed_until_it_passes(self) -> None:
         """#173/AC-4: an opinion stands. A new commit, or another base, is another diff."""

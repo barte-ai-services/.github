@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 
 args = sys.argv[1:]
 call = " ".join(args)
@@ -51,6 +52,9 @@ if call.startswith("pr view"):
     answer({"autoMergeRequest": {} if state.get("auto") else None})
 if call.startswith(("pr merge", "pr update-branch", "pr comment")):
     sys.exit(0)
+if call.startswith("api graphql") and "timelineItems" in call:
+    # One event a page, as a long timeline comes. (#173)
+    answer([{"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": [e]}}}}} for e in state.get("events", [])])
 if call.startswith("api graphql"):
     # editors: who edited every comment; edited: who edited the comment of a node id.
     editors = [*state.get("editors", []), *(who for node, who in state.get("edited", {}).items() if f"id={node}" in args)]
@@ -79,6 +83,14 @@ if path.startswith("repos/o/r/actions/workflows/argos.yml/runs?"):
     answer({"total_count": len(state["runs"]), "workflow_runs": [{k: v for k, v in r.items() if k != "jobs"} for r in state["runs"]]})
 if match := re.match(r"repos/o/r/actions/runs/(\d+)/jobs", path):
     answer({"jobs": next(r["jobs"] for r in state["runs"] if r["id"] == int(match.group(1)))})
+if match := re.fullmatch(r"repos/o/r/compare/([^/]+)\.\.\.(\w+)\?per_page=1", path):
+    # merge_base: of every commit, or of each one. (#173)
+    if match.group(1) != urllib.parse.quote(state["pull"]["base"]["ref"], safe=""):
+        fail("gh: Not Found (HTTP 404)")
+    merge_base = state.get("merge_base", "b" * 40)
+    answer({"merge_base_commit": {"sha": merge_base if isinstance(merge_base, str) else merge_base[match.group(2)]}})
+if re.fullmatch(r"repos/o/r/issues/\d+/timeline", path):
+    answer([state.get("timeline", [])])
 if re.fullmatch(r"repos/o/r/pulls/\d+/commits", path):
     answer([state["commits"]])
 if re.match(r"repos/o/r/pulls/\d+/files", path):

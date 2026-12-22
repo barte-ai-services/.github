@@ -49,9 +49,10 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
 from typing import Any
+from urllib.parse import quote
 
 HOLD = "argos:hold"
 ARGOS = "argos-by-ahrena[bot]"
@@ -67,8 +68,9 @@ FIXED = re.compile(r"\*\*Decisor:\*\*\s*`fixed[:`]")
 # the findings table, in the opinion, or after a newline smuggled into the decision) never (#108)
 # stands in for it. (#108)
 BLOCKERS = re.compile(r"^\*\*Verdict:\*\*[^\n]*\n\n🔴 \*\*(\d+)\*\* bloqueante", re.MULTILINE)
-# The reusable appends this line last, after the model's text. (#108)
-FOOTER = re.compile(r"^<sub>commit ([0-9a-f]{40}) · ", re.MULTILINE)
+# The reusable appends this line last, after the model's text (#108). `base` is the merge base of the diff the (#173)
+# review read; a version from before #173 does not name it.
+FOOTER = re.compile(r"^<sub>commit ([0-9a-f]{40}) · (?:modo \w+ · base ([0-9a-f]{40})</sub>)?", re.MULTILINE)
 DECISOR = re.compile(r"\*\*Decisor:\*\*\s*`([^`]*)`")
 # What the Decisor can say on an approve. A word that is not here is not a decision that was read. (#173)
 DECISIONS = ("auto_merge", "hold_for_human")
@@ -80,6 +82,7 @@ SECOND = re.compile(
 # After this many commits the second review asked to change, a person decides (#173).
 MAX_ROUNDS = 3
 PERSON_DECIDES = f"the second review asked for changes on {MAX_ROUNDS} commits: a person decides"
+OTHER_BASE = "the CI Argos read the diff against another base"
 
 
 @dataclass(frozen=True)
@@ -98,6 +101,8 @@ class Opinion:
     base: str
     approved: bool
     at: str
+    # It read the diff the commit has now: `base` is still the merge base of the commit. (#173)
+    current: bool = True
 
 
 @dataclass(frozen=True)
@@ -124,6 +129,8 @@ class PullRequest:
     # Every opinion of the second review, oldest first, and the result of its job in this run. (#173)
     opinions: tuple[Opinion, ...] = ()
     second_result: str = "skipped"
+    # The review read the diff against a base the pull request no longer has. (#173)
+    other_base: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,9 +145,34 @@ def readable(review: Review) -> bool:
     return HEADER.search(review.body) is not None and FOOTER.search(review.body) is not None
 
 
+def read(review: Review | None) -> tuple[str | None, str | None]:
+    """The commit and the merge base in the footer of the comment. (#173)"""
+    found = FOOTER.findall(review.body) if review is not None else []
+    return (found[-1][0], found[-1][1] or None) if found else (None, None)
+
+
 def reviewed(review: Review | None) -> str | None:
-    commits = FOOTER.findall(review.body) if review is not None else []
-    return commits[-1] if commits else None
+    return read(review)[0]
+
+
+def read_another_base(review: Review, base: str, rebased_at: str) -> bool:
+    """Whether the review read its commit against another base than `base`, the merge base the commit has now. (#173)
+
+    A footer that names no base counts until the base of the pull request changes, or its history is rewritten.
+    """
+    recorded = read(review)[1]
+    if recorded is not None:
+        return recorded != base
+    return rebased_at != "" and rebased_at >= review.updated_at
+
+
+def counted(opinions: Iterable[Opinion], bases: Mapping[str, str]) -> tuple[Opinion, ...]:
+    """The opinions that count, by the merge base each commit has now. (#173)
+
+    An approve counts only for the base it read. A request for changes always counts.
+    """
+    marked = [replace(o, current=bases.get(o.commit) == o.base) for o in opinions]
+    return tuple(o for o in marked if o.current or not o.approved)
 
 
 def approves(review: Review | None, head: str, same_diff: bool = False) -> bool:
@@ -200,6 +232,11 @@ def second_refusal(pr: PullRequest) -> str | None:
     return f"the Decisor did not answer auto_merge, and no second review approved {pr.head}"
 
 
+def refusal_of(pr: PullRequest) -> str | None:
+    """Why an approve of the head does not release it, or None when it does. (#173)"""
+    return OTHER_BASE if pr.other_base else second_refusal(pr)
+
+
 def second_failed(pr: PullRequest) -> bool:
     """The second review was due for this approve, and its job did not conclude. (#173)"""
     due = pr.review is not None and decided(pr.review.body) != "auto_merge"
@@ -247,7 +284,7 @@ def decide(pr: PullRequest) -> Verdict:
             "the Argos comment has no Verdict header or commit footer: the reusable's "
             "comment format changed, and this check reads the one pinned in argos.yml",
         )
-    refusal = second_refusal(pr) if approved else None
+    refusal = refusal_of(pr) if approved else None
     if approved and refusal is None:
         commit = reviewed(pr.review)
         merged = "" if commit == pr.head else f", and {pr.head} only merges the base into it"
@@ -369,6 +406,41 @@ def trusted(node_id: str) -> bool:
     )
 
 
+def merge_base(repo: str, ref: str, commit: str) -> str:
+    """The merge base of a commit and a branch, as the branch is now. (#173)"""
+    sha: str = gh(f"repos/{repo}/compare/{quote(ref, safe='')}...{commit}?per_page=1")["merge_base_commit"]["sha"]
+    return sha
+
+
+EVENTS = """
+query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      timelineItems(first: 100, after: $endCursor, itemTypes: [
+        BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT, BASE_REF_FORCE_PUSHED_EVENT
+      ]) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          __typename
+          ... on BaseRefChangedEvent { createdAt }
+          ... on AutomaticBaseChangeSucceededEvent { createdAt }
+          ... on BaseRefForcePushedEvent { createdAt }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+# Any: the events as the GraphQL API returns them, with the fields EVENTS asks for. (#173)
+def events(repo: str, number: str) -> list[Any]:
+    owner, name = repo.split("/")
+    fields = ("-f", f"query={EVENTS}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}")
+    responses = gh("graphql", "--paginate", "--slurp", *fields)
+    return [e for page in responses for e in page["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"]]
+
+
 # Any: the comments as gh api returns them, JSON of the GitHub API's shape. (#173)
 def read_opinions(comments: Iterable[Any]) -> tuple[Opinion, ...]:
     """The opinions of the second review among the comments of a pull request, in their order. (#173)
@@ -385,49 +457,75 @@ def read_opinions(comments: Iterable[Any]) -> tuple[Opinion, ...]:
     )
 
 
-def load(
-    repo: str, number: str, base: str, head: str, argos_result: str, second_result: str
-) -> PullRequest:
-    pull = gh(f"repos/{repo}/pulls/{number}")
-    listed = pages(f"repos/{repo}/issues/{number}/comments")
-    comments = [
-        c for c in listed if (c["user"] or {}).get("login") == ARGOS and c["body"].startswith(MARKER)
-    ]
-    review = None
-    if comments:
-        last = comments[-1]
-        review = Review(last["body"], last["updated_at"], trusted(last["node_id"]))
-    hold_events = [
+@dataclass(frozen=True)
+class Spoken:
+    """What the CI Argos said on a pull request, and when its base last changed: "" is never. (#173)"""
+
+    review: Review | None
+    opinions: tuple[Opinion, ...]
+    rebased_at: str
+
+
+# Any: the comments as gh api returns them. (#173)
+def spoken(repo: str, number: str, comments: Iterable[Any]) -> Spoken:
+    listed = list(comments)
+    first = [c for c in listed if (c["user"] or {}).get("login") == ARGOS and c["body"].startswith(MARKER)]
+    review = Review(first[-1]["body"], first[-1]["updated_at"], trusted(first[-1]["node_id"])) if first else None
+    rebased = [e["createdAt"] for e in events(repo, number)]
+    return Spoken(review, read_opinions(listed), max(rebased, default=""))
+
+
+def last_hold_event(repo: str, number: str) -> HoldEvent | None:
+    found = [
         e
         for e in pages(f"repos/{repo}/issues/{number}/timeline")
         if e.get("event") in ("labeled", "unlabeled") and e["label"]["name"] == HOLD
     ]
-    hold_event = None
-    if hold_events:
-        e = hold_events[-1]
-        actor = e["actor"]["login"]
-        hold_event = HoldEvent(
-            e["event"], e["created_at"], is_admin(repo, actor), actor == REUSABLE
-        )
-    commit = reviewed(review)
+    if not found:
+        return None
+    actor = found[-1]["actor"]["login"]
+    return HoldEvent(found[-1]["event"], found[-1]["created_at"], is_admin(repo, actor), actor == REUSABLE)
+
+
+@dataclass(frozen=True)
+class Run:
+    """What the workflow run gives this check: the commits of the event, and how the two reviews ended. (#173)"""
+
+    head: str
+    base: str
+    argos_result: str
+    second_result: str
+
+
+def load(repo: str, number: str, run: Run) -> PullRequest:
+    pull = gh(f"repos/{repo}/pulls/{number}")
+    said = spoken(repo, number, pages(f"repos/{repo}/issues/{number}/comments"))
+    commit = reviewed(said.review)
+    same = commit is not None and same_diff(run.base, commit, run.head)
+    bases: dict[str, str] = {}
+    other_base = False
+    if said.review is not None and commit is not None and approves(said.review, run.head, same):
+        bases = {c: merge_base(repo, pull["base"]["ref"], c) for c in {run.head, commit}}
+        other_base = read_another_base(said.review, bases[commit], said.rebased_at)
     return PullRequest(
         draft=pull["draft"],
         held=HOLD in [label["name"] for label in pull["labels"]],
-        head=head,
-        review=review,
-        hold_event=hold_event,
-        argos_result=argos_result,
-        same_diff=commit is not None and same_diff(base, commit, head),
-        opinions=read_opinions(listed),
-        second_result=second_result,
+        head=run.head,
+        review=said.review,
+        hold_event=last_hold_event(repo, number),
+        argos_result=run.argos_result,
+        same_diff=same,
+        opinions=counted(said.opinions, bases),
+        second_result=run.second_result,
+        other_base=other_base,
     )
 
 
 def main() -> int:
     env = os.environ
     repo, number = env["REPO"], env["PR"]
-    pr = load(repo, number, env["BASE"], env["HEAD"], env["ARGOS_RESULT"], env["SECOND_RESULT"])
-    verdict = decide(pr)
+    run = Run(env["HEAD"], env["BASE"], env["ARGOS_RESULT"], env["SECOND_RESULT"])
+    verdict = decide(load(repo, number, run))
     if verdict.restore_hold:
         gh("-X", "POST", f"repos/{repo}/issues/{number}/labels", "-f", f"labels[]={HOLD}")
     print(("pass: " if verdict.passed else "fail: ") + verdict.reason)

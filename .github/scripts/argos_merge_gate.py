@@ -7,8 +7,10 @@ auto-merge.yml (herald-barte). It allows a merge only when all of this holds for
   repository's default branch, and without argos:hold;
 - the newest comment of the CI Argos, edited by no one else, approves that head with 0 blockers, and is
   not a `fixed:` one;
+- that review read the diff against the merge base the head has now (#173);
 - the newest opinion of the second review on that head, if any, is an approve, and without one its Decisor
-  answered `auto_merge` (#173). The second review is a job of argos.yml, and its opinion a comment of the same app;
+  answered `auto_merge` (#173). The second review is a job of argos.yml, and its opinion a comment of the same app.
+  An approve counts for the base it read, and a request for changes for any;
 - the newest marker the review sessions left on that head, if any, is an approve.
 The two sources are read apart: a later CI approve does not hide a session that asked for changes, as
 in infra#665; a later session approve on the same head does. Only a writer of the repository speaks
@@ -24,8 +26,9 @@ when no repository pins a version without the job.
 
 Environment: GH_TOKEN, REPO, PR, HEAD, and optionally
 - BASE_MERGE_OF: every commit the head carries over, separated by whitespace, once the caller proved that
-  what follows them only merges the base (argos-merge-decision.sh). What was said about any of them holds
+  what follows them only merges the base (argos-merge-decision.sh). What asked for changes on any of them holds
   for the head;
+- SAME_DIFF_AS: those of them whose diff against the base is the head's. Only an approve of these holds for the head;
 - REQUIRE_RUN=true: the Argos run on the head must also have completed well. The Actions API answers
   this, because the herald's app reads neither check runs nor commit statuses.
 
@@ -47,14 +50,16 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 # `python3 -I` leaves this directory off sys.path, and argos_verdict.py is next to this file.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from argos_verdict import (  # noqa: E402
-    ARGOS, HOLD, MARKER, MAX_ROUNDS, PERSON_DECIDES, Review, approves, decided, gh, newest, pages, read_opinions,
-    reviewed, rounds, trusted,
+    ARGOS, HOLD, MARKER, MAX_ROUNDS, OTHER_BASE, PERSON_DECIDES, Opinion, Review, Spoken, approves, counted, decided,
+    gh, merge_base, newest, pages, read_another_base, reviewed, rounds, spoken, trusted,
 )
 
 SESSION = "<!-- ahrena-review:"
@@ -74,6 +79,25 @@ NO_REVIEW = "no Argos review ran on the head"
 NO_VERDICT = "the Argos verdict job on the head did not succeed"
 # Any: the GitHub API's JSON; each reader takes the fields it needs, and a missing one raises, which refuses.
 Json = dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Head:
+    """The head, the commits it carries over, and those of them that have the head's diff. (#173)"""
+
+    sha: str
+    carried: tuple[str, ...] = ()
+    same_diff: tuple[str, ...] = ()
+
+    @property
+    def commits(self) -> tuple[str, ...]:
+        """What asked for changes on any of these holds for the head."""
+        return (self.sha, *self.carried)
+
+    @property
+    def approvable(self) -> tuple[str, ...]:
+        """An approve of any of these holds for the head."""
+        return (self.sha, *(c for c in self.carried if c in self.same_diff))
 
 
 def pull_refusal(pull: Json, repo: str, head: str) -> str | None:
@@ -127,7 +151,7 @@ def writes(repo: str, login: str) -> bool:
         raise
 
 
-def session_refusal(comments: list[Json], repo: str, number: str, commits: list[str]) -> str | None:
+def session_refusal(comments: list[Json], repo: str, number: str, commits: tuple[str, ...]) -> str | None:
     for comment in sorted(comments, key=lambda c: c["updated_at"], reverse=True):
         if not comment["body"].startswith(SESSION):
             continue
@@ -204,7 +228,7 @@ def picks_its_reviewer(repo: str, number: str) -> bool:
     return len(files) >= FILES_LISTED or any(CALLER in (f["filename"], f.get("previous_filename")) for f in files)
 
 
-def dependabot_answer(ci: list[Json], commits: list[str]) -> str:
+def dependabot_answer(ci: list[Json], commits: tuple[str, ...]) -> str:
     """No review is due on Dependabot's own commits, but one that refused them counts."""
     # A comment whose commit cannot be read may be about this head.
     about = [c for c in ci if reviewed(Review(c["body"], c["updated_at"], trusted=True)) in (None, *commits)]
@@ -212,24 +236,36 @@ def dependabot_answer(ci: list[Json], commits: list[str]) -> str:
     return f"wait {refusal}" if refusal else "dependabot every commit is Dependabot's own: its workflow decides"
 
 
-def released(comment: Json, pull: Json, comments: list[Json], commits: list[str]) -> str | None:
+def released(decision: str | None, opinions: tuple[Opinion, ...], commits: tuple[str, ...]) -> str | None:
     """The answer the two reviews give, when everything else allows the merge. (#173)
 
-    The newest opinion of the second review on the commits is read first: one that asks for changes waits. None
-    when no second review spoke and the Decisor did not answer `auto_merge`.
+    The round limit is read first, then the newest opinion of the second review on the commits: one that asks for
+    changes waits. None when no second review spoke and the Decisor did not answer `auto_merge`.
     """
-    head = pull["head"]["sha"][:7]
-    opinions = read_opinions(comments)
     if rounds(opinions) >= MAX_ROUNDS:
         return f"wait {PERSON_DECIDES}"
     opinion = newest(opinions, commits)
     if opinion is not None and not opinion.approved:
         return f"wait the second review asked for changes on {opinion.commit[:7]}"
-    if decided(comment["body"]) == "auto_merge":
-        return f"approve the Argos released {head}"
+    if decision == "auto_merge":
+        return f"approve the Argos released {commits[0][:7]}"
     if opinion is None:
         return None
-    return f"approve the Argos released {head}, and so did the second review"
+    return f"approve the Argos released {commits[0][:7]}, and so did the second review"
+
+
+def live_bases(repo: str, pull: Json, said: Spoken, head: Head) -> dict[str, str]:
+    """The merge base each commit an approve can be about has now, for the commits the reviews name. (#173)"""
+    named = {reviewed(said.review), *(opinion.commit for opinion in said.opinions)}
+    return {c: merge_base(repo, pull["base"]["ref"], c) for c in head.approvable if c in named}
+
+
+def base_refusal(said: Spoken, bases: Mapping[str, str]) -> str | None:
+    """Why the review does not count for the base the pull request has now. (#173)"""
+    commit = reviewed(said.review)
+    if said.review is None or commit is None or read_another_base(said.review, bases[commit], said.rebased_at):
+        return OTHER_BASE
+    return None
 
 
 def released_before(decision: str | None, repo: str, number: str, pull: Json) -> str | None:
@@ -242,40 +278,45 @@ def released_before(decision: str | None, repo: str, number: str, pull: Json) ->
     return f"approve-with-risk the Argos released {head}, and the Decisor said {decision}"
 
 
-def gate(repo: str, number: str, commits: list[str], require_run: bool) -> str:
-    """The answer for the head, commits[0]. The others are the commits it carries over."""
-    head = commits[0]
+def gate(repo: str, number: str, head: Head, require_run: bool) -> str:
+    """The answer for the head."""
     pull = gh(f"repos/{repo}/pulls/{number}")
-    refusal = pull_refusal(pull, repo, head)
+    refusal = pull_refusal(pull, repo, head.sha)
     if refusal:
         return f"wait {refusal}"
     comments = pages(f"repos/{repo}/issues/{number}/comments")
     ci = [c for c in comments if author(c) == ARGOS and c["body"].startswith(MARKER)]
-    refusal = session_refusal(comments, repo, number, commits)
+    refusal = session_refusal(comments, repo, number, head.commits)
     if refusal:
         return f"wait {refusal}"
-    if author(pull) == DEPENDABOT and only_dependabot(pages(f"repos/{repo}/pulls/{number}/commits"), head):
-        return dependabot_answer(ci, commits)
+    if author(pull) == DEPENDABOT and only_dependabot(pages(f"repos/{repo}/pulls/{number}/commits"), head.sha):
+        return dependabot_answer(ci, head.commits)
     refusal = ci_refusal(ci[-1]) if ci else "no CI Argos comment"
     if refusal:
         return f"wait {refusal}"
-    commit = reviewed(Review(ci[-1]["body"], ci[-1]["updated_at"], trusted=True))
-    if commit not in commits:
-        return f"stale {commit} the approve is of {str(commit)[:7]}, not of the head {head[:7]}"
-    refusal, second = run_answer(repo, head) if require_run else (None, True)
+    said = spoken(repo, number, comments)
+    commit = reviewed(said.review)
+    if commit not in head.approvable:
+        return f"stale {commit} the approve is of {str(commit)[:7]}, not of the head {head.sha[:7]}"
+    bases = live_bases(repo, pull, said, head)
+    refusal = base_refusal(said, bases)
+    if refusal:
+        return f"wait {refusal}"
+    refusal, second = run_answer(repo, head.sha) if require_run else (None, True)
     if refusal:
         return f"{'running' if refusal == RUNNING else 'wait'} {refusal}"
-    answer = released(ci[-1], pull, comments, commits)
+    decision = decided(ci[-1]["body"])
+    answer = released(decision, counted(said.opinions, bases), head.commits)
     if answer is None and not second:
-        answer = released_before(decided(ci[-1]["body"]), repo, number, pull)
-    return answer or f"wait the Decisor did not answer auto_merge, and no second review approved {head[:7]}"
+        answer = released_before(decision, repo, number, pull)
+    return answer or f"wait the Decisor did not answer auto_merge, and no second review approved {head.sha[:7]}"
 
 
 def main() -> int:
     env = os.environ
     try:
-        commits = [env["HEAD"], *env.get("BASE_MERGE_OF", "").split()]
-        answer = gate(env["REPO"], env["PR"], commits, env.get("REQUIRE_RUN") == "true")
+        head = Head(env["HEAD"], tuple(env.get("BASE_MERGE_OF", "").split()), tuple(env.get("SAME_DIFF_AS", "").split()))
+        answer = gate(env["REPO"], env["PR"], head, env.get("REQUIRE_RUN") == "true")
     except Exception as error:  # Whatever fails refuses. Only the type: the message may carry a response.
         answer = f"wait could not read the pull request ({type(error).__name__})"
     print(answer)

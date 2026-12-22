@@ -67,6 +67,16 @@ def ci(verdict: str = "approve", decision: str | None = AUTO_MERGE, blocking: in
     return {"user": {"login": APP}, "node_id": "N", "body": body, "created_at": at, "updated_at": at}
 
 
+def reading(base: str, comment: Json) -> Json:
+    """The comment of a version that also names the base of the diff it read. (#173)"""
+    return {**comment, "body": comment["body"].replace(" · modo comment</sub>", f" · modo comment · base {base}</sub>")}
+
+
+def rebased(at: str, kind: str = "BaseRefChangedEvent") -> Json:
+    """The pull request changed its base, or the base was rewritten. (#173)"""
+    return {"__typename": kind, "createdAt": at}
+
+
 def session(verdict: str, commit: str = HEAD[:7], at: str = "2026-12-21T10:07:27Z", login: str = "writer") -> Json:
     body = f"<!-- ahrena-review:5:{commit} verdict={verdict} -->\n\nopinion\n"
     return {"user": {"login": login}, "node_id": "S", "body": body, "created_at": at, "updated_at": at}
@@ -242,6 +252,37 @@ class Forge(unittest.TestCase):
         given["graph"] = {merges[1]: {"sha": merges[1], "parents": [{"sha": merges[0]}, {"sha": base}]}}
         return given, approved, merges[0]
 
+    def updated_around(self, near: bool) -> tuple[Json, str, str]:
+        """A changes line 15 of a file. M1 brings line 18 of the base, or line 1, and M2 another file. The state, A and M1."""
+        origin = self.root / "origin"
+        self.fetch_from(origin)
+
+        def git(*args: str) -> str:
+            command = ["git", "-C", str(origin), *args]
+            return subprocess.run(command, env={**os.environ, **self.git_env}, capture_output=True, text=True, check=True).stdout.strip()
+
+        def commit(name: str, changed: int) -> str:
+            (origin / name).write_text("".join(f"line {n}{' changed' if n == changed else ''}\n" for n in range(1, 21)))
+            git("add", name)
+            git("commit", "-qm", "x")
+            return git("rev-parse", "HEAD")
+
+        origin.mkdir()
+        git("init", "-q", "-b", "main")
+        commit("file", 0)
+        git("checkout", "-qb", "feat")
+        approved, merges = commit("file", 15), []
+        for name, changed in (("file", 18 if near else 1), ("other", 0)):
+            git("checkout", "-q", "main")
+            base = commit(name, changed)
+            git("checkout", "-q", "feat")
+            git("merge", "-q", "--no-ff", "-m", "update", "main")
+            merges.append(git("rev-parse", "HEAD"))
+        git("checkout", "-q", "main")
+        given = state(pull={"head": {"sha": merges[1], "repo": {"full_name": "o/r"}}}, listed_head=merges[1])
+        given["graph"] = {merges[1]: {"sha": merges[1], "parents": [{"sha": merges[0]}, {"sha": base}]}}
+        return given, approved, merges[0]
+
     def imported(self, *merges: str) -> tuple[Json, str]:
         """A real history made in one go: A changes a file, and each merge adds the base to what came before it.
 
@@ -350,7 +391,7 @@ class Gate(Forge):
         """#173/AC-4: the newest opinion about the head's commits counts, whatever the Decisor said."""
         self.assertAnswer("wait", state(comments=[ci(), second("request_changes")]), "second review asked")
         carried = state(comments=[ci(commit=OLD), second("request_changes", commit=OLD)])
-        self.assertAnswer("wait", carried, "second review asked", BASE_MERGE_OF=OLD)
+        self.assertAnswer("wait", carried, "second review asked", BASE_MERGE_OF=OLD, SAME_DIFF_AS=OLD)
 
     def test_with_auto_merge_an_opinion_about_another_commit_changes_nothing(self) -> None:
         """#173/AC-1"""
@@ -386,7 +427,48 @@ class Gate(Forge):
         for verdict, word in (("approve", "approve"), ("request_changes", "wait")):
             given = state(comments=[ci(decision=HOLD_FOR_HUMAN, commit=OLD), second(verdict, commit=OLD)])
             self.assertAnswer("stale", given, OLD)
-            self.assertAnswer(word, given, "second review", BASE_MERGE_OF=OLD)
+            self.assertAnswer(word, given, "second review", BASE_MERGE_OF=OLD, SAME_DIFF_AS=OLD)
+
+    def test_the_review_counts_for_the_base_it_read(self) -> None:
+        """#173/AC-3: the base moving on changes nothing while the merge base is the one the review read."""
+        read, other = "b" * 40, "c" * 40
+        given = state(comments=[reading(read, ci())])
+        self.assertAnswer("approve", {**given, "events": [rebased("2026-12-21T10:30:00Z")]}, "released")
+        self.assertAnswer("wait", {**given, "merge_base": other}, "another base")
+        self.assertAnswer("wait", {**given, "deny": ["compare"]}, "could not read")
+        carried = {"BASE_MERGE_OF": OLD, "SAME_DIFF_AS": OLD}
+        given = state(comments=[reading(read, ci(commit=OLD))], merge_base={HEAD: other, OLD: read})
+        self.assertAnswer("approve", given, "released", **carried)
+        self.assertAnswer("wait", {**given, "merge_base": other}, "another base", **carried)
+
+    def test_a_review_that_names_no_base_counts_until_the_base_changes(self) -> None:
+        """#173/AC-3: a version from before the base was in the footer."""
+        for kind in ("BaseRefChangedEvent", "AutomaticBaseChangeSucceededEvent", "BaseRefForcePushedEvent"):
+            with self.subTest(kind):
+                self.assertAnswer("approve", state(events=[rebased("2026-12-21T10:00:00Z", kind)]), "released")
+                after = [rebased("2026-12-21T10:30:00Z", kind), rebased("2026-12-21T10:00:00Z", kind)]
+                self.assertAnswer("wait", state(events=after), "another base")
+        self.assertAnswer("wait", state(deny=["timelineItems"]), "could not read")
+
+    def test_a_second_opinion_counts_for_the_base_it_read(self) -> None:
+        """#173/AC-3 #173/AC-4: an approve of another diff releases nothing, and a request for changes stands."""
+        other = "c" * 40
+        first, asked = ci(decision=HOLD_FOR_HUMAN), second("request_changes")
+        again = {**second(), "body": second()["body"].replace("b" * 40, other)}
+        for comments, word, why in (
+            ([first, second()], "wait", "no second review approved"), ([first, asked], "wait", "asked for changes"),
+            ([ci(), asked], "wait", "asked for changes"), ([ci(), second()], "approve", "released"),
+            ([first, asked, again], "approve", "second review"),
+        ):
+            with self.subTest(why=why, comments=len(comments)):
+                self.assertAnswer(word, state(comments=comments, merge_base=other), why)
+
+    def test_an_approve_is_carried_only_to_the_same_diff(self) -> None:
+        """#173/AC-3: SAME_DIFF_AS names the commits whose diff is the head's."""
+        given = state(comments=[ci(decision=HOLD_FOR_HUMAN), second(commit=OLD)])
+        self.assertAnswer("wait", given, "no second review approved", BASE_MERGE_OF=OLD)
+        self.assertAnswer("approve", given, "second review", BASE_MERGE_OF=OLD, SAME_DIFF_AS=OLD)
+        self.assertAnswer("stale", state(comments=[ci(commit=OLD)]), OLD, BASE_MERGE_OF=OLD)
 
     def test_a_head_reviewed_by_a_version_without_the_job_keeps_its_rule(self) -> None:
         """#173/AC-7: the one exception. The exit code stays 1, so that only a caller that knows the word merges."""
@@ -463,8 +545,8 @@ class Gate(Forge):
         given = state(comments=[ci(commit=OLD)])
         _, line = self.gate(given)
         self.assertTrue(line.startswith(f"stale {OLD} "), line)
-        self.allowed(given, BASE_MERGE_OF=OLD)
-        self.refused(given, "stale", BASE_MERGE_OF="9" * 40)
+        self.allowed(given, BASE_MERGE_OF=OLD, SAME_DIFF_AS=OLD)
+        self.refused(given, "stale", BASE_MERGE_OF="9" * 40, SAME_DIFF_AS="9" * 40)
         self.refused(state(comments=[session("request-changes", commit=OLD[:7]), ci(commit=OLD)]), "request_changes", BASE_MERGE_OF=OLD)
 
     def test_a_session_on_any_commit_the_head_carries_over_counts(self) -> None:
@@ -473,7 +555,7 @@ class Gate(Forge):
         given = state(comments=[ci(commit=OLD), session("request-changes", commit=first[:7])])
         self.refused(given, "request_changes", BASE_MERGE_OF=f"{OLD} {HEAD} {first}")
         given["comments"].append(session("approve", at="2026-12-21T10:30:00Z"))
-        self.allowed(given, BASE_MERGE_OF=f"{OLD} {HEAD} {first}")
+        self.allowed(given, BASE_MERGE_OF=f"{OLD} {HEAD} {first}", SAME_DIFF_AS=OLD)
 
     def test_dependabots_own_commits_are_left_to_its_workflow(self) -> None:
         """#116/AC-2: never an approve, and only while every commit is Dependabot's, signed by GitHub."""
@@ -803,8 +885,19 @@ class Publish(Forge):
         (self.root / "review.json").write_text(json.dumps({"comment": "<!-- ahrena-review -->\nopinion"}))
         script = self.root / "publish.sh"
         script.write_text(step(PUBLISH_STEP))
-        given = {"AUTHOR": "github-actions[bot]", "MODE": "comment", "VERDICT": "request_changes", "FOLLOWUPS": "", **env}
-        return self.execute(["bash", "-e", str(script)], state(comments=[]), **given)
+        given = {
+            "AUTHOR": "github-actions[bot]", "MODE": "comment", "VERDICT": "request_changes", "FOLLOWUPS": "", "BASE": "main-tip", **env,
+        }
+        # The step's git answers the one question it may ask here. (#173)
+        merge_base = 'git() { [ "$*" = "merge-base $BASE $HEAD" ] && echo ' + "b" * 40 + '; }; . "$1"'
+        return self.execute(["bash", "-e", "-c", merge_base, "-", str(script)], state(comments=[]), **given)
+
+    def test_the_footer_names_the_commit_and_the_base_of_the_diff(self) -> None:
+        """#173/AC-3"""
+        done = self.publish(APP_ID="1", APP_TOKEN="app")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        body = (self.root / "comment.md").read_text(encoding="utf-8")
+        self.assertEqual(argos_verdict.read(argos_verdict.Review(body, "", trusted=True)), (HEAD, "b" * 40))
 
     def test_an_app_without_a_token_publishes_nothing_and_fails(self) -> None:
         """#116/AC-2: under another author the app's older approve of the head would still be the one read."""
@@ -990,6 +1083,16 @@ class Herald(Forge):
             with self.subTest(said=said[:7], reviewed=reviewed[:7]):
                 comments = [session("request-changes", commit=said[:7]), ci(commit=reviewed)]
                 self.assertRefused({**given, "comments": comments}, "request_changes")
+
+    def test_a_second_opinion_is_carried_to_a_head_with_the_same_diff_only(self) -> None:
+        """#173/AC-3: a clean merge of the base that touched the lines around the change makes another diff."""
+        for near, expected in ((False, True), (True, False)):
+            with self.subTest(near=near):
+                shutil.rmtree(self.root / "origin", ignore_errors=True)
+                given, approved, first = self.updated_around(near)
+                given["comments"] = [ci(commit=first, decision=HOLD_FOR_HUMAN), second(commit=approved)]
+                merge = self.MERGE.replace(HEAD, given["listed_head"])
+                self.assertEqual(self.sweep(given)[0], [merge] if expected else [])
 
     def test_a_merge_changed_by_hand_carries_nothing_over(self) -> None:
         """The approve of the head stands alone, and one of an earlier commit does not reach it."""
