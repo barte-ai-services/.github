@@ -106,8 +106,26 @@ def run(number: int = 1, status: str = "completed", **jobs: str | None) -> Json:
     }
 
 
-# The run of a caller pinned to a version from before the second review. (#173)
-OLD_PIN = [run(second=None)]
+REUSABLE = "barte-ai-services/.github/.github/workflows/argos.yml"
+PIN = "45876f6" + "0" * 33
+
+
+def calls(*refs: str) -> str:
+    """A caller's argos.yml, with one job for each ref of the reusable."""
+    jobs = "".join(f"  argos{n}:\n    uses: {REUSABLE}@{ref} # v1\n" for n, ref in enumerate(refs))
+    return f"name: argos\non: pull_request\njobs:\n{jobs}"
+
+
+def referenced(*shas: str) -> Json:
+    """What a run says about the reusables it ran."""
+    return {"referenced_workflows": [{"path": f"{REUSABLE}@{sha}", "sha": sha} for sha in shas]}
+
+
+# A caller pinned to a version from before the second review, and the run of that version. (#173)
+OLD_PIN: Json = {
+    "caller": calls(PIN), "reusable": {PIN: "on: workflow_call\njobs:\n  argos:\n    name: argos\n    # label argos:second-review\n"},
+    "runs": [{**run(second=None), **referenced(PIN)}],
+}
 
 
 def empty(number: int, conclusion: str) -> Json:
@@ -124,7 +142,10 @@ def state(**changes: Any) -> Json:
         "base": {"ref": "main", "repo": {"full_name": "o/r", "default_branch": "main"}},
     }
     pull.update(changes.pop("pull", {}))
-    base: Json = {"pull": pull, "comments": [ci()], "permissions": {"writer": "write"}, "runs": [run()], "auto": False}
+    base: Json = {
+        "pull": pull, "comments": [ci()], "permissions": {"writer": "write"}, "runs": [run()], "auto": False,
+        "caller": calls("main"),
+    }
     base.update(changes)
     return base
 
@@ -480,7 +501,7 @@ class Gate(Forge):
         """#173/AC-7: the one exception. The exit code stays 1, so that only a caller that knows the word merges."""
         for decision in RISKS:
             with self.subTest(decision=decision):
-                given = state(comments=[ci(decision=decision)], runs=OLD_PIN)
+                given = state(comments=[ci(decision=decision)], **OLD_PIN)
                 self.assertAnswer("approve-with-risk", given, "hold_for_human", REQUIRE_RUN="true")
                 self.assertAnswer("approve", {**given, "pull": state(pull=recorded())["pull"]}, "argos:second-review", REQUIRE_RUN="true")
                 # Without the run, nothing tells the head apart. (#173)
@@ -488,12 +509,36 @@ class Gate(Forge):
         for unread in NO_DECISION:
             for pull in ({}, recorded()):
                 with self.subTest(decision=unread, pull=pull):
-                    given = state(comments=[ci(decision=unread)], pull=pull, runs=OLD_PIN)
+                    given = state(comments=[ci(decision=unread)], pull=pull, **OLD_PIN)
                     self.assertAnswer("wait", given, "no second review approved", REQUIRE_RUN="true")
+
+    def test_the_version_is_the_one_the_default_branch_pins(self) -> None:
+        """#173/AC-7: the run ran exactly that commit of the reusable, ended well, and that commit has no second review."""
+        ran = OLD_PIN["runs"][0]
+        given = state(comments=[ci(decision=HOLD_FOR_HUMAN)], **OLD_PIN)
+        self.assertAnswer("approve-with-risk", given, "hold_for_human", REQUIRE_RUN="true")
+        has_the_job, by_its_id = (OLD_PIN["reusable"][PIN] + job for job in ("  second:\n    name: second-review\n", "  second-review:\n"))
+        for name, change in {
+            "the run ran another commit": {"runs": [{**ran, **referenced(OLD)}]},
+            "the run ran two commits": {"runs": [{**ran, **referenced(PIN, OLD)}]},
+            "the run ran no reusable": {"runs": [run(second=None)]},
+            "a branch": {"caller": calls("main")}, "a tag": {"caller": calls("v1")}, "no call": {"caller": calls()},
+            "two pins": {"caller": calls(PIN, OLD)}, "a pin and a branch": {"caller": calls(PIN, "main")},
+            "the pinned commit has the job": {"reusable": {PIN: has_the_job}}, "by its id": {"reusable": {PIN: by_its_id}},
+            "the pinned commit has no jobs": {"reusable": {PIN: "on: workflow_call\n"}},
+            "cancelled": {"runs": [{**ran, "conclusion": "cancelled"}]}, "failed": {"runs": [{**ran, "conclusion": "failure"}]},
+        }.items():
+            with self.subTest(name):
+                self.assertAnswer("wait", {**given, **change}, "no second review approved", REQUIRE_RUN="true")
+        for name, change in {"no caller": {"caller": None}, "no reusable": {"reusable": {}}}.items():
+            with self.subTest(name):
+                self.assertAnswer("wait", {**given, **change}, "could not read", REQUIRE_RUN="true")
+        going = {**ran, "id": 2, "status": "in_progress", "conclusion": None}
+        self.assertAnswer("running", {**given, "runs": [ran, going]}, "still running", REQUIRE_RUN="true")
 
     def test_a_pull_request_that_changes_its_own_reviewer_gets_no_exception(self) -> None:
         """#173/AC-7"""
-        given = state(comments=[ci(decision=HOLD_FOR_HUMAN)], runs=OLD_PIN)
+        given = state(comments=[ci(decision=HOLD_FOR_HUMAN)], **OLD_PIN)
         self.assertAnswer("approve-with-risk", {**given, "files": ["src/a.py"]}, "hold_for_human", REQUIRE_RUN="true")
         for name, change in {
             "changed": {"files": ["a", ".github/workflows/argos.yml"]}, "too many": {"files": ["a"] * 3000},
@@ -1039,17 +1084,17 @@ class Herald(Forge):
     def test_a_risk_the_decisor_saw_is_recorded_before_the_merge(self) -> None:
         """#116/AC-1 #173/AC-7: only under a version without the second review, also when auto-merge is already on."""
         for decision in RISKS:
-            given = state(comments=[ci(decision=decision)], runs=OLD_PIN)
+            given = state(comments=[ci(decision=decision)], **OLD_PIN)
             with self.subTest(decision=decision):
                 self.assertEqual(self.sweep(given)[0], [self.LABEL, self.MERGE])
                 for auto in ENABLERS:
                     self.assertEqual(self.sweep({**given, "auto": auto})[0], [self.LABEL])
-        self.assertEqual(self.sweep(state(comments=[ci(decision=HOLD_FOR_HUMAN)], pull=recorded(), runs=OLD_PIN))[0], [self.MERGE])
+        self.assertEqual(self.sweep(state(comments=[ci(decision=HOLD_FOR_HUMAN)], pull=recorded(), **OLD_PIN))[0], [self.MERGE])
         self.assertEqual(self.sweep(state(pull=recorded()))[0], [self.MERGE])
 
     def test_a_risk_that_cannot_be_recorded_is_not_merged(self) -> None:
         """#116/AC-1: a bot's auto-merge is turned off, and the one a person turned on stays."""
-        given = state(comments=[ci(decision=HOLD_FOR_HUMAN)], deny=["issues/5/labels"], merge_state="BEHIND", runs=OLD_PIN)
+        given = state(comments=[ci(decision=HOLD_FOR_HUMAN)], deny=["issues/5/labels"], merge_state="BEHIND", **OLD_PIN)
         for auto, then in ((False, []), ("User", []), ("Bot", [self.DISABLE]), (True, [self.DISABLE])):
             with self.subTest(auto=auto):
                 writes, out = self.sweep({**given, "auto": auto})

@@ -6,6 +6,7 @@ that a test never passes on an answer the forge would not give. It is a committe
 temporary directory may be noexec.
 """
 
+import base64
 import json
 import os
 import re
@@ -60,6 +61,12 @@ if call.startswith("api graphql"):
     editors = [*state.get("editors", []), *(who for node, who in state.get("edited", {}).items() if f"id={node}" in args)]
     answer([{"data": {"node": {"author": {"login": "argos-by-ahrena"}, "userContentEdits": {"nodes": [{"editor": {"login": e}} for e in editors]}}}}])
 path = next((a for a in args if a.startswith("repos/")), "")
+if match := re.fullmatch(r"repos/(o/r|barte-ai-services/\.github)/contents/\.github/workflows/argos\.yml\?ref=(\S+)", path):
+    # caller: the workflow on the default branch; reusable: the one it calls, by the commit asked for. (#173)
+    texts = {"main": state.get("caller")} if match.group(1) == "o/r" else state.get("reusable", {})
+    if texts.get(match.group(2)) is None:
+        fail("gh: Not Found (HTTP 404)")
+    answer({"content": base64.encodebytes(texts[match.group(2)].encode()).decode()})
 if path == "repos/o/r":
     answer({"allow_auto_merge": True, "allow_merge_commit": False, "allow_squash_merge": True, "default_branch": "main"})
 if re.fullmatch(r"repos/o/r/pulls/\d+", path):

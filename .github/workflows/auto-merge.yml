@@ -15,7 +15,7 @@ name: auto-merge
 #   commit (the criterion of argos.yml, #39). What was said about the commit under such a head holds for it too.
 # - The Decisor makes no PR wait for a person (#116). When it did not answer auto_merge, only an approve of the
 #   Argos's second review on the same head lets the PR merge (#173). One exception, until no repository pins a version
-#   of argos.yml without that review: a head whose Argos run had no job for it keeps the rule it was reviewed under.
+#   of argos.yml without that review: a head reviewed by the version its default branch pins keeps that version's rule.
 #   The PR gets the label argos:second-review before auto-merge is turned on, and if the label cannot be added, the
 #   next sweep tries again.
 # - Turns it on with --match-head-commit, and reads again the PRs that already have it on: a push by someone with write
@@ -97,7 +97,8 @@ jobs:
               decision="$(REPO="$OWNER/$repo" PR="$n" HEAD="$head" REQUIRE_RUN=true \
                 bash "$scripts/argos-merge-decision.sh" </dev/null)" || true
               decision="${decision:-wait the gate did not run}"
-              # Only a head that no second review could read (#173). The label goes on before anything can merge.
+              # Only where the default branch pins a version without the second review (#173). The label goes on before
+              # anything can merge.
               if [ "${decision%% *}" = approve-with-risk ]; then
                 if gh api "repos/$OWNER/$repo/issues/$n/labels" -f 'labels[]=argos:second-review' >/dev/null 2>&1; then
                   decision="approve ${decision#* }"

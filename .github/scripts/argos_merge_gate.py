@@ -17,12 +17,13 @@ in infra#665; a later session approve on the same head does. Only a writer of th
 for a session. What is missing, unreadable or unknown refuses.
 
 A Decisor that did not answer `auto_merge`, or that cannot be read, never waits for a person: the second review
-decides. The one exception is a head whose Argos run had no job for it, because the caller pins a version from
-before #173 or the run is older than it. Such a head can only be told apart with REQUIRE_RUN, and it keeps the
-rule it was reviewed under: a decision that can be read releases it once the caller adds argos:second-review,
-and the caller does not merge if it cannot. A pull request that changes its own argos.yml does not get the
-exception, since it picks the version that reviews it. Remove the exception, `approve-with-risk` and the label
-when no repository pins a version without the job.
+decides. The one exception is a head reviewed by a version from before #173. The argos.yml of the default branch
+names the version: it pins one commit of the reusable, the run that reviewed the head ran exactly that commit and
+ended well, and the text of that commit has no job for the second review. A caller of a branch or a tag has no
+exception. It needs REQUIRE_RUN, and such a head keeps the rule it was reviewed under: a decision that can be read
+releases it once the caller adds argos:second-review, and the caller does not merge if it cannot. A pull request
+that changes its own argos.yml does not get the exception. Remove the exception, `approve-with-risk` and the
+label when no repository pins a version without the job.
 
 Environment: GH_TOKEN, REPO, PR, HEAD, and optionally
 - BASE_MERGE_OF: every commit the head carries over, separated by whitespace, once the caller proved that
@@ -46,6 +47,7 @@ It prints one line and exits 0 only on approve:
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import subprocess
@@ -53,6 +55,7 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 # `python3 -I` leaves this directory off sys.path, and argos_verdict.py is next to this file.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -67,9 +70,13 @@ SESSION_MARKER = re.compile(r"<!-- ahrena-review:(\d+):([0-9a-f]{7,40})?(?: verd
 WRITERS = ("admin", "maintain", "write")
 DEPENDABOT = "dependabot[bot]"
 SECOND_REVIEW = "argos:second-review"
-# The name argos.yml gives the second review's job. A skipped job is listed too. (#173)
+# The name argos.yml gives the second review's job, and the line that gives it. (#173)
 SECOND_JOB = "second-review"
+HAS_SECOND_JOB = re.compile(rf"^\s+(?:name:\s*)?['\"]?{SECOND_JOB}\b", re.MULTILINE)
+# A repository calls the reusable from a workflow of the same path. (#173)
 CALLER = ".github/workflows/argos.yml"
+REUSABLE = "barte-ai-services/.github"
+CALL = re.compile(rf"^\s*(?:-\s+)?uses:\s*['\"]?{re.escape(f'{REUSABLE}/{CALLER}')}@([^\s'\"#]+)", re.MULTILINE)
 # The API lists at most this many files of a pull request. (#173)
 FILES_LISTED = 3000
 # The API lists at most this many commits of a pull request.
@@ -172,26 +179,26 @@ def ci_refusal(comment: Json) -> str | None:
     return None
 
 
-def run_answer(repo: str, head: str) -> tuple[str | None, bool]:
-    """Why the runs on the head refuse, and whether the one that reviewed it knows the second review.
+def run_answer(repo: str, head: str) -> tuple[str | None, Json | None]:
+    """Why the runs on the head refuse, or None and the one that reviewed it.
 
     The review job, and the verdict job where the caller's version has one, must have ended well.
     """
     listed = gh(f"repos/{repo}/actions/workflows/argos.yml/runs?head_sha={head}&per_page=100")
     runs = [r for r in listed["workflow_runs"] if r["event"] in ("pull_request", "pull_request_target")]
     if not runs:
-        return "no Argos run on the head", True
+        return "no Argos run on the head", None
     if listed["total_count"] > 100:
-        return "too many Argos runs on the head to read", True
+        return "too many Argos runs on the head to read", None
     ended = [r for r in runs if r["status"] == "completed"]
     # A failure already known is the reason, also while another run is still going.
-    refusal, second = ended_answer(repo, ended) if ended else (NO_REVIEW, True)
+    refusal, reviewing = ended_answer(repo, ended) if ended else (NO_REVIEW, None)
     if len(ended) < len(runs) and refusal in (None, NO_REVIEW):
-        return RUNNING, True
-    return refusal, second
+        return RUNNING, None
+    return refusal, reviewing
 
 
-def ended_answer(repo: str, runs: list[Json]) -> tuple[str | None, bool]:
+def ended_answer(repo: str, runs: list[Json]) -> tuple[str | None, Json | None]:
     # When each verdict ended, and how. (#173)
     verdicts: list[tuple[str, bool]] = []
     for run in sorted(runs, key=lambda r: r["run_started_at"], reverse=True):
@@ -200,7 +207,7 @@ def ended_answer(repo: str, runs: list[Json]) -> tuple[str | None, bool]:
             # GitHub cancels a run that waits in a concurrency group when a newer event arrives: it said nothing.
             if run["conclusion"] == "cancelled":
                 continue
-            return "an Argos run on the head has no job", True
+            return "an Argos run on the head has no job", None
         # `argos / verdict`, or `argos/verdict`: a caller's own job, or the check run listed with the jobs.
         ended = [(job["name"].split("/")[-1].strip(), job["conclusion"]) for job in jobs]
         said = [(job.get("completed_at") or run["run_started_at"], conclusion == "success")
@@ -213,11 +220,31 @@ def ended_answer(repo: str, runs: list[Json]) -> tuple[str | None, bool]:
             # The verdict that ended last is the one the check shows. A label event that came in while the reviews (#173)
             # ran started later and ended first. (#173)
             if verdicts and not max(verdicts)[1]:
-                return NO_VERDICT, True
+                return NO_VERDICT, None
             if any(conclusion != "success" for conclusion in reviews):
-                return "the Argos review job on the head did not succeed", True
-            return None, SECOND_JOB in [name for name, _ in ended]
-    return (NO_VERDICT if verdicts and not max(verdicts)[1] else NO_REVIEW), True
+                return "the Argos review job on the head did not succeed", None
+            return None, run
+    return (NO_VERDICT if verdicts and not max(verdicts)[1] else NO_REVIEW), None
+
+
+def workflow(repo: str, ref: str) -> str:
+    """The text of argos.yml in a repository, at a ref."""
+    return base64.b64decode(gh(f"repos/{repo}/contents/{CALLER}?ref={quote(ref, safe='')}")["content"]).decode()
+
+
+def before_second_review(repo: str, branch: str, run: Json) -> bool:
+    """The run is of the one version the default branch pins, and that version has no second review. (#173)
+
+    The version is a commit, and its own text tells whether it has the job.
+    """
+    pins = CALL.findall(workflow(repo, branch))
+    if run["conclusion"] != "success" or len(pins) != 1 or not re.fullmatch(r"[0-9a-f]{40}", pins[0]):
+        return False
+    ran = [(called["path"].split("@")[0], called["sha"]) for called in run.get("referenced_workflows") or []]
+    if ran != [(f"{REUSABLE}/{CALLER}", pins[0])]:
+        return False
+    text = workflow(REUSABLE, pins[0])
+    return "\njobs:" in text and not HAS_SECOND_JOB.search(text)
 
 
 def picks_its_reviewer(repo: str, number: str) -> bool:
@@ -267,7 +294,7 @@ def base_refusal(said: Spoken, bases: Mapping[str, str]) -> str | None:
 
 
 def released_before(decision: str | None, repo: str, number: str, pull: Json) -> str | None:
-    """The answer for a head whose run had no job for the second review (the exception of the docstring)."""
+    """The answer for a head reviewed by a version without the second review (the exception of the docstring)."""
     if decision is None or picks_its_reviewer(repo, number):
         return None
     head = pull["head"]["sha"][:7]
@@ -302,12 +329,12 @@ def gate(repo: str, number: str, head: Head, require_run: bool) -> str:
     refusal = base_refusal(said, bases)
     if refusal:
         return f"wait {refusal}"
-    refusal, second = run_answer(repo, head.sha) if require_run else (None, True)
+    refusal, run = run_answer(repo, head.sha) if require_run else (None, None)
     if refusal:
         return f"{'running' if refusal == RUNNING else 'wait'} {refusal}"
     decision = decided(ci[-1]["body"])
     answer = released(decision, counted(said.opinions, bases), head.commits)
-    if answer is None and not second:
+    if answer is None and run and before_second_review(repo, pull["base"]["ref"], run):
         answer = released_before(decision, repo, number, pull)
     return answer or f"wait the Decisor did not answer auto_merge, and no second review approved {head.sha[:7]}"
 
