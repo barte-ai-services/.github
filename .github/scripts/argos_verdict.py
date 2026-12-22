@@ -8,14 +8,17 @@ It passes only on positive evidence:
   head, or a commit the head only merges the base into (the same diff against the base);
 - the header of that comment declares approve, its count line names 0 blockers, and its
   decision is not `fixed:` (the Erodos pushed a commit, and that commit's review decides);
+- that review read the diff against the merge base the pull request has now (#173);
+- no other account edited or deleted a comment of the Argos (#173);
 - the pull request has no argos:hold.
 
 The Decisor (the Clef) makes no pull request wait for a person (barte-ai-services/.github#45, #116). When it
 answers anything but `auto_merge`, or its answer cannot be read, the approve above is not enough: a second
 automated review, focused on the risk, decides (#173). It leaves its own comment, bound to one commit, and
-the check passes only when the newest one about the head approves. After MAX_ROUNDS commits it asked to
-change, a person decides. A newest opinion about the head that asks for changes fails the check whatever the
-Decisor says (#173).
+the check passes only when the newest one about the head approves. An approve counts for the merge base it read,
+and a request for changes for any. After MAX_ROUNDS commits it asked to change, a person decides, whatever the
+Decisor says. A newest opinion about the head that asks for changes fails the check whatever the Decisor says
+(#173).
 
 The absence of the hold is not enough. Between ready and the comment there is no
 label, and that is the window the org's auto-merge cron merged #163 through.
@@ -29,8 +32,9 @@ numbers do not count, whitespace does, a binary counts by its content). The org'
 reusable applies the same rule (barte-ai-services/.github#39, merged by #40) and then
 leaves the comment alone, so an admin's lift outlives the merge too.
 
-The one bypass is an admin who removes argos:hold after the Argos last spoke, the second review included. The
-check reads the bypass from the timeline, not from the event that started the run,
+The one bypass is an admin who removes argos:hold after the Argos last spoke, the second review included: while
+one is due, the check waits for it (#173). A change of the base, or of a comment of the Argos, after the removal
+voids it. The check reads the bypass from the timeline, not from the event that started the run,
 because a waiting run can be replaced by a later one. A removal by anyone else
 (other than the Argos app, through which the reusable lifts the hold when it approves)
 gets the label back.
@@ -245,6 +249,16 @@ def refusal_of(pr: PullRequest) -> str | None:
     return OTHER_BASE if pr.other_base else second_refusal(pr)
 
 
+def second_due(pr: PullRequest) -> bool:
+    """The head waits for an opinion the second review has not given yet: the condition its job plans on. (#173)"""
+    if pr.altered_at or pr.other_base or rounds(pr.opinions) >= MAX_ROUNDS:
+        return False
+    if pr.review is None or not approves(pr.review, pr.head, pr.same_diff) or decided(pr.review.body) == "auto_merge":
+        return False
+    opinion = newest([o for o in pr.opinions if o.current], (pr.head, reviewed(pr.review)))
+    return opinion is None
+
+
 def second_failed(pr: PullRequest) -> bool:
     """The second review was due for this approve, and its job did not conclude. (#173)"""
     due = pr.review is not None and decided(pr.review.body) != "auto_merge"
@@ -299,7 +313,7 @@ def decide(pr: PullRequest) -> Verdict:
         commit = reviewed(pr.review)
         merged = "" if commit == pr.head else f", and {pr.head} only merges the base into it"
         return Verdict(True, f"the CI Argos approved {commit}{merged} with 0 blockers")
-    if lifted_by_admin(pr):
+    if lifted_by_admin(pr) and not second_due(pr):
         return Verdict(True, f"an admin lifted {HOLD} after the CI Argos last spoke")
     if refusal is not None:
         return Verdict(False, refusal)

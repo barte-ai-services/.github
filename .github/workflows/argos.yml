@@ -221,8 +221,8 @@ name: argos
 # `argos/verdict`, with the rule the Backstage had in its own caller: green only with the Argos's approve of the
 # current head with 0 blockers (or of a commit the head only merges the base into), the second review's approve too when
 # the Decisor did not answer `auto_merge` (#173), and no `argos:hold`, or when an
-# admin lifted the hold after the Argos last spoke (no bot adds the hold since #116: to overrule the Argos, an admin
-# adds the label and takes it off). A caller that calls this workflow gets the check without
+# admin lifted the hold after the Argos last spoke and no second review is due (no bot adds the hold since #116: to
+# overrule the Argos, an admin adds the label and takes it off). A caller that calls this workflow gets the check without
 # copying a script. What the caller has to do:
 #   - give `checks: write` besides the `contents: read` and `pull-requests: write` it gives today (the `verdict`
 #     job creates the check run, and a reusable job that asks for more than the caller gives fails);
@@ -1293,12 +1293,18 @@ jobs:
   # The required check (#108). Never skipped: a skipped job counts as passing for the ruleset, so a draft, a skipped
   # review or a failed one all report a failing check. The job runs on labeled and unlabeled too, where the review
   # is skipped (its result `skipped` is not a failure), to read the hold again. It waits for the second review
-  # (#173), so nothing is published before both ended, and a second review that failed or was cancelled refuses.
+  # (#173), so nothing is published before both ended, and a second review that failed or was cancelled refuses. A
+  # label event does not wait for the reviews of another run, so an admin's lift passes only once no second review is due.
   verdict:
     needs: [review, second]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # One at a time per head: each reads what was said when it starts, so the last one published is about the final
+    # state (#173).
+    concurrency:
+      group: argos-verdict-${{ github.repository }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       # Reads the comments and the timeline, and puts argos:hold back.

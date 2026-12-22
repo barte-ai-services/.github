@@ -402,6 +402,33 @@ class Publish(SecondReview):
         self.assertNotIn("POST", (self.root / "gh.log").read_text())
 
 
+class LabelEvent(SecondReview):
+    """The verdict on the run of a label event, around the second review. An admin lifted the hold at 10:20. (#173)"""
+
+    def verdict(self, *comments: Json, at: str = "2026-12-21T10:20:00Z", **env: str) -> str:
+        lift = {"event": "unlabeled", "created_at": at, "label": {"name": "argos:hold"}, "actor": {"login": "admin"}, "performed_via_github_app": None}
+        given = self.given(self.first(), *comments, timeline=[lift], permissions={"admin": "admin"})
+        run = {"GH_TOKEN": "job", "ARGOS_RESULT": "skipped", "SECOND_RESULT": "skipped", **env}
+        command = [sys.executable, "-I", str(HERE / "argos_verdict.py")]
+        done = subprocess.run(command, cwd=self.pr, env=self.environment(given, **run), capture_output=True, text=True)
+        self.assertEqual(done.returncode == 0, done.stdout.startswith("pass: "), done.stdout + done.stderr)
+        return done.stdout
+
+    def test_the_lift_passes_only_after_the_second_review_spoke(self) -> None:
+        """#173/AC-5: the second review speaks at 10:25."""
+        after = "2026-12-21T10:30:00Z"
+        for name, line, passed in (
+            ("no opinion yet", self.verdict(), False),
+            ("no opinion yet, and a later label event", self.verdict(at=after), False),
+            ("it approves", self.verdict(self.said("approve")), True),
+            ("it asks for changes after the lift", self.verdict(self.said("request_changes")), False),
+            ("it asked for changes before the lift", self.verdict(self.said("request_changes"), at=after), True),
+            ("it did not conclude", self.verdict(ARGOS_RESULT="success", SECOND_RESULT="failure"), False),
+        ):
+            with self.subTest(name):
+                self.assertEqual(line.startswith("pass: "), passed, line)
+
+
 class Workflow(unittest.TestCase):
     """The jobs of argos.yml around the second review."""
 
@@ -416,6 +443,14 @@ class Workflow(unittest.TestCase):
 
     def steps(self) -> list[str]:
         return re.split(r"\n      - ", self.job[self.job.index("    steps:") :])[1:]
+
+    def test_the_verdicts_of_a_head_are_published_one_at_a_time(self) -> None:
+        """#173/AC-5: each reads what was said when it starts, so the last one published is about the final state."""
+        group = re.search(r"    concurrency:\n      group: (.+)\n      cancel-in-progress: (\w+)\n", self.jobs["verdict"])
+        assert group is not None
+        self.assertEqual(group.group(2), "false")
+        for part in ("argos-verdict-", "github.repository }}", "github.event.pull_request.number }}", "github.event.pull_request.head.sha }}"):
+            self.assertIn(part, group.group(1))
 
     def test_the_job_starts_only_without_auto_merge(self) -> None:
         """#173/AC-1 #173/AC-2"""

@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -138,8 +139,24 @@ class Verdict(unittest.TestCase):
 
     def test_an_admin_lift_passes_on_the_run_of_the_label_event(self) -> None:
         """#173/AC-5 #173/AC-6: that run skips both review jobs."""
-        lifted = pr(review=HELD_FOR_HUMAN, hold_event=unlabeled(), argos_result="skipped", second_result="skipped")
-        self.assertTrue(decide(lifted).passed)
+        self.assertTrue(decide(self.lifted(second(False))).passed)
+
+    def test_an_admin_lift_waits_for_the_second_review_that_is_due(self) -> None:
+        """#173/AC-5: the lift counts once the second review spoke about this diff, or when none is due."""
+        old_base = replace(second(False), current=False)
+        for opinions in ((), (second(False, OTHER),), (old_base,)):
+            with self.subTest(opinions=opinions):
+                verdict = decide(self.lifted(*opinions))
+                self.assertFalse(verdict.passed)
+                self.assertIn("second review", verdict.reason)
+        refused = tuple(second(False, c * 40) for c in "123")
+        for opinions, changes in (((), {"other_base": True}), ((), {"altered_at": "2026-11-02T21:59:00Z"}), (refused, {})):
+            with self.subTest(opinions=opinions, changes=changes):
+                self.assertTrue(decide(replace(self.lifted(*opinions), **changes)).passed)
+
+    def lifted(self, *opinions: Opinion) -> PullRequest:
+        """An admin lifted the hold at 22:00, and the label event skipped both review jobs."""
+        return pr(review=HELD_FOR_HUMAN, hold_event=unlabeled(), argos_result="skipped", second_result="skipped", opinions=opinions)
 
     def test_a_second_review_that_did_not_conclude_refuses(self) -> None:
         """#173/AC-5: an opinion left before does not cover for the job that failed now."""
