@@ -5,8 +5,8 @@ One rule for the two bots that merge: the merge job of the reusable argos.yml (a
 auto-merge.yml (herald-barte). It allows a merge only when all of this holds for the current head:
 - the pull request is open, not a draft, not from a fork, at the head the caller read, based on the
   repository's default branch, and without argos:hold;
-- the newest comment of the CI Argos, edited by no one else, approves that head with 0 blockers, and is
-  not a `fixed:` one;
+- no one else edited or deleted a comment of the CI Argos, and its newest review approves that head with
+  0 blockers, and is not a `fixed:` one;
 - that review read the diff against the merge base the head has now (#173);
 - the newest opinion of the second review on that head, if any, is an approve, and without one its Decisor
   answered `auto_merge` (#173). The second review is a job of argos.yml, and its opinion a comment of the same app.
@@ -58,8 +58,8 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from argos_verdict import (  # noqa: E402
-    ARGOS, HOLD, MARKER, MAX_ROUNDS, OTHER_BASE, PERSON_DECIDES, Opinion, Review, Spoken, approves, counted, decided,
-    gh, merge_base, newest, pages, read_another_base, reviewed, rounds, spoken, trusted,
+    ALTERED, ARGOS, HOLD, MARKER, MAX_ROUNDS, OTHER_BASE, PERSON_DECIDES, Opinion, Review, Spoken, approves, counted,
+    decided, gh, merge_base, newest, pages, read_another_base, reviewed, rounds, spoken,
 )
 
 SESSION = "<!-- ahrena-review:"
@@ -169,8 +169,6 @@ def ci_refusal(comment: Json) -> str | None:
     review = Review(comment["body"], comment["updated_at"], trusted=True)
     if not approves(review, reviewed(review) or ""):
         return "the CI Argos has not approved with 0 blockers"
-    if not trusted(comment["node_id"]):
-        return "someone other than the CI Argos edited its comment"
     return None
 
 
@@ -289,12 +287,14 @@ def gate(repo: str, number: str, head: Head, require_run: bool) -> str:
     refusal = session_refusal(comments, repo, number, head.commits)
     if refusal:
         return f"wait {refusal}"
+    said = spoken(repo, number, comments)
+    if said.altered_at:
+        return f"wait {ALTERED}"
     if author(pull) == DEPENDABOT and only_dependabot(pages(f"repos/{repo}/pulls/{number}/commits"), head.sha):
         return dependabot_answer(ci, head.commits)
     refusal = ci_refusal(ci[-1]) if ci else "no CI Argos comment"
     if refusal:
         return f"wait {refusal}"
-    said = spoken(repo, number, comments)
     commit = reviewed(said.review)
     if commit not in head.approvable:
         return f"stale {commit} the approve is of {str(commit)[:7]}, not of the head {head.sha[:7]}"

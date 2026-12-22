@@ -456,7 +456,6 @@ def selects(case: Json) -> str:
     with (
         mock.patch.object(argos_merge_gate, "gh", return_value=pull),
         mock.patch.object(argos_merge_gate, "pages", return_value=comments),
-        mock.patch.object(argos_merge_gate, "trusted", return_value=True),
         mock.patch.object(argos_merge_gate, "merge_base", return_value="b" * 40),
         mock.patch.object(argos_verdict, "trusted", return_value=True),
         mock.patch.object(argos_verdict, "events", return_value=[]),

@@ -77,6 +77,12 @@ def rebased(at: str, kind: str = "BaseRefChangedEvent") -> Json:
     return {"__typename": kind, "createdAt": at}
 
 
+def deleted(actor: str | None, wrote: str | None, at: str = "2026-12-21T10:30:00Z") -> Json:
+    """The account `actor` deleted a comment that `wrote` left. GitHub gives a deleted account as null. (#173)"""
+    logins = {"actor": actor, "deletedCommentAuthor": wrote}
+    return {"__typename": "CommentDeletedEvent", "createdAt": at, **{k: v and {"login": v} for k, v in logins.items()}}
+
+
 def session(verdict: str, commit: str = HEAD[:7], at: str = "2026-12-21T10:07:27Z", login: str = "writer") -> Json:
     body = f"<!-- ahrena-review:5:{commit} verdict={verdict} -->\n\nopinion\n"
     return {"user": {"login": login}, "node_id": "S", "body": body, "created_at": at, "updated_at": at}
@@ -406,13 +412,13 @@ class Gate(Forge):
         self.allowed(state(comments=[*refused[:2], *refused[:2], ci()]))
 
     def test_only_the_argos_app_speaks_for_the_second_review(self) -> None:
-        """#173/AC-2: another account, an edited comment, and a marker that is not the first line."""
+        """#173/AC-2: another account, and a marker that is not the first line."""
         first = ci(decision=HOLD_FOR_HUMAN)
         quoted = second()
         quoted["body"] = "> " + quoted["body"]
         for name, given in {
             "writer": state(comments=[first, second(login="writer")]), "actions": state(comments=[first, second(login="github-actions[bot]")]),
-            "edited": state(comments=[first, second()], edited={"N2": "writer"}), "quoted": state(comments=[first, quoted]),
+            "quoted": state(comments=[first, quoted]),
             "deleted account": state(comments=[first, {**second(), "user": None}]),
         }.items():
             with self.subTest(name):
@@ -540,6 +546,27 @@ class Gate(Forge):
         """#116/AC-2"""
         self.allowed(state(editors=["argos-by-ahrena"]))
         self.refused(state(editors=["argos-by-ahrena", "writer"]), "edited")
+
+    def test_what_the_argos_said_stays_as_it_wrote_it(self) -> None:
+        """#173/AC-4: every comment of the app counts, and one that is gone counts too."""
+        note = {**second(), "node_id": "N3", "body": "a note of the Argos"}
+        given = [ci(), second("request_changes"), second(), note]
+        self.assertAnswer("approve", state(comments=given, edited={"N2": "argos-by-ahrena"}), "released")
+        for node in ("N2", "N3"):
+            self.assertAnswer("wait", state(comments=given, edited={node: "writer"}), "edited or deleted")
+        for actor, wrote, word in (
+            ("writer", "argos-by-ahrena", "wait"), ("writer", None, "wait"), (None, "argos-by-ahrena", "wait"),
+            ("argos-by-ahrena", "argos-by-ahrena", "approve"), ("writer", "writer", "approve"),
+        ):
+            with self.subTest(actor=actor, wrote=wrote):
+                why = "edited or deleted" if word == "wait" else "released"
+                self.assertAnswer(word, state(events=[deleted(actor, wrote)]), why)
+
+    def test_a_comment_of_the_argos_that_is_gone_counts_for_dependabot_too(self) -> None:
+        """#173/AC-4"""
+        given = {**dependabot(bump()), "comments": []}
+        self.assertAnswer("dependabot", given, "own")
+        self.assertAnswer("wait", {**given, "events": [deleted("writer", "argos-by-ahrena")]}, "edited or deleted")
 
     def test_an_old_approve_is_stale_until_the_head_is_known_to_only_merge_the_base(self) -> None:
         given = state(comments=[ci(commit=OLD)])

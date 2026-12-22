@@ -219,6 +219,8 @@ def plan() -> int:
     repo, number, head = env["REPO"], env["PR"], env["HEAD"]
     said = spoken(repo, number, pages(f"repos/{repo}/issues/{number}/comments"))
     commit = reviewed(said.review)
+    if said.altered_at:
+        return skip("alguém além do Argos editou ou apagou um comentário dele")
     if said.review is None:
         return skip("o Argos não deixou parecer neste PR")
     # The review job proved that an inherited opinion is about the same diff. (#173)

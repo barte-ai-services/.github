@@ -58,6 +58,8 @@ HOLD = "argos:hold"
 ARGOS = "argos-by-ahrena[bot]"
 # The reusable adds and lifts the hold with the Argos app's token (#45).
 REUSABLE = ARGOS
+# The GraphQL API gives the login of an app without the suffix. (#173)
+APP = ARGOS.removesuffix("[bot]")
 MARKER = "<!-- ahrena-review -->"
 HEADER = re.compile(r"^\*\*Verdict:\*\*.*$", re.MULTILINE)
 APPROVE = re.compile(r"^\*\*Verdict:\*\*\s*`approve`")
@@ -83,6 +85,7 @@ SECOND = re.compile(
 MAX_ROUNDS = 3
 PERSON_DECIDES = f"the second review asked for changes on {MAX_ROUNDS} commits: a person decides"
 OTHER_BASE = "the CI Argos read the diff against another base"
+ALTERED = "someone other than the CI Argos edited or deleted one of its comments"
 
 
 @dataclass(frozen=True)
@@ -131,6 +134,9 @@ class PullRequest:
     second_result: str = "skipped"
     # The review read the diff against a base the pull request no longer has. (#173)
     other_base: bool = False
+    # When someone else last edited or deleted a comment of the CI Argos, and when the base last changed: "" is never. (#173)
+    altered_at: str = ""
+    rebased_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -234,6 +240,8 @@ def second_refusal(pr: PullRequest) -> str | None:
 
 def refusal_of(pr: PullRequest) -> str | None:
     """Why an approve of the head does not release it, or None when it does. (#173)"""
+    if pr.altered_at:
+        return ALTERED
     return OTHER_BASE if pr.other_base else second_refusal(pr)
 
 
@@ -247,6 +255,8 @@ def lifted_by_admin(pr: PullRequest) -> bool:
     event = pr.hold_event
     spoke = [pr.review.updated_at] if pr.review is not None else []
     spoke += [opinion.at for opinion in pr.opinions]
+    # What changed under the reviews is later than what the admin read. (#173)
+    spoke += [pr.altered_at, pr.rebased_at]
     return (
         event is not None
         and event.action == "unlabeled"
@@ -284,7 +294,7 @@ def decide(pr: PullRequest) -> Verdict:
             "the Argos comment has no Verdict header or commit footer: the reusable's "
             "comment format changed, and this check reads the one pinned in argos.yml",
         )
-    refusal = refusal_of(pr) if approved else None
+    refusal = refusal_of(pr) if approved or pr.altered_at else None
     if approved and refusal is None:
         commit = reviewed(pr.review)
         merged = "" if commit == pr.head else f", and {pr.head} only merges the base into it"
@@ -417,11 +427,12 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       timelineItems(first: 100, after: $endCursor, itemTypes: [
-        BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT, BASE_REF_FORCE_PUSHED_EVENT
+        COMMENT_DELETED_EVENT, BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT, BASE_REF_FORCE_PUSHED_EVENT
       ]) {
         pageInfo { hasNextPage endCursor }
         nodes {
           __typename
+          ... on CommentDeletedEvent { createdAt actor { login } deletedCommentAuthor { login } }
           ... on BaseRefChangedEvent { createdAt }
           ... on AutomaticBaseChangeSucceededEvent { createdAt }
           ... on BaseRefForcePushedEvent { createdAt }
@@ -445,7 +456,7 @@ def events(repo: str, number: str) -> list[Any]:
 def read_opinions(comments: Iterable[Any]) -> tuple[Opinion, ...]:
     """The opinions of the second review among the comments of a pull request, in their order. (#173)
 
-    Only the Argos app's account counts, and only a comment no one else edited: anyone can post the marker.
+    Only the Argos app's account counts: anyone can post the marker. `spoken` tells whether someone else edited one.
     """
     marked = [
         (c, SECOND.match(c["body"])) for c in comments if (c["user"] or {}).get("login") == ARGOS
@@ -453,26 +464,40 @@ def read_opinions(comments: Iterable[Any]) -> tuple[Opinion, ...]:
     return tuple(
         Opinion(match.group(1), match.group(2), match.group(3) == "approve", c["updated_at"])
         for c, match in marked
-        if match is not None and trusted(c["node_id"])
+        if match is not None
     )
 
 
 @dataclass(frozen=True)
 class Spoken:
-    """What the CI Argos said on a pull request, and when its base last changed: "" is never. (#173)"""
+    """What the CI Argos said on a pull request, when someone else last edited or deleted a comment of it, and when the
+    base last changed. "" is never. (#173)
+    """
 
     review: Review | None
     opinions: tuple[Opinion, ...]
+    altered_at: str
     rebased_at: str
+
+
+# Any: one event as `events` returns it. (#173)
+def deletes_from_the_argos(event: Any) -> bool:
+    """Another account deleted a comment of the CI Argos. An account that is gone comes as null, and may be either."""
+    author, actor = event["deletedCommentAuthor"], event["actor"]
+    return (author is None or author["login"] == APP) and (actor is None or actor["login"] != APP)
 
 
 # Any: the comments as gh api returns them. (#173)
 def spoken(repo: str, number: str, comments: Iterable[Any]) -> Spoken:
-    listed = list(comments)
-    first = [c for c in listed if (c["user"] or {}).get("login") == ARGOS and c["body"].startswith(MARKER)]
-    review = Review(first[-1]["body"], first[-1]["updated_at"], trusted(first[-1]["node_id"])) if first else None
-    rebased = [e["createdAt"] for e in events(repo, number)]
-    return Spoken(review, read_opinions(listed), max(rebased, default=""))
+    own = [c for c in comments if (c["user"] or {}).get("login") == ARGOS]
+    edited = {c["node_id"]: c["updated_at"] for c in own if not trusted(c["node_id"])}
+    first = [c for c in own if c["body"].startswith(MARKER)]
+    review = Review(first[-1]["body"], first[-1]["updated_at"], first[-1]["node_id"] not in edited) if first else None
+    listed = events(repo, number)
+    deletions = [e for e in listed if e["__typename"] == "CommentDeletedEvent"]
+    altered = [*edited.values(), *(e["createdAt"] for e in deletions if deletes_from_the_argos(e))]
+    rebased = [e["createdAt"] for e in listed if e not in deletions]
+    return Spoken(review, read_opinions(own), max(altered, default=""), max(rebased, default=""))
 
 
 def last_hold_event(repo: str, number: str) -> HoldEvent | None:
@@ -518,6 +543,8 @@ def load(repo: str, number: str, run: Run) -> PullRequest:
         opinions=counted(said.opinions, bases),
         second_result=run.second_result,
         other_base=other_base,
+        altered_at=said.altered_at,
+        rebased_at=said.rebased_at,
     )
 
 

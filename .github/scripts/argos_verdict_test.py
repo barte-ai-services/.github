@@ -57,6 +57,8 @@ def pr(
     opinions: tuple[Opinion, ...] = (),
     second_result: str = "success",
     other_base: bool = False,
+    altered_at: str = "",
+    rebased_at: str = "",
 ) -> PullRequest:
     return PullRequest(
         draft=draft,
@@ -69,6 +71,8 @@ def pr(
         opinions=opinions,
         second_result=second_result,
         other_base=other_base,
+        altered_at=altered_at,
+        rebased_at=rebased_at,
     )
 
 
@@ -172,12 +176,30 @@ class Verdict(unittest.TestCase):
                 self.assertIn("a person decides", verdict.reason)
                 self.assertTrue(decide(pr(opinions=opinions, hold_event=unlabeled(), second_result="skipped")).passed)
 
+    def test_a_comment_edited_or_deleted_waits_for_an_admin(self) -> None:
+        """#173/AC-4: whatever the comments left say, until an admin lifts the hold after it."""
+        altered = "2026-11-02T21:58:00Z"
+        for given in (APPROVED, HELD, None):
+            verdict = decide(pr(review=given, opinions=(second(True),), altered_at=altered))
+            self.assertFalse(verdict.passed)
+            self.assertIn("edited or deleted", verdict.reason)
+        lifted = pr(opinions=(second(True),), altered_at=altered, hold_event=unlabeled())
+        self.assertTrue(decide(lifted).passed)
+        self.assertFalse(decide(pr(altered_at=altered, hold_event=unlabeled("2026-11-02T21:57:00Z"))).passed)
+
     def test_an_approve_of_another_base_does_not_pass(self) -> None:
         """#173/AC-3: with auto_merge, and with an approve of the second review."""
         for first, opinions in ((APPROVED, ()), (HELD_FOR_HUMAN, (second(True),))):
             verdict = decide(pr(review=first, opinions=opinions, other_base=True))
             self.assertFalse(verdict.passed)
             self.assertIn("another base", verdict.reason)
+
+    def test_an_admin_lift_does_not_outlive_a_change_of_the_base(self) -> None:
+        """#173/AC-3"""
+        for rebased_at, passed in (("2026-11-02T21:59:00Z", True), ("2026-11-02T22:01:00Z", False)):
+            with self.subTest(rebased_at=rebased_at):
+                given = pr(other_base=True, rebased_at=rebased_at, hold_event=unlabeled())
+                self.assertEqual(decide(given).passed, passed)
 
     def test_the_review_is_about_the_base_its_footer_names(self) -> None:
         """#173/AC-3: a footer without a base is about the base at that time, until the base changes."""

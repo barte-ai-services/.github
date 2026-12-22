@@ -22,7 +22,7 @@ from typing import Any
 from unittest import mock
 
 import argos_second_review
-from argos_merge_gate_test import HOLD_FOR_HUMAN, NO_DECISION, OLD, RISKS, ci, condition, second, state
+from argos_merge_gate_test import HOLD_FOR_HUMAN, NO_DECISION, OLD, RISKS, ci, condition, deleted, second, state
 from argos_permissions_test import jobs, permissions
 from argos_second_review import AREAS, areas_of
 
@@ -200,6 +200,13 @@ class Plan(SecondReview):
         }.items():
             with self.subTest(name):
                 self.assertEqual(self.plan(self.given(self.first(), *comments))["run"], "true")
+
+    def test_it_does_not_run_after_a_comment_of_the_argos_was_edited_or_deleted(self) -> None:
+        """#173/AC-4: a person decides then."""
+        self.assertEqual(self.plan(self.given(self.first(), second(commit=OLD)))["run"], "true")
+        for changes in ({"edited": {"N2": "writer"}}, {"events": [deleted("writer", "argos-by-ahrena")]}):
+            with self.subTest(changes=list(changes)):
+                self.assertEqual(self.plan(self.given(self.first(), second(commit=OLD), **changes)), {"run": "false"})
 
     def test_what_cannot_be_read_fails_the_job(self) -> None:
         """#173/AC-5"""
