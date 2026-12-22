@@ -13,9 +13,9 @@ in infra#665; a later session approve on the same head does. Only a writer of th
 for a session. What is missing, unreadable or unknown refuses.
 
 No answer waits for a person because of the Decisor. When it decided anything but `auto_merge`, the merge
-is released with a risk to record: the caller adds argos:second-review first, and does not merge if it
-cannot. The risk is recorded, not examined, before the merge; a second automated review is what will
-examine it. A missing or unreadable decision refuses.
+is released once the caller adds argos:second-review, and the caller does not merge if it cannot. The label
+records that the Decisor saw a risk, or did not answer. Nothing examines it before the merge; a second
+automated review will. A missing or unreadable decision refuses.
 
 Environment: GH_TOKEN, REPO, PR, HEAD, and optionally
 - BASE_MERGE_OF: every commit the head carries over, separated by whitespace, once the caller proved that
@@ -26,7 +26,7 @@ Environment: GH_TOKEN, REPO, PR, HEAD, and optionally
 
 It prints one line and exits 0 only on approve:
 - `approve <why>`: a bot may merge;
-- `approve-with-risk <why>`: the same, after the caller recorded the risk with argos:second-review. The
+- `approve-with-risk <why>`: the same, after the caller added argos:second-review. The
   exit code is 1, so that a caller that does not know this answer does not merge;
 - `running <why>`: all that is missing is an Argos run on the head that has not ended. An auto-merge that a
   person turned on stays;
@@ -167,6 +167,9 @@ def ended_refusal(repo: str, runs: list[Json]) -> str | None:
     for run in sorted(runs, key=lambda r: r["run_started_at"], reverse=True):
         jobs = gh(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
         if not jobs:
+            # GitHub cancels a run that waits in a concurrency group when a newer event arrives: it said nothing.
+            if run["conclusion"] == "cancelled":
+                continue
             return "an Argos run on the head has no job"
         # `argos / verdict`, or `argos/verdict`: a caller's own job, or the check run listed with the jobs.
         ended = [(job["name"].split("/")[-1].strip(), job["conclusion"]) for job in jobs]

@@ -15,7 +15,8 @@ name: auto-merge
 #   commit (the criterion of argos.yml, #39). What was said about the commit under such a head holds for it too.
 # - The Decisor makes no PR wait for a person (#116). When it did not answer auto_merge, the PR gets the label
 #   argos:second-review before auto-merge is turned on; if the label cannot be added, the next sweep tries again. The
-#   risk is recorded, not examined, before the merge, until the second automated review exists (#173).
+#   label records that the Decisor saw a risk, or did not answer, and nothing examines it before the merge until the
+#   second automated review exists (#173).
 # - Turns it on with --match-head-commit, and reads again the PRs that already have it on: a push by someone with write
 #   access does not turn auto-merge off in GitHub, so a PR the gate refuses, a held one included, has it turned off,
 #   whoever turned it on. One exception: when all that is missing is an Argos run that has not ended, or the label
@@ -95,12 +96,12 @@ jobs:
               decision="$(REPO="$OWNER/$repo" PR="$n" HEAD="$head" REQUIRE_RUN=true \
                 bash "$scripts/argos-merge-decision.sh" </dev/null)" || true
               decision="${decision:-wait the gate did not run}"
-              # The risk is recorded before anything can merge.
+              # The label goes on before anything can merge.
               if [ "${decision%% *}" = approve-with-risk ]; then
                 if gh api "repos/$OWNER/$repo/issues/$n/labels" -f 'labels[]=argos:second-review' >/dev/null 2>&1; then
                   decision="approve ${decision#* }"
                 else
-                  decision="unrecorded o label argos:second-review não entrou, e o risco não foi registrado"
+                  decision="unrecorded o label argos:second-review não entrou"
                   echo "::warning::$repo#$n: ${decision#* }"
                 fi
               fi

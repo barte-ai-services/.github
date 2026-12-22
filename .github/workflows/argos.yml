@@ -65,8 +65,8 @@ name: argos
 #     check that can be re-run, and auto-merge stays as it is (#100).
 # The Decisor asks the Clef for the risk and the probabilities. Its answer makes no PR wait for a person (#116): with
 # `auto_merge` the PR merges, and with any other decision it merges after the `merge` job adds `argos:second-review`. The
-# risk is then recorded, not examined, before the merge, until the second automated review exists (#173). A decision that
-# is missing or cannot be read keeps the bots from merging.
+# label records that the Decisor saw a risk, or did not answer, and nothing examines it before the merge until the second
+# automated review exists (#173). A decision that is missing or cannot be read keeps the bots from merging.
 # `argos:hold` is a person's label (#116): this workflow neither adds it nor takes it off on an approve, and no bot
 # merges a PR that carries it. One exception, from #108: the verdict puts it back when someone who is not an admin
 # took it off.
@@ -1363,13 +1363,13 @@ jobs:
           answer="$(bash "$RUNNER_TEMP/argos-merge-gate-bin/argos-merge-decision.sh")" || true
           echo "argos merge gate: ${answer:=wait the gate did not run}" | tee -a "$GITHUB_STEP_SUMMARY"
           export GH_TOKEN="$APP_TOKEN"
-          # The risk is recorded before anything can merge.
+          # The label goes on before anything can merge.
           if [ "${answer%% *}" = approve-with-risk ]; then
             if gh api "repos/$REPO/issues/$PR/labels" -f 'labels[]=argos:second-review' >/dev/null; then
-              echo "o Decisor viu um risco: o label argos:second-review o registra" >> "$GITHUB_STEP_SUMMARY"
+              echo "o Decisor não respondeu auto_merge: o label argos:second-review registra isso" >> "$GITHUB_STEP_SUMMARY"
               answer="approve ${answer#* }"
             else
-              echo "::error::o label argos:second-review não entrou, e o risco não foi registrado: o PR não entra agora"
+              echo "::error::o label argos:second-review não entrou: o PR não entra agora"
               answer="unrecorded"
             fi
           fi

@@ -41,21 +41,34 @@ if [ "$word" = stale ]; then
   bash "$here/only-base-merges.sh" "$GIT_DIR" "$approved" "$HEAD" "$base" 2>/dev/null || finish "wait $why"
 fi
 
-# The first parents, for as long as each commit is exactly what git makes of merging the base into its first parent.
+in_base() { git merge-base --is-ancestor "$1" "$base" 2>/dev/null; }
+
+# Down the branch's side of each merge, for as long as the commit is exactly what git makes of merging the base into it.
+# The base is the second parent, or the first when the branch was merged into the base's commit.
 unreadable="wait could not read the history of the head"
 carried=() commit="$HEAD"
 while :; do
   line="$(git rev-list --parents -n1 "$commit" 2>/dev/null)" || finish "$unreadable"
   read -r -a parents <<<"$line"
   [ "${#parents[@]}" -eq 3 ] || break
-  git merge-base --is-ancestor "${parents[2]}" "$base" 2>/dev/null
-  case $? in 0) ;; 1) break ;; *) finish "$unreadable" ;; esac
+  side="${parents[1]}"
+  in_base "${parents[2]}"
+  case $? in
+    0) ;;
+    1)
+      side="${parents[2]}"
+      in_base "${parents[1]}"
+      case $? in 0) ;; 1) break ;; *) finish "$unreadable" ;; esac
+      ;;
+    *) finish "$unreadable" ;;
+  esac
   # 1 is a conflict, which someone resolved by hand.
   merged="$(git merge-tree --write-tree "${parents[1]}" "${parents[2]}" 2>/dev/null)"
   case $? in 0) ;; 1) break ;; *) finish "$unreadable" ;; esac
   tree="$(git rev-parse "$commit^{tree}" 2>/dev/null)" || finish "$unreadable"
   [ "$merged" = "$tree" ] || break
-  commit="${parents[1]}"
+  [ "${#carried[@]}" -lt 100 ] || finish "wait the head carries over more than 100 commits"
+  commit="$side"
   carried+=("$commit")
 done
 
