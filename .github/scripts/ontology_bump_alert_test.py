@@ -29,6 +29,7 @@ REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 
 import argos_merge_gate  # noqa: E402  (after the path insert)
+import argos_verdict  # noqa: E402
 import ontology_bump_alert as ab  # noqa: E402  (after the path insert)
 import ontology_bump_forge as bf  # noqa: E402
 
@@ -455,9 +456,11 @@ def selects(case: Json) -> str:
     with (
         mock.patch.object(argos_merge_gate, "gh", return_value=pull),
         mock.patch.object(argos_merge_gate, "pages", return_value=comments),
-        mock.patch.object(argos_merge_gate, "trusted", return_value=True),
+        mock.patch.object(argos_merge_gate, "merge_base", return_value="b" * 40),
+        mock.patch.object(argos_verdict, "trusted", return_value=True),
+        mock.patch.object(argos_verdict, "events", return_value=[]),
     ):
-        return argos_merge_gate.gate(REPOSITORY, str(case["pr"]), [case["head"]], False)
+        return argos_merge_gate.gate(REPOSITORY, str(case["pr"]), argos_merge_gate.Head(case["head"]), False)
 
 
 class BumpPullRequestSelection(unittest.TestCase):

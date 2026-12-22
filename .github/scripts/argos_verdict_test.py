@@ -7,13 +7,15 @@ import re
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "argos.yml"
 
 import argos_verdict
-from argos_verdict import HoldEvent, PullRequest, Review, decide, patch_id, same_diff
+from argos_verdict import HoldEvent, Opinion, PullRequest, Review, decide, patch_id, same_diff
 
 HEAD = "e53da8a1286e27cb673b063ec1519b64c396daed"
 OTHER = "0000000000000000000000000000000000000000"
@@ -47,23 +49,28 @@ def unlabeled(at: str = "2026-11-02T22:00:00Z", admin: bool = True) -> HoldEvent
     return HoldEvent(action="unlabeled", at=at, by_admin=admin, by_reusable=False)
 
 
-def pr(
-    review: Review | None = APPROVED,
-    held: bool = False,
-    draft: bool = False,
-    hold_event: HoldEvent | None = None,
-    argos_result: str = "success",
-    same_diff: bool = False,
-) -> PullRequest:
-    return PullRequest(
-        draft=draft,
-        held=held,
-        head=HEAD,
-        review=review,
-        hold_event=hold_event,
-        argos_result=argos_result,
-        same_diff=same_diff,
+# Any: the fields of PullRequest, each with its own type; `replace` refuses a name that is not one. (#173)
+def pr(**changes: Any) -> PullRequest:
+    """A pull request whose head the CI Argos approved with auto_merge, but for what the test changes."""
+    return replace(
+        PullRequest(
+            draft=False,
+            held=False,
+            head=HEAD,
+            review=APPROVED,
+            hold_event=None,
+            argos_result="success",
+            same_diff=False,
+            opinions=(),
+            second_result="success",
+        ),
+        **changes,
     )
+
+
+def second(approved: bool, commit: str = HEAD, at: str = "2026-11-02T21:55:00Z") -> Opinion:
+    """What the second review said about a commit. (#173)"""
+    return Opinion(commit=commit, base="b" * 40, approved=approved, at=at)
 
 
 class Verdict(unittest.TestCase):
@@ -81,9 +88,146 @@ class Verdict(unittest.TestCase):
         self.assertFalse(decide(pr(review=None)).passed)
         self.assertFalse(decide(pr(review=review(body("approve", "auto_merge:", OTHER)))).passed)
 
-    def test_passes_when_the_decisor_holds_for_a_human(self) -> None:
-        """#108/AC-2 #456/AC-1: the Decisor only informs; an approve with 0 blockers releases."""
-        self.assertTrue(decide(pr(review=HELD_FOR_HUMAN)).passed)
+    def test_without_auto_merge_the_second_review_decides(self) -> None:
+        """#173/AC-2 #173/AC-3 #173/AC-4: also when the Decisor did not answer, or cannot be read."""
+        for decision in ("hold_for_human: risco=medium", "hold_for_human: sem decisor", "—", "", "later: x"):
+            with self.subTest(decision=decision):
+                first = review(body("approve", decision))
+                self.assertFalse(decide(pr(review=first)).passed)
+                self.assertFalse(decide(pr(review=first, second_result="skipped")).passed)
+                self.assertFalse(decide(pr(review=first, opinions=(second(True, OTHER),))).passed)
+                self.assertTrue(decide(pr(review=first, opinions=(second(True),))).passed)
+                refused = decide(pr(review=first, opinions=(second(True), second(False))))
+                self.assertFalse(refused.passed)
+                self.assertIn("asked for changes", refused.reason)
+
+    def test_with_auto_merge_the_second_review_is_not_needed(self) -> None:
+        """#173/AC-1"""
+        self.assertTrue(decide(pr(second_result="skipped")).passed)
+
+    def test_a_request_for_changes_about_the_head_refuses_with_auto_merge(self) -> None:
+        """#173/AC-4: the newest opinion about the head's commits counts, whatever the Decisor said."""
+        verdict = decide(pr(opinions=(second(True), second(False))))
+        self.assertFalse(verdict.passed)
+        self.assertIn("asked for changes", verdict.reason)
+        carried = review(body("approve", "auto_merge: risco=low", OTHER))
+        verdict = decide(pr(review=carried, same_diff=True, opinions=(second(False, OTHER),)))
+        self.assertFalse(verdict.passed)
+        self.assertIn("asked for changes", verdict.reason)
+
+    def test_with_auto_merge_an_opinion_about_another_commit_changes_nothing(self) -> None:
+        """#173/AC-1"""
+        self.assertTrue(decide(pr(opinions=(second(False, OTHER),), second_result="skipped")).passed)
+        self.assertTrue(decide(pr(opinions=(second(False), second(True)), second_result="skipped")).passed)
+
+    def test_a_second_review_that_did_not_conclude_refuses_despite_an_earlier_lift(self) -> None:
+        """#173/AC-5: the failed job is the reason, before the label history is read."""
+        for result in ("failure", "cancelled", ""):
+            with self.subTest(result=result):
+                verdict = decide(pr(review=HELD_FOR_HUMAN, hold_event=unlabeled(), second_result=result))
+                self.assertFalse(verdict.passed)
+                self.assertIn("run the failed jobs again", verdict.reason)
+
+    def test_an_admin_lift_passes_on_the_run_of_the_label_event(self) -> None:
+        """#173/AC-5 #173/AC-6: that run skips both review jobs."""
+        self.assertTrue(decide(self.lifted(second(False))).passed)
+
+    def test_an_admin_lift_waits_for_the_second_review_that_is_due(self) -> None:
+        """#173/AC-5: the lift counts once the second review spoke about this diff, or when none is due."""
+        old_base = replace(second(False), current=False)
+        due: list[tuple[Opinion, ...]] = [(), (second(False, OTHER),), (old_base,)]
+        for opinions in due:
+            with self.subTest(opinions=opinions):
+                verdict = decide(self.lifted(*opinions))
+                self.assertFalse(verdict.passed)
+                self.assertIn("second review", verdict.reason)
+        refused = tuple(second(False, c * 40) for c in "123")
+        for opinions, changes in (((), {"other_base": True}), ((), {"altered_at": "2026-11-02T21:59:00Z"}), (refused, {})):
+            with self.subTest(opinions=opinions, changes=changes):
+                self.assertTrue(decide(replace(self.lifted(*opinions), **changes)).passed)
+
+    def lifted(self, *opinions: Opinion) -> PullRequest:
+        """An admin lifted the hold at 22:00, and the label event skipped both review jobs."""
+        return pr(review=HELD_FOR_HUMAN, hold_event=unlabeled(), argos_result="skipped", second_result="skipped", opinions=opinions)
+
+    def test_a_second_review_that_did_not_conclude_refuses(self) -> None:
+        """#173/AC-5: an opinion left before does not cover for the job that failed now."""
+        for result in ("failure", "cancelled", ""):
+            with self.subTest(result=result):
+                verdict = decide(pr(review=HELD_FOR_HUMAN, opinions=(second(True),), second_result=result))
+                self.assertFalse(verdict.passed)
+                self.assertIn("run the failed jobs again", verdict.reason)
+
+    def test_the_second_review_never_turns_a_refusal_into_a_pass(self) -> None:
+        """#173/AC-3"""
+        approve = (second(True),)
+        self.assertFalse(decide(pr(review=HELD, opinions=approve)).passed)
+        self.assertFalse(decide(pr(review=None, opinions=approve)).passed)
+        self.assertFalse(decide(pr(review=HELD_FOR_HUMAN, opinions=approve, held=True)).passed)
+
+    def test_after_three_refused_commits_a_person_decides(self) -> None:
+        """#173/AC-6: commits count once, and an admin who lifts the hold after the last opinion releases it."""
+        refused = tuple(second(False, digit * 40) for digit in "123")
+        self.assertIn("a person decides", decide(pr(review=HELD_FOR_HUMAN, opinions=refused)).reason)
+        repeated = (*refused[:2], *refused[:2])
+        self.assertNotIn("a person decides", decide(pr(review=HELD_FOR_HUMAN, opinions=repeated)).reason)
+        self.assertTrue(decide(pr(review=HELD_FOR_HUMAN, opinions=refused, hold_event=unlabeled())).passed)
+        early = unlabeled(at="2026-11-02T21:50:00Z")
+        self.assertFalse(decide(pr(review=HELD_FOR_HUMAN, opinions=refused, hold_event=early)).passed)
+
+    def test_the_round_limit_is_read_before_auto_merge(self) -> None:
+        """#173/AC-6: after three refused commits, a fourth waits for a person whatever the Decisor said."""
+        refused = tuple(second(False, digit * 40) for digit in "123")
+        for opinions in (refused, (*refused, second(True))):
+            with self.subTest(opinions=len(opinions)):
+                verdict = decide(pr(opinions=opinions, second_result="skipped"))
+                self.assertFalse(verdict.passed)
+                self.assertIn("a person decides", verdict.reason)
+                self.assertTrue(decide(pr(opinions=opinions, hold_event=unlabeled(), second_result="skipped")).passed)
+
+    def test_a_comment_edited_or_deleted_waits_for_an_admin(self) -> None:
+        """#173/AC-4: whatever the comments left say, until an admin lifts the hold after it."""
+        altered = "2026-11-02T21:58:00Z"
+        for given in (APPROVED, HELD, None):
+            verdict = decide(pr(review=given, opinions=(second(True),), altered_at=altered))
+            self.assertFalse(verdict.passed)
+            self.assertIn("edited or deleted", verdict.reason)
+        lifted = pr(opinions=(second(True),), altered_at=altered, hold_event=unlabeled())
+        self.assertTrue(decide(lifted).passed)
+        self.assertFalse(decide(pr(altered_at=altered, hold_event=unlabeled("2026-11-02T21:57:00Z"))).passed)
+
+    def test_an_approve_of_another_base_does_not_pass(self) -> None:
+        """#173/AC-3: with auto_merge, and with an approve of the second review."""
+        for first, opinions in ((APPROVED, ()), (HELD_FOR_HUMAN, (second(True),))):
+            verdict = decide(pr(review=first, opinions=opinions, other_base=True))
+            self.assertFalse(verdict.passed)
+            self.assertIn("another base", verdict.reason)
+
+    def test_an_admin_lift_does_not_outlive_a_change_of_the_base(self) -> None:
+        """#173/AC-3"""
+        for rebased_at, passed in (("2026-11-02T21:59:00Z", True), ("2026-11-02T22:01:00Z", False)):
+            with self.subTest(rebased_at=rebased_at):
+                given = pr(other_base=True, rebased_at=rebased_at, hold_event=unlabeled())
+                self.assertEqual(decide(given).passed, passed)
+
+    def test_the_review_is_about_the_base_its_footer_names(self) -> None:
+        """#173/AC-3: a footer without a base is about the base at that time, until the base changes."""
+        named = review(APPROVED.body.replace(" · modo comment</sub>", f" · modo comment · base {'b' * 40}</sub>"))
+        self.assertEqual(argos_verdict.read(named), (HEAD, "b" * 40))
+        self.assertEqual(argos_verdict.read(APPROVED), (HEAD, None))
+        later, earlier = "2026-11-02T22:00:00Z", "2026-11-02T21:00:00Z"
+        for given, base, rebased_at, other in (
+            (named, "b" * 40, later, False), (named, "c" * 40, "", True), (APPROVED, "c" * 40, "", False),
+            (APPROVED, "c" * 40, earlier, False), (APPROVED, "c" * 40, later, True),
+        ):
+            with self.subTest(base=base, rebased_at=rebased_at, other=other):
+                self.assertEqual(argos_verdict.read_another_base(given, base, rebased_at), other)
+
+    def test_a_second_opinion_approves_only_the_base_it_read(self) -> None:
+        """#173/AC-3 #173/AC-4: a request for changes counts on any base."""
+        opinions = (second(True), second(False, OTHER))
+        self.assertEqual([o.commit for o in argos_verdict.counted(opinions, {HEAD: "b" * 40})], [HEAD, OTHER])
+        self.assertEqual([o.commit for o in argos_verdict.counted(opinions, {HEAD: "c" * 40})], [OTHER])
 
     def test_fails_with_a_blocker_or_no_approve(self) -> None:
         """#108/AC-2 #456/AC-2"""
@@ -180,6 +324,13 @@ class BaseMerge(unittest.TestCase):
         verdict = decide(pr(review=approved, same_diff=True))
         self.assertTrue(verdict.passed)
         self.assertIn("only merges the base", verdict.reason)
+
+    def test_the_second_opinion_holds_under_the_merge_too(self) -> None:
+        """#173/AC-3 #173/AC-4"""
+        first = review(body("approve", "hold_for_human: risco=medium", OTHER))
+        for approved in (True, False):
+            opinions = (second(approved, OTHER),)
+            self.assertEqual(decide(pr(review=first, same_diff=True, opinions=opinions)).passed, approved)
 
     def test_the_same_diff_carries_only_what_the_review_said(self) -> None:
         """#108/AC-2 #235/AC-2: no approve, a hold or a forged comment still fail."""
@@ -318,7 +469,7 @@ class ReasonFile(unittest.TestCase):
     """#108/AC-1: the script hands its reason to the step that publishes the check run."""
 
     def run_main(self, loaded: PullRequest, reason_file: str | None) -> int:
-        env = {"REPO": "o/r", "PR": "7", "BASE": OTHER, "HEAD": HEAD, "ARGOS_RESULT": "success"}
+        env = {"REPO": "o/r", "PR": "7", "BASE": OTHER, "HEAD": HEAD, "ARGOS_RESULT": "success", "SECOND_RESULT": "skipped"}
         if reason_file is not None:
             env["VERDICT_REASON_FILE"] = reason_file
         with mock.patch.dict(os.environ, env, clear=True):
@@ -363,7 +514,7 @@ class Workflow(unittest.TestCase):
 
     def test_the_reusable_has_the_verdict_job_after_the_review(self) -> None:
         """#108/AC-1"""
-        self.assertIn("needs: review", self.verdict)
+        self.assertIn("needs: [review, second]", self.verdict)
         self.assertIn("if: ${{ always() }}", self.verdict)
         self.assertIn("timeout-minutes: 5", self.verdict)
         self.assertRegex(self.verdict, r"checks: write")

@@ -57,16 +57,17 @@ name: argos
 #   - approve with 0 blockers and warnings: the Erodos does one autofix round of the mechanical warnings (kind como),
 #     in a commit the app pushes to the PR's branch. That commit starts the CI and a new review, which decides;
 #   - approve with 0 blockers, without warnings or after the round: each warning left becomes a follow-up issue in the
-#     PR's repository, linked to it, and `argos/verdict` is green. The `merge` job then turns auto-merge on, if
-#     argos_merge_gate.py allows it;
+#     PR's repository, linked to it, and `argos/verdict` is green once the second review, when it is due, approved too.
+#     The `merge` job then turns auto-merge on, if argos_merge_gate.py allows it;
 #   - any other published opinion (a blocker, request_changes, comment): `argos/verdict` is red, and auto-merge is
 #     turned off if it was on;
 #   - no published opinion (the Argos failed or did not run, or the comment did not go out): the job fails, in a red
 #     check that can be re-run, and auto-merge stays as it is (#100).
-# The Decisor asks the Clef for the risk and the probabilities. Its answer makes no PR wait for a person (#116): with
-# `auto_merge` the PR merges, and with any other decision it merges after the `merge` job adds `argos:second-review`. The
-# label records that the Decisor saw a risk, or did not answer, and nothing examines it before the merge until the second
-# automated review exists (#173). A decision that is missing or cannot be read keeps the bots from merging.
+# The Decisor asks the Clef for the risk and the probabilities. Its answer makes no PR wait for a person (#116). With
+# `auto_merge` the PR merges. With any other answer, or none that can be read, the `second` job (#173) reviews the same
+# head again, focused on the risk: its approve lets the PR merge, its request for changes makes `argos/verdict` red with
+# the findings on the PR, and a failure or a timeout refuses until the failed jobs run again. After three commits
+# refused by the second review, it stops, and its last comment asks for a person, once.
 # `argos:hold` is a person's label (#116): this workflow neither adds it nor takes it off on an approve, and no bot
 # merges a PR that carries it. One exception, from #108: the verdict puts it back when someone who is not an admin
 # took it off.
@@ -218,9 +219,10 @@ name: argos
 
 # #108: the argos/verdict check. The reusable's `verdict` job turns the Argos's opinion into the check run
 # `argos/verdict`, with the rule the Backstage had in its own caller: green only with the Argos's approve of the
-# current head with 0 blockers (or of a commit the head only merges the base into), and no `argos:hold`, or when an
-# admin lifted the hold after the Argos last spoke (no bot adds the hold since #116: to overrule the Argos, an admin
-# adds the label and takes it off). A caller that calls this workflow gets the check without
+# current head with 0 blockers (or of a commit the head only merges the base into), the second review's approve too when
+# the Decisor did not answer `auto_merge` (#173), and no `argos:hold`, or when an
+# admin lifted the hold after the Argos last spoke and no second review is due (no bot adds the hold since #116: to
+# overrule the Argos, an admin adds the label and takes it off). A caller that calls this workflow gets the check without
 # copying a script. What the caller has to do:
 #   - give `checks: write` besides the `contents: read` and `pull-requests: write` it gives today (the `verdict`
 #     job creates the check run, and a reusable job that asks for more than the caller gives fails);
@@ -249,7 +251,7 @@ on:
         type: string
         default: ""
       auto-merge:
-        description: "Liga o auto-merge do PR quando o Argos aprova com 0 bloqueantes e ninguém segura o PR. Se o Decisor não responde auto_merge, põe antes o label argos:second-review."
+        description: "Liga o auto-merge do PR quando o Argos aprova com 0 bloqueantes e ninguém segura o PR. Se o Decisor não responde auto_merge, só depois que a segunda revisão automática também aprova."
         type: boolean
         default: true
       fix:
@@ -297,7 +299,8 @@ on:
 # #112: cada job declara as próprias permissions, e nenhum herda as do caller. O token do job `review` vai ao
 # contêiner do Argos e do Erodos como GH_TOKEN; com `checks: write` herdado ele poderia criar um check run
 # `argos/verdict` verde. Por isso `review` pede só o conjunto que o cabeçalho e o template documentam, sem
-# `checks: write`, e só o job `verdict` o tem. Um reusable que pede mais do que o caller dá falha, então o caller
+# `checks: write`, e só o job `verdict` o tem. O job `second` (#173) pede só leitura, de dentro do mesmo
+# conjunto. Um reusable que pede mais do que o caller dá falha, então o caller
 # tem de dar ao menos esse conjunto: contents: read, pull-requests: write, issues: write (os follow-ups),
 # actions: read, checks: read e statuses: read, mais checks: write para o `verdict`, como o template.
 
@@ -318,12 +321,13 @@ jobs:
     # Vazio, o input vira null e o job não declara environment. A doc não diz o que um environment vazio faz; (#50)
     # null é o valor de uma expressão que deixa o campo sem valor. (#50)
     environment: ${{ inputs.environment || null }}
-    # What the merge job's condition reads (#116).
+    # What the conditions of the second-review and merge jobs read (#116, #173).
     outputs:
       inherited: ${{ steps.inherit.outputs.inherited }}
       verdict: ${{ steps.argos.outputs.verdict }}
       blocking: ${{ steps.argos.outputs.blocking }}
       fixed: ${{ steps.argos.outputs.fixed }}
+      decision: ${{ steps.argos.outputs.decision }}
     # #112: only what the steps below use, and never `checks: write`: this token reaches the Argos and Erodos
     # container as GH_TOKEN, and with it the model could publish a green `argos/verdict`. The Erodos's push uses
     # the app's token, which does not depend on these.
@@ -426,6 +430,8 @@ jobs:
                   else [.[] as $n | $n.userContentEdits.nodes[] | .editor.login != $n.author.login] | any end')"
           fi
           reviewed="$(grep -oE '^<sub>commit [0-9a-f]{40} · ' <<<"$comment" | tail -n1 | cut -d' ' -f2 || true)"
+          # The merge base the opinion read (#173). A version from before that names none.
+          read_base="$(grep -oE '^<sub>commit [0-9a-f]{40} · .*' <<<"$comment" | tail -n1 | grep -oE ' base [0-9a-f]{40}</sub>' | cut -c7-46 || true)"
           header="$(grep -m1 -E '^\*\*Verdict:\*\*' <<<"$comment" || true)"
           verdict="$(sed -nE 's/^\*\*Verdict:\*\* *`([a-z_]+)`.*/\1/p' <<<"$header")"
           decision="$(sed -nE 's/.*\*\*Decisor:\*\* *`([^`]+)`.*/\1/p' <<<"$header")"
@@ -458,7 +464,8 @@ jobs:
           inherited=false
           if [ "$edited_by_others" = false ] && [ -n "$reviewed" ] && [ "$reviewed" != "$HEAD" ] \
             && [ "$verdict" = approve ] && [ -n "$decision" ] && [ "$blocking" = "0" ] \
-            && git cat-file -e "$reviewed^{commit}" 2>/dev/null && merges_only; then
+            && git cat-file -e "$reviewed^{commit}" 2>/dev/null \
+            && { [ -z "$read_base" ] || [ "$read_base" = "$(git merge-base "$BASE" "$reviewed")" ]; } && merges_only; then
             before="$(patch "$reviewed")"
             if [ -n "$before" ] && [ "$before" = "$(patch "$HEAD")" ]; then
               inherited=true
@@ -1115,7 +1122,9 @@ jobs:
           if [ -n "$FOLLOWUPS" ] && [ -s "$FOLLOWUPS" ]; then
             { echo; cat "$FOLLOWUPS"; } >> "$body"
           fi
-          printf '\n<sub>commit %s · modo %s</sub>\n' "$HEAD" "$MODE" >> "$body"
+          # argos_verdict.py and argos_merge_gate.py compare this base with the merge base the head has later. (#173)
+          diff_base="$(git merge-base "$BASE" "$HEAD")"
+          printf '\n<sub>commit %s · modo %s · base %s</sub>\n' "$HEAD" "$MODE" "$diff_base" >> "$body"
           id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
             --jq '[.[] | select(.user.login == env.AUTHOR and (.body | startswith("<!-- ahrena-review -->")))] | last | .id // empty')
           if [ -n "$id" ]; then
@@ -1174,7 +1183,7 @@ jobs:
             echo "### Argos"
             echo "verdict \`$VERDICT\` · $BLOCKING blocking · modo \`$MODE\`"
             echo
-            echo "Decisor (fora \`auto_merge\`, o merge leva o label \`argos:second-review\`): \`$DECISION\`"
+            echo "Decisor (fora \`auto_merge\`, uma segunda revisão automática decide): \`$DECISION\`"
             if [ "$INHERITED" = true ]; then
               echo
               echo "Parecer herdado de \`$REVIEWED\`: o head só mescla a base, e o diff do PR contra ela é o mesmo."
@@ -1189,14 +1198,113 @@ jobs:
           echo "::error::o Argos achou $BLOCKING problema(s) blocking; o parecer está no PR"
           exit 1
 
+  # The second review (#173): the Argos approved, and its Decisor did not answer `auto_merge` or could not be read.
+  # The same runtime reads the pull request again, from nothing, with the area of the risk and without the first
+  # conclusion. Its opinion is a comment of the Argos app bound to the commit, and `verdict` waits for this job. It
+  # adds up to 20 minutes, and only to these pull requests. A failure, a timeout or an answer that is not an opinion
+  # fails the job, which refuses the merge; running the failed jobs again recovers.
+  second:
+    # argos_merge_gate.py knows the job by this name.
+    name: second-review
+    needs: review
+    # The steps read the comment again: this only keeps the job from starting when it is known not to be due.
+    if: >-
+      needs.review.result == 'success'
+      && needs.review.outputs.verdict == 'approve'
+      && needs.review.outputs.blocking == '0'
+      && needs.review.outputs.fixed != 'true'
+      && !startsWith(needs.review.outputs.decision, 'auto_merge:')
+    environment: ${{ inputs.environment || null }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # A new push supersedes the second review of the previous head.
+    concurrency:
+      group: argos-second-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    # No more than every caller gives. The comment uses the app's token, and the model gets none.
+    permissions:
+      # The checkout, and the scripts read from this reusable's commit.
+      contents: read
+      # The pull request's comments and their edits.
+      pull-requests: read
+    env:
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      BASE: ${{ github.event.pull_request.base.sha }}
+      HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: pr
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # The scripts come from the commit of this reusable, never from the PR (same as the verdict's).
+      - name: The second review, from the commit of this reusable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::o commit deste reusable não veio como SHA de 40 hex (job.workflow_sha)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/argos-second-bin"
+          for script in argos_second_review.py argos_verdict.py; do
+            gh api "repos/barte-ai-services/.github/contents/.github/scripts/$script?ref=$WORKFLOW_SHA" \
+              -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/argos-second-bin/$script"
+          done
+      - name: Decides whether the second review runs, and on which risk
+        id: plan
+        working-directory: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INHERITED: ${{ needs.review.outputs.inherited }}
+        run: python3 -I "$RUNNER_TEMP/argos-second-bin/argos_second_review.py" plan
+      # No token of GitHub here: the model reads the diff, the head without its Claude Code configuration, and the risk.
+      - name: The second review reads the pull request
+        if: steps.plan.outputs.run == 'true'
+        working-directory: pr
+        env:
+          # The same image as the review job's.
+          ARGOS_IMAGE: ghcr.io/ahrenatechnology/ahrena-agents@sha256:6b6a1ae9a6fa50a1f845314df324acba9ff4af5bce839314ecf560c6690bdfaf
+          ARGOS_MODEL: ${{ inputs.model }}
+          CLAUDE_KEY: ${{ secrets.claude-token }}
+          AREAS: ${{ steps.plan.outputs.areas }}
+        run: python3 -I "$RUNNER_TEMP/argos-second-bin/argos_second_review.py" review
+      # Without the app the opinion would be another account's, which nothing reads: this step then fails the job.
+      - name: The Argos app's token, for the second opinion
+        id: app
+        if: steps.plan.outputs.run == 'true'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ vars.ARGOS_APP_ID }}
+          private-key: ${{ inputs.environment != '' && secrets.ARGOS_APP_PRIVATE_KEY || inputs.environment == '' && secrets.argos-app-private-key || '' }}
+          permission-pull-requests: write
+      - name: Publishes the second opinion
+        if: steps.plan.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          MERGE_BASE: ${{ steps.plan.outputs.base }}
+          AREAS: ${{ steps.plan.outputs.areas }}
+        run: python3 -I "$RUNNER_TEMP/argos-second-bin/argos_second_review.py" publish
+
   # The required check (#108). Never skipped: a skipped job counts as passing for the ruleset, so a draft, a skipped
   # review or a failed one all report a failing check. The job runs on labeled and unlabeled too, where the review
-  # is skipped (its result `skipped` is not a failure), to read the hold again.
+  # is skipped (its result `skipped` is not a failure), to read the hold again. It waits for the second review
+  # (#173), so nothing is published before both ended, and a second review that failed or was cancelled refuses. A
+  # label event does not wait for the reviews of another run, so an admin's lift passes only once no second review is due.
   verdict:
-    needs: review
+    needs: [review, second]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # One at a time per head: each reads what was said when it starts, so the last one published is about the final
+    # state (#173).
+    concurrency:
+      group: argos-verdict-${{ github.repository }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       # Reads the comments and the timeline, and puts argos:hold back.
@@ -1249,6 +1357,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
           ARGOS_RESULT: ${{ contains(fromJSON('["failure", "cancelled"]'), inputs.pipeline-result) && inputs.pipeline-result || needs.review.result }}
+          SECOND_RESULT: ${{ needs.second.result }}
           VERDICT_REASON_FILE: ${{ runner.temp }}/argos-verdict-reason.txt
         run: python3 -I "$RUNNER_TEMP/argos-verdict-bin/argos_verdict.py"
       # The check the ruleset requires, named exactly argos/verdict (a reusable job would show up as
@@ -1284,11 +1393,15 @@ jobs:
   # The merge (#116). A job of its own, after `verdict`: the review job used to turn auto-merge on before
   # `argos/verdict` was published, on the CI's own approve. A failed or skipped verdict skips it, and so does an
   # inherited opinion, which leaves auto-merge as it is. The gate reads the live pull request again: the head, the
-  # base, argos:hold, the Decisor and the review sessions.
+  # base, argos:hold, the Decisor, the second review and the review sessions. `!cancelled()` replaces the implicit
+  # success(), which would also skip this job whenever the second review is skipped (#173): the results are asked for
+  # by name.
   merge:
     needs: [review, verdict]
     if: >-
-      inputs.auto-merge
+      !cancelled()
+      && inputs.auto-merge
+      && needs.review.result == 'success'
       && needs.verdict.result == 'success'
       && needs.review.outputs.inherited != 'true'
       && needs.review.outputs.verdict == 'approve'
@@ -1363,16 +1476,6 @@ jobs:
           answer="$(bash "$RUNNER_TEMP/argos-merge-gate-bin/argos-merge-decision.sh")" || true
           echo "argos merge gate: ${answer:=wait the gate did not run}" | tee -a "$GITHUB_STEP_SUMMARY"
           export GH_TOKEN="$APP_TOKEN"
-          # The label goes on before anything can merge.
-          if [ "${answer%% *}" = approve-with-risk ]; then
-            if gh api "repos/$REPO/issues/$PR/labels" -f 'labels[]=argos:second-review' >/dev/null; then
-              echo "o Decisor não respondeu auto_merge: o label argos:second-review registra isso" >> "$GITHUB_STEP_SUMMARY"
-              answer="approve ${answer#* }"
-            else
-              echo "::error::o label argos:second-review não entrou: o PR não entra agora"
-              answer="unrecorded"
-            fi
-          fi
           if [ "${answer%% *}" = approve ]; then
             if gh pr merge "$PR" -R "$REPO" --squash --auto --match-head-commit "$HEAD" 2> "$RUNNER_TEMP/merge.err"; then
               echo "auto-merge ligado: o PR entra quando os checks obrigatórios passarem" >> "$GITHUB_STEP_SUMMARY"
@@ -1389,7 +1492,7 @@ jobs:
           fi
           if [ -z "$enabler" ]; then
             :
-          elif [[ "${answer%% *}" = running || "$answer" = unrecorded ]] && [ "$enabler" = User ]; then
+          elif [ "${answer%% *}" = running ] && [ "$enabler" = User ]; then
             echo "auto-merge ligado por uma pessoa: fica ligado" >> "$GITHUB_STEP_SUMMARY"
           elif gh pr merge "$PR" -R "$REPO" --disable-auto >/dev/null; then
             echo "auto-merge desligado" >> "$GITHUB_STEP_SUMMARY"
@@ -1397,4 +1500,3 @@ jobs:
             echo "::error::o auto-merge está ligado sem liberação e não desligou"
             exit 1
           fi
-          [ "$answer" != unrecorded ]
