@@ -32,5 +32,6 @@ log.write_text(json.dumps({
 
 state = json.loads(os.environ["FAKE_DOCKER_STATE"])
 time.sleep(state.get("hang", 0))
+sys.stderr.write(state.get("err", ""))
 sys.stdout.write(state["out"])
 sys.exit(state.get("code", 0))

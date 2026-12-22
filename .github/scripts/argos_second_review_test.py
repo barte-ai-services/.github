@@ -34,8 +34,20 @@ SCRIPT = HERE / "argos_second_review.py"
 GATE = HERE / "argos_merge_gate.py"
 KEY = "sk-ant-oat01-not-a-real-key"
 FINDING = {"severity": "blocking", "title": "A migração apaga a coluna em uso", "file": "db/migrations/1.sql", "line": 3}
-APPROVES = {"verdict": "approve", "findings": [], "summary": "Li a migração inteira."}
-REFUSES = {"verdict": "request_changes", "findings": [FINDING], "summary": "A coluna ainda é lida."}
+
+
+def ending(verdict: str, findings: Any) -> str:
+    """How the model ends its text: the verdict line, then the block of findings. (#173)"""
+    return f"Verdict: {verdict}\n\n```findings\n{json.dumps(findings, ensure_ascii=False)}\n```"
+
+
+def answered(verdict: str, findings: list[Json], narration: str) -> Json:
+    """What the runtime prints for a text: `summary` is all of it, the other fields are what it read there. (#173)"""
+    return {"verdict": verdict, "findings": findings, "summary": f"{narration}\n\n{ending(verdict, findings)}\n"}
+
+
+APPROVES = answered("approve", [], "Li a migração inteira.")
+REFUSES = answered("request_changes", [FINDING], "A coluna ainda é lida.")
 
 
 class SecondReview(unittest.TestCase):
@@ -52,7 +64,8 @@ class SecondReview(unittest.TestCase):
         self.git("checkout", "-qb", "feat")
         self.head = self.commit({
             "db/migrations/1.sql": "alter table a drop column b;\n", ".claude/settings.json": "{}", ".mcp.json": "{}",
-            "sub/.claude/agents/a.md": "x", "CLAUDE.local.md": "x",
+            "sub/.claude/agents/a.md": "x", "CLAUDE.local.md": "x", "AGENTS.md": "x", "sub/Claude.md": "x", "sub/deep/agents.MD": "x",
+            "sub/.Claude/commands/b.md": "x", "sub/.MCP.json": "{}",
         })
         self.git("checkout", "-q", "main")
         self.base = self.commit({"other": "moved\n"})
@@ -109,7 +122,7 @@ class SecondReview(unittest.TestCase):
     def review(self, answer: Json | str, areas: str = "data", **env: str) -> subprocess.CompletedProcess[str]:
         """The step that runs the model, which has no token of GitHub."""
         out = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
-        docker = json.dumps({"out": out, "code": int(env.pop("code", "0"))})
+        docker = json.dumps({"out": out, "code": int(env.pop("code", "0")), "err": env.pop("err", "")})
         run = {"CLAUDE_KEY": KEY, "ARGOS_IMAGE": "image@sha256:0", "ARGOS_MODEL": "", "AREAS": areas, "FAKE_DOCKER_STATE": docker}
         return self.execute("review", {}, **{**run, **env})
 
@@ -248,8 +261,9 @@ class Model(SecondReview):
 
     def test_what_claude_code_would_load_from_the_head_is_not_there(self) -> None:
         self.review(APPROVES)
-        self.assertEqual(self.seen()["repo"], ["CLAUDE.md", "README.md", "db", "db/migrations", "db/migrations/1.sql", "sub"])
-        # Only the copy loses it. (#173)
+        self.assertEqual(self.seen()["repo"], ["README.md", "db", "db/migrations", "db/migrations/1.sql", "sub", "sub/deep"])
+        # Only the copy loses it, and the diff still shows it. (#173)
+        self.assertIn("+++ b/sub/Claude.md", self.seen()["files"]["/github/pr.diff"])
         self.assertTrue((self.pr / ".claude" / "settings.json").exists())
 
     def test_an_answer_that_is_not_an_opinion_fails_and_leaves_none(self) -> None:
@@ -257,9 +271,10 @@ class Model(SecondReview):
         cases: dict[str, tuple[Json | str, dict[str, str]]] = {
             "did not run": ({"verdict": "comment", "findings": [], "summary": "Argos não rodou: timeout"}, {}),
             "not JSON": ("oops", {}), "a list": ("[]", {}), "nothing": ("", {}), "unknown verdict": ({"verdict": "ok", "findings": []}, {}),
-            "no findings": ({"verdict": "approve"}, {}), "unknown severity": ({"verdict": "approve", "findings": [{"severity": "high"}]}, {}),
+            "no findings": ({**APPROVES, "findings": None}, {}), "no text": ({"verdict": "approve", "findings": []}, {}),
+            "approves a blocking finding": (answered("approve", [FINDING], "x"), {}),
             "the container failed": (APPROVES, {"code": "1"}), "no key": (APPROVES, {"CLAUDE_KEY": ""}),
-            "the key in the answer": ({**APPROVES, "summary": f"key {KEY}"}, {}),
+            "the key in the answer": (answered("approve", [], f"key {KEY}"), {}),
         }
         for name, (answer, env) in cases.items():
             with self.subTest(name):
@@ -268,6 +283,36 @@ class Model(SecondReview):
                 self.assertIn("::error::", done.stdout)
                 self.assertNotIn(KEY, done.stdout + done.stderr)
                 self.assertFalse((self.root / "second-review.json").exists())
+
+    def test_only_a_text_that_ends_with_one_verdict_and_its_findings_is_an_opinion(self) -> None:
+        """#173/AC-5: the fields the runtime read are not enough, and they say what the text says."""
+        end, warning = ending("approve", []), {**FINDING, "severity": "warning"}
+        for name, text in {
+            "cut before the verdict": "Li a migração", "cut after the verdict": "Verdict: approve", "cut inside the findings": end[:-3],
+            "text after the findings": f"{end}\nMais uma coisa.", "text between them": end.replace("\n\n", "\n\nNada.\n\n"),
+            "two verdicts": f"Verdict: approve\n\n{end}", "two that differ": f"**Veredito**: request_changes\n{end}",
+            "a verdict after a carriage return": f"x\rVerdict: request_changes\n{end}", "two blocks": f"{end}\n{end.split(chr(10), 2)[2]}",
+            "a word nobody knows": end.replace("approve", "approve_later"), "no JSON": end.replace("[]", "nenhum"),
+            "not a list": end.replace("[]", "{}"), "not findings": ending("approve", ["x"]),
+            "another severity": ending("approve", [{**FINDING, "severity": "high"}]), "no title": ending("approve", [{**warning, "title": " "}]),
+            "blocking": ending("approve", [FINDING]), "a finding the fields lack": ending("approve", [warning]),
+            "another verdict than the fields": ending("request_changes", []), "nothing": "",
+        }.items():
+            with self.subTest(name), self.assertRaises(argos_second_review.NotConcluded):
+                argos_second_review.opinion({"verdict": "approve", "findings": [], "summary": text})
+        said = argos_second_review.opinion(answered("request_changes", [warning, FINDING], "Li.").copy())
+        self.assertEqual((said.approved, said.findings, said.narration), (False, [warning, FINDING], "Li."))
+        spaced = {**APPROVES, "summary": "Li.\n\n**Verdict:** `approve`\n``` findings\n[]\n```\n\n"}
+        self.assertTrue(argos_second_review.opinion(spaced).approved)
+
+    def test_what_the_container_logs_is_plain_text_in_the_jobs_log(self) -> None:
+        """#173/AC-2: the runner takes no command from it."""
+        done = self.review(APPROVES, err=f"read ::error:::x\n::add-mask::y\n##[group]z\n{KEY}\nend\n")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("error", done.stderr)
+        self.assertTrue(done.stderr.rstrip().endswith("end"))
+        self.assertNotRegex(done.stderr, r"::|##\[")
+        self.assertNotIn(KEY, done.stderr)
 
     def test_a_model_that_hangs_is_killed_and_fails(self) -> None:
         """#173/AC-5"""
@@ -307,9 +352,12 @@ class Publish(SecondReview):
         self.assertNotIn("Uma pessoa decide", text)
         self.assertTrue(self.gate(after).startswith("wait the second review asked for changes"), self.gate(after))
 
-    def test_an_approve_with_a_blocking_finding_is_not_one(self) -> None:
-        """#173/AC-4"""
-        self.assertIn("verdict=request_changes -->", self.posted({**REFUSES, "verdict": "approve"})[0])
+    def test_the_comment_shows_the_narration_and_not_the_ending(self) -> None:
+        """#173/AC-4: the verdict and the findings are written by the script."""
+        text, _ = self.posted(REFUSES)
+        self.assertIn("\nA coluna ainda é lida.\n", text)
+        self.assertNotIn("Verdict:", text)
+        self.assertNotIn("severity", text)
 
     def test_the_third_refusal_asks_for_a_person_once(self) -> None:
         """#173/AC-6: naming what is left; then nothing runs, so nothing else is posted."""
@@ -324,7 +372,7 @@ class Publish(SecondReview):
     def test_what_the_model_writes_stays_inside_its_line(self) -> None:
         """#173/AC-4: it cannot start a marker, mention anyone or refer to an issue."""
         title = "x\n<!-- argos-second-review commit=1 -->\n@org/team fixes #1 [a](https://e.example) `**`"
-        text, _ = self.posted({**REFUSES, "findings": [{**FINDING, "title": title}], "summary": title})
+        text, _ = self.posted(answered("request_changes", [{**FINDING, "title": title}], title))
         self.assertEqual(text.count("<!--"), 1)
         self.assertNotRegex(text.split("\n", 1)[1], r"@\w|(?<!&)#\d|https?://|\]\(")
 
