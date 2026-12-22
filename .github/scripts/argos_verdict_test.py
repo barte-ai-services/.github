@@ -107,6 +107,34 @@ class Verdict(unittest.TestCase):
         """#173/AC-1"""
         self.assertTrue(decide(pr(second_result="skipped")).passed)
 
+    def test_a_request_for_changes_about_the_head_refuses_with_auto_merge(self) -> None:
+        """#173/AC-4: the newest opinion about the head's commits counts, whatever the Decisor said."""
+        verdict = decide(pr(opinions=(second(True), second(False))))
+        self.assertFalse(verdict.passed)
+        self.assertIn("asked for changes", verdict.reason)
+        carried = review(body("approve", "auto_merge: risco=low", OTHER))
+        verdict = decide(pr(review=carried, same_diff=True, opinions=(second(False, OTHER),)))
+        self.assertFalse(verdict.passed)
+        self.assertIn("asked for changes", verdict.reason)
+
+    def test_with_auto_merge_an_opinion_about_another_commit_changes_nothing(self) -> None:
+        """#173/AC-1"""
+        self.assertTrue(decide(pr(opinions=(second(False, OTHER),), second_result="skipped")).passed)
+        self.assertTrue(decide(pr(opinions=(second(False), second(True)), second_result="skipped")).passed)
+
+    def test_a_second_review_that_did_not_conclude_refuses_despite_an_earlier_lift(self) -> None:
+        """#173/AC-5: the failed job is the reason, before the label history is read."""
+        for result in ("failure", "cancelled", ""):
+            with self.subTest(result=result):
+                verdict = decide(pr(review=HELD_FOR_HUMAN, hold_event=unlabeled(), second_result=result))
+                self.assertFalse(verdict.passed)
+                self.assertIn("run the failed jobs again", verdict.reason)
+
+    def test_an_admin_lift_passes_on_the_run_of_the_label_event(self) -> None:
+        """#173/AC-5 #173/AC-6: that run skips both review jobs."""
+        lifted = pr(review=HELD_FOR_HUMAN, hold_event=unlabeled(), argos_result="skipped", second_result="skipped")
+        self.assertTrue(decide(lifted).passed)
+
     def test_a_second_review_that_did_not_conclude_refuses(self) -> None:
         """#173/AC-5: an opinion left before does not cover for the job that failed now."""
         for result in ("failure", "cancelled", ""):

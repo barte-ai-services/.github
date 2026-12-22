@@ -14,7 +14,8 @@ The Decisor (the Clef) makes no pull request wait for a person (barte-ai-service
 answers anything but `auto_merge`, or its answer cannot be read, the approve above is not enough: a second
 automated review, focused on the risk, decides (#173). It leaves its own comment, bound to one commit, and
 the check passes only when the newest one about the head approves. After MAX_ROUNDS commits it asked to
-change, a person decides.
+change, a person decides. A newest opinion about the head that asks for changes fails the check whatever the
+Decisor says (#173).
 
 The absence of the hold is not enough. Between ready and the comment there is no
 label, and that is the window the org's auto-merge cron merged #163 through.
@@ -69,9 +70,9 @@ BLOCKERS = re.compile(r"^\*\*Verdict:\*\*[^\n]*\n\n🔴 \*\*(\d+)\*\* bloqueante
 # The reusable appends this line last, after the model's text. (#108)
 FOOTER = re.compile(r"^<sub>commit ([0-9a-f]{40}) · ", re.MULTILINE)
 DECISOR = re.compile(r"\*\*Decisor:\*\*\s*`([^`]*)`")
-# What the Decisor can say on an approve. A word that is not here is not a decision that was read.
+# What the Decisor can say on an approve. A word that is not here is not a decision that was read. (#173)
 DECISIONS = ("auto_merge", "hold_for_human")
-# The first line of the second review's comment, which argos_second_review.py writes before any text of the
+# The first line of the second review's comment, which argos_second_review.py writes before any text of the (#173)
 # model (#173). `base` is the merge base of the diff it read.
 SECOND = re.compile(
     r"\A<!-- argos-second-review commit=([0-9a-f]{40}) base=([0-9a-f]{40}) verdict=(approve|request_changes) -->\n"
@@ -178,13 +179,17 @@ def rounds(opinions: Iterable[Opinion]) -> int:
 
 
 def second_refusal(pr: PullRequest) -> str | None:
-    """Why the second review does not release an approved head, or None when it does, or was not due. (#173)"""
-    if pr.review is None or decided(pr.review.body) == "auto_merge":
+    """Why the second review does not release an approved head, or None when it does. (#173)
+
+    The newest opinion about the head is read first: one that asks for changes refuses. Without one, a head the
+    Decisor answered `auto_merge` for needs no second review.
+    """
+    if pr.review is None:
         return None
-    if pr.second_result not in ("success", "skipped"):
-        return f"the second review ended {pr.second_result}: run the failed jobs again"
-    # Under a head that only merges the base, what was said about the commit the review names still holds.
+    # Under a head that only merges the base, what was said about the commit the review names still holds. (#173)
     opinion = newest(pr.opinions, (pr.head, reviewed(pr.review)))
+    if opinion is None and decided(pr.review.body) == "auto_merge":
+        return None
     if opinion is not None and opinion.approved:
         return None
     if rounds(pr.opinions) >= MAX_ROUNDS:
@@ -192,6 +197,12 @@ def second_refusal(pr: PullRequest) -> str | None:
     if opinion is not None:
         return f"the second review asked for changes on {opinion.commit}"
     return f"the Decisor did not answer auto_merge, and no second review approved {pr.head}"
+
+
+def second_failed(pr: PullRequest) -> bool:
+    """The second review was due for this approve, and its job did not conclude. (#173)"""
+    due = pr.review is not None and decided(pr.review.body) != "auto_merge"
+    return due and pr.second_result not in ("success", "skipped")
 
 
 def lifted_by_admin(pr: PullRequest) -> bool:
@@ -225,6 +236,8 @@ def decide(pr: PullRequest) -> Verdict:
         return Verdict(False, f"the CI Argos holds the pull request ({HOLD})")
     if pr.argos_result not in ("success", "skipped"):
         return Verdict(False, f"the CI Argos job ended {pr.argos_result}")
+    if approved and second_failed(pr):
+        return Verdict(False, f"the second review ended {pr.second_result}: run the failed jobs again")
     if pr.review is not None and not pr.review.trusted:
         return Verdict(False, "someone other than the CI Argos edited its comment")
     if pr.review is not None and not readable(pr.review):
@@ -355,6 +368,7 @@ def trusted(node_id: str) -> bool:
     )
 
 
+# Any: the comments as gh api returns them, JSON of the GitHub API's shape. (#173)
 def read_opinions(comments: Iterable[Any]) -> tuple[Opinion, ...]:
     """The opinions of the second review among the comments of a pull request, in their order. (#173)
 

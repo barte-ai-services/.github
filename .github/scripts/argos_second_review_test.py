@@ -26,7 +26,7 @@ from argos_merge_gate_test import HOLD_FOR_HUMAN, NO_DECISION, OLD, RISKS, ci, c
 from argos_permissions_test import jobs, permissions
 from argos_second_review import AREAS, areas_of
 
-# Any: JSON in the shape of the GitHub API's answers, and of the model's.
+# Any: JSON in the shape of the GitHub API's answers, and of the model's. (#173)
 Json = dict[str, Any]
 
 HERE = Path(__file__).resolve().parent
@@ -71,9 +71,11 @@ class SecondReview(unittest.TestCase):
         self.git("commit", "-qm", "x")
         return self.git("rev-parse", "HEAD")
 
+    # Any: each change replaces one JSON value of the fake state, of any shape. (#173)
     def given(self, *comments: Json, **changes: Any) -> Json:
         return state(pull={"head": {"sha": self.head, "repo": {"full_name": "o/r"}}}, comments=list(comments), **changes)
 
+    # Any: each change is one argument of ci(), of its own type. (#173)
     def first(self, decision: str | None = HOLD_FOR_HUMAN, **changes: Any) -> Json:
         return ci(decision=decision, **{"commit": self.head, **changes})
 
@@ -228,7 +230,7 @@ class Model(SecondReview):
         self.assertNotIn(AREAS["contract"].focus, policy)
         self.assertNotRegex(policy, r"Argos|Decisor|auto_merge|primeira revisão|aprovou")
         self.assertIn("+alter table a drop column b;", seen["files"]["/github/pr.diff"])
-        # The diff is the pull request's, not what the base gained since.
+        # The diff is the pull request's, not what the base gained since. (#173)
         self.assertNotIn("moved", seen["files"]["/github/pr.diff"])
         self.assertEqual(seen["args"][-4:], ["--pr", "5", "--changed", f"{self.base}...{self.head}"])
 
@@ -247,18 +249,19 @@ class Model(SecondReview):
     def test_what_claude_code_would_load_from_the_head_is_not_there(self) -> None:
         self.review(APPROVES)
         self.assertEqual(self.seen()["repo"], ["CLAUDE.md", "README.md", "db", "db/migrations", "db/migrations/1.sql", "sub"])
-        # Only the copy loses it.
+        # Only the copy loses it. (#173)
         self.assertTrue((self.pr / ".claude" / "settings.json").exists())
 
     def test_an_answer_that_is_not_an_opinion_fails_and_leaves_none(self) -> None:
         """#173/AC-5"""
-        for name, (answer, env) in {
+        cases: dict[str, tuple[Json | str, dict[str, str]]] = {
             "did not run": ({"verdict": "comment", "findings": [], "summary": "Argos não rodou: timeout"}, {}),
             "not JSON": ("oops", {}), "a list": ("[]", {}), "nothing": ("", {}), "unknown verdict": ({"verdict": "ok", "findings": []}, {}),
             "no findings": ({"verdict": "approve"}, {}), "unknown severity": ({"verdict": "approve", "findings": [{"severity": "high"}]}, {}),
             "the container failed": (APPROVES, {"code": "1"}), "no key": (APPROVES, {"CLAUDE_KEY": ""}),
             "the key in the answer": ({**APPROVES, "summary": f"key {KEY}"}, {}),
-        }.items():
+        }
+        for name, (answer, env) in cases.items():
             with self.subTest(name):
                 done = self.review(answer, **env)
                 self.assertEqual(done.returncode, 1, done.stdout)

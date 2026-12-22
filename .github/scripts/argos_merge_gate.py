@@ -7,8 +7,8 @@ auto-merge.yml (herald-barte). It allows a merge only when all of this holds for
   repository's default branch, and without argos:hold;
 - the newest comment of the CI Argos, edited by no one else, approves that head with 0 blockers, and is
   not a `fixed:` one;
-- its Decisor answered `auto_merge`, or else the newest opinion of the second review on that head approves
-  it (#173). The second review is a job of argos.yml, and its opinion a comment of the same app;
+- the newest opinion of the second review on that head, if any, is an approve, and without one its Decisor
+  answered `auto_merge` (#173). The second review is a job of argos.yml, and its opinion a comment of the same app;
 - the newest marker the review sessions left on that head, if any, is an approve.
 The two sources are read apart: a later CI approve does not hide a session that asked for changes, as
 in infra#665; a later session approve on the same head does. Only a writer of the repository speaks
@@ -61,10 +61,10 @@ SESSION_MARKER = re.compile(r"<!-- ahrena-review:(\d+):([0-9a-f]{7,40})?(?: verd
 WRITERS = ("admin", "maintain", "write")
 DEPENDABOT = "dependabot[bot]"
 SECOND_REVIEW = "argos:second-review"
-# The name argos.yml gives the second review's job. A skipped job is listed too.
+# The name argos.yml gives the second review's job. A skipped job is listed too. (#173)
 SECOND_JOB = "second-review"
 CALLER = ".github/workflows/argos.yml"
-# The API lists at most this many files of a pull request.
+# The API lists at most this many files of a pull request. (#173)
 FILES_LISTED = 3000
 # The API lists at most this many commits of a pull request.
 COMMITS_LISTED = 250
@@ -169,7 +169,7 @@ def run_answer(repo: str, head: str) -> tuple[str | None, bool]:
 
 
 def ended_answer(repo: str, runs: list[Json]) -> tuple[str | None, bool]:
-    # When each verdict ended, and how.
+    # When each verdict ended, and how. (#173)
     verdicts: list[tuple[str, bool]] = []
     for run in sorted(runs, key=lambda r: r["run_started_at"], reverse=True):
         jobs = gh(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
@@ -187,8 +187,8 @@ def ended_answer(repo: str, runs: list[Json]) -> tuple[str | None, bool]:
         # A label event skips the review: the one before it decides.
         reviews = [conclusion for name, conclusion in ended if name == "argos" and conclusion != "skipped"]
         if reviews:
-            # The verdict that ended last is the one the check shows. A label event that came in while the reviews
-            # ran started later and ended first.
+            # The verdict that ended last is the one the check shows. A label event that came in while the reviews (#173)
+            # ran started later and ended first. (#173)
             if verdicts and not max(verdicts)[1]:
                 return NO_VERDICT, True
             if any(conclusion != "success" for conclusion in reviews):
@@ -212,16 +212,20 @@ def dependabot_answer(ci: list[Json], commits: list[str]) -> str:
 
 
 def released(comment: Json, pull: Json, comments: list[Json], commits: list[str]) -> str | None:
-    """The answer the two reviews give, when everything else allows the merge; None when no second review spoke."""
+    """The answer the two reviews give, when everything else allows the merge. (#173)
+
+    The newest opinion of the second review on the commits is read first: one that asks for changes waits. None
+    when no second review spoke and the Decisor did not answer `auto_merge`.
+    """
     head = pull["head"]["sha"][:7]
+    opinion = newest(read_opinions(comments), commits)
+    if opinion is not None and not opinion.approved:
+        return f"wait the second review asked for changes on {opinion.commit[:7]}"
     if decided(comment["body"]) == "auto_merge":
         return f"approve the Argos released {head}"
-    opinion = newest(read_opinions(comments), commits)
     if opinion is None:
         return None
-    if opinion.approved:
-        return f"approve the Argos released {head}, and so did the second review"
-    return f"wait the second review asked for changes on {opinion.commit[:7]}"
+    return f"approve the Argos released {head}, and so did the second review"
 
 
 def released_before(decision: str | None, repo: str, number: str, pull: Json) -> str | None:

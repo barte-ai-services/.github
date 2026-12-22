@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-# `python3 -I` leaves this directory off sys.path, and argos_verdict.py is next to this file.
+# `python3 -I` leaves this directory off sys.path, and argos_verdict.py is next to this file. (#173)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from argos_verdict import (  # noqa: E402
@@ -46,9 +46,9 @@ Json = dict[str, Any]
 @dataclass(frozen=True)
 class Area:
     label: str
-    # What the model is asked to look for.
+    # What the model is asked to look for. (#173)
     focus: str
-    # Which changed paths carry this risk.
+    # Which changed paths carry this risk. (#173)
     paths: re.Pattern[str] | None
 
 
@@ -56,7 +56,7 @@ def paths(pattern: str) -> re.Pattern[str]:
     return re.compile(pattern, re.IGNORECASE | re.VERBOSE)
 
 
-# In the order they are listed to the model.
+# In the order they are listed to the model. (#173)
 AREAS = {
     "security": Area(
         "segurança",
@@ -102,7 +102,7 @@ AREAS = {
         paths(r"(^|[/_.-])(api|apis|openapi|swagger|graphql|proto|contracts?|events?|routes?|routers?|endpoints?|controllers?|dtos?|"
               r"sdk|public)([/_.-]|$) | \.(proto|graphql|avsc)$"),
     ),
-    # When no path says more.
+    # When no path says more. (#173)
     "behavior": Area(
         "comportamento",
         "o que deixa de funcionar com a mudança: caso de borda, erro que passa em silêncio, estado inconsistente, "
@@ -111,19 +111,19 @@ AREAS = {
     ),
 }
 DEFAULT_AREA = "behavior"
-# How the Decisor's answer names an area, once it carries one: `hold_for_human: area=data, ...`.
+# How the Decisor's answer names an area, once it carries one: `hold_for_human: area=data, ...`. (#173)
 NAMED = re.compile(r"\b(?:risk_)?area=([a-z_]+)")
 
 DIFF_CAP = 2 * 1024 * 1024
 STAT_CAP = 256 * 1024
-# The model's Read hides what comes after about 2000 characters of a line.
+# The model's Read hides what comes after about 2000 characters of a line. (#173)
 LINE = 1900
-# The runtime gives the model 10 minutes; this also covers the start of the container.
+# The runtime gives the model 10 minutes; this also covers the start of the container. (#173)
 MODEL_SECONDS = 780
 SEVERITIES = ("blocking", "warning")
 FINDINGS_SHOWN = 20
 
-# Claude Code reads this as organization policy. It is stricter than the first review's: nothing here writes.
+# Claude Code reads this as organization policy. It is stricter than the first review's: nothing here writes. (#173)
 MANAGED_SETTINGS = {
     "disableAllHooks": True,
     "allowManagedHooksOnly": True,
@@ -202,14 +202,14 @@ def plan() -> int:
     if not ci:
         return skip("o Argos não deixou parecer neste PR")
     last = Review(ci[-1]["body"], ci[-1]["updated_at"], trusted(ci[-1]["node_id"]))
-    # The review job proved that an inherited opinion is about the same diff.
+    # The review job proved that an inherited opinion is about the same diff. (#173)
     commit = reviewed(last)
     if not approves(last, head, same_diff=env.get("INHERITED") == "true"):
         return skip("o parecer do Argos não aprova este head")
     if decided(last.body) == "auto_merge":
         return skip("o Decisor respondeu auto_merge")
     opinions = read_opinions(comments)
-    # The same diff is not read twice: a run repeated until it approves would not be a review.
+    # The same diff is not read twice: a run repeated until it approves would not be a review. (#173)
     said = newest([o for o in opinions if o.commit != head or o.base == base], {head, commit})
     if said is not None:
         return skip(f"a segunda revisão já {'aprovou' if said.approved else 'pediu mudanças em'} {said.commit[:7]}")
@@ -265,13 +265,52 @@ def policy(areas: list[str]) -> str:
     return POLICY.format(line=LINE, focus="\n".join(f"- **{AREAS[a].label}**: {AREAS[a].focus}." for a in areas))
 
 
+def mounted(inputs: Path, diff: bytes, stat: bytes, areas: list[str]) -> list[str]:
+    """Writes into `inputs` what the model reads, and returns the read-only volumes that carry it. (#173)"""
+    copy = inputs / "repo"
+    bare_copy(os.getcwd(), str(copy))
+    mounts = {
+        "managed-settings.json": (json.dumps(MANAGED_SETTINGS).encode(), "/etc/claude-code/managed-settings.json"),
+        "CLAUDE.md": (policy(areas).encode(), "/etc/claude-code/CLAUDE.md"),
+        "pr.diff": (diff, "/github/pr.diff"),
+        "pr.stat": (stat, "/github/pr.stat"),
+    }
+    volumes = ["-v", f"{copy}:/repo:ro"]
+    for name, (content, target) in mounts.items():
+        (inputs / name).write_bytes(content)
+        volumes += ["-v", f"{inputs / name}:{target}:ro"]
+    return volumes
+
+
+def contained(inputs: Path, volumes: list[str], change: str, secret: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Runs the model's container, with `secret` in its environment, and removes `inputs` when it ends. (#173)"""
+    env = os.environ
+    container = inputs.name
+    git_config = {"safe.directory": "*", "diff.ignoreSubmodules": "all"}
+    settings = ["-e", f"GIT_CONFIG_COUNT={len(git_config)}"]
+    for i, (name, value) in enumerate(git_config.items()):
+        settings += ["-e", f"GIT_CONFIG_KEY_{i}={name}", "-e", f"GIT_CONFIG_VALUE_{i}={value}"]
+    command = [
+        "docker", "run", "--rm", "--name", container, "--read-only", "--tmpfs", "/tmp", "--tmpfs", "/root",
+        "-e", *secret, "-e", "ARGOS_MODEL", *settings, *volumes, "-w", "/repo",
+        env["ARGOS_IMAGE"], "--pr", env["PR"], "--changed", change,
+    ]
+    try:
+        return subprocess.run(command, env={**env, **secret}, capture_output=True, text=True, timeout=MODEL_SECONDS)
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "kill", container], capture_output=True, check=False)
+        raise NotConcluded(f"o modelo não terminou em {MODEL_SECONDS} segundos") from None
+    finally:
+        shutil.rmtree(inputs, ignore_errors=True)
+
+
 def review() -> int:
     env = os.environ
     temp = Path(env["RUNNER_TEMP"])
     key = env.get("CLAUDE_KEY", "")
     if not key:
         raise NotConcluded("sem token do Claude: o caller não passou claude-token")
-    # An API key of the Console, or the token of `claude setup-token`: the runtime reads each from its own variable.
+    # An API key of the Console, or the token of `claude setup-token`: the runtime reads each from its own variable. (#173)
     variable = "ANTHROPIC_API_KEY" if key.startswith("sk-ant-api") else "CLAUDE_CODE_OAUTH_TOKEN"
     change = f"{env['BASE']}...{env['HEAD']}"
     quiet = ["--no-color", "--no-ext-diff", "--no-textconv"]
@@ -280,40 +319,13 @@ def review() -> int:
         raise NotConcluded("o diff passou do limite de leitura, e uma revisão que não leu tudo não aprova")
     stat, _ = folded(["git", "diff", "--stat", *quiet, change], STAT_CAP, os.getcwd())
     inputs = Path(tempfile.mkdtemp(prefix="argos-second-", dir=temp))
-    copy = inputs / "repo"
-    bare_copy(os.getcwd(), str(copy))
-    mounts = {
-        "managed-settings.json": (json.dumps(MANAGED_SETTINGS).encode(), "/etc/claude-code/managed-settings.json"),
-        "CLAUDE.md": (policy(env["AREAS"].split(",")).encode(), "/etc/claude-code/CLAUDE.md"),
-        "pr.diff": (diff, "/github/pr.diff"),
-        "pr.stat": (stat, "/github/pr.stat"),
-    }
-    volumes = ["-v", f"{copy}:/repo:ro"]
-    for name, (content, target) in mounts.items():
-        (inputs / name).write_bytes(content)
-        volumes += ["-v", f"{inputs / name}:{target}:ro"]
-    container = inputs.name
-    git_config = {"safe.directory": "*", "diff.ignoreSubmodules": "all"}
-    settings = ["-e", f"GIT_CONFIG_COUNT={len(git_config)}"]
-    for i, (name, value) in enumerate(git_config.items()):
-        settings += ["-e", f"GIT_CONFIG_KEY_{i}={name}", "-e", f"GIT_CONFIG_VALUE_{i}={value}"]
-    command = [
-        "docker", "run", "--rm", "--name", container, "--read-only", "--tmpfs", "/tmp", "--tmpfs", "/root",
-        "-e", variable, "-e", "ARGOS_MODEL", *settings, *volumes, "-w", "/repo",
-        env["ARGOS_IMAGE"], "--pr", env["PR"], "--changed", change,
-    ]
-    try:
-        done = subprocess.run(command, env={**env, variable: key}, capture_output=True, text=True, timeout=MODEL_SECONDS)
-    except subprocess.TimeoutExpired:
-        subprocess.run(["docker", "kill", container], capture_output=True, check=False)
-        raise NotConcluded(f"o modelo não terminou em {MODEL_SECONDS} segundos") from None
-    finally:
-        shutil.rmtree(inputs, ignore_errors=True)
+    volumes = mounted(inputs, diff, stat, env["AREAS"].split(","))
+    done = contained(inputs, volumes, change, {variable: key})
     print(done.stderr.replace(key, "***"), file=sys.stderr)
     if done.returncode != 0:
         raise NotConcluded(f"o contêiner saiu com {done.returncode}")
     answer = parsed(done.stdout)
-    # A model under injection could write the key it runs with into its answer.
+    # A model under injection could write the key it runs with into its answer. (#173)
     if key in done.stdout or any(key in text for text in strings(answer)):
         raise NotConcluded("a saída do modelo trazia o valor de um segredo do job")
     opinion(answer)
@@ -321,7 +333,7 @@ def review() -> int:
     return 0
 
 
-def strings(value: Any) -> list[str]:
+def strings(value: object) -> list[str]:
     if isinstance(value, dict):
         return [text for pair in value.items() for item in pair for text in strings(item)]
     if isinstance(value, list):
@@ -346,7 +358,7 @@ def opinion(answer: Json) -> tuple[bool, list[Json]]:
         raise NotConcluded(f"o modelo não decidiu: {line(answer.get('summary')) or 'sem resumo'}")
     if not isinstance(findings, list) or not all(isinstance(f, dict) and f.get("severity") in SEVERITIES for f in findings):
         raise NotConcluded("os achados do modelo não podem ser lidos")
-    # An approve next to a blocking finding is not an approve.
+    # An approve next to a blocking finding is not an approve. (#173)
     return verdict == "approve" and not blocking(findings), findings
 
 
@@ -359,7 +371,7 @@ def line(value: object, limit: int = 300) -> str:
     text = " ".join(re.sub(r"[^\w\s.,;:!?()\[\]{}'\"/\\|=+*&%$#@<>^~`-]", " ", str(value or "")).split())
     text = text if len(text) <= limit else text[: limit - 1] + "…"
     text = re.sub(r"([\\`*_\[\]<>|~!&])", lambda m: f"&#{ord(m.group(1))};", text)
-    # GitHub looks for a mention, a reference or a link after it reads the entities, so these get a zero-width space.
+    # GitHub looks for a mention, a reference or a link after it reads the entities, so these get a zero-width space. (#173)
     return re.sub(r"(?<!&)([#@]|:(?=//))", "\\1\u200b", text)
 
 
@@ -371,8 +383,8 @@ def listed(finding: Json) -> str:
     return f"- {icon} {line(finding.get('title')) or 'achado sem título'}" + (f" ({at})" if at else "")
 
 
-def body(answer: Json, head: str, base: str, areas: list[str], asked: int) -> str:
-    """The comment. `asked` is how many other commits the second review already asked to change."""
+def body(answer: Json, head: str, base: str, areas: list[str]) -> list[str]:
+    """The lines of the comment above its closing. (#173)"""
     approved, findings = opinion(answer)
     verdict = "approve" if approved else "request_changes"
     ordered = blocking(findings) + [f for f in findings if f["severity"] != "blocking"]
@@ -392,21 +404,25 @@ def body(answer: Json, head: str, base: str, areas: list[str], asked: int) -> st
         text += [*map(listed, ordered[:FINDINGS_SHOWN]), ""]
     if len(ordered) > FINDINGS_SHOWN:
         text += [f"E mais {len(ordered) - FINDINGS_SHOWN} achados.", ""]
+    return text
+
+
+def closing(answer: Json, asked: int) -> str:
+    """What happens next. `asked` is how many other commits the second review already asked to change. (#173)"""
+    approved, findings = opinion(answer)
     if approved:
-        text.append("O PR entra quando os checks obrigatórios passarem.")
-    elif asked + 1 >= MAX_ROUNDS:
-        left = (blocking(findings) or findings or [{"severity": "blocking", "title": answer.get("summary")}])[0]
-        text += [
-            f"### Uma pessoa decide\n\nA segunda revisão pediu mudanças em {MAX_ROUNDS} commits deste PR e não roda mais nele. "
-            "O que falta resolver:",
-            "",
-            listed(left),
-            "",
-            "Quem for admin do repositório pode liberar o PR: põe o label `argos:hold`, tira e faz o merge.",
-        ]
-    else:
-        text.append(f"Um commit novo com a correção é revisado de novo (rodada {asked + 1} de {MAX_ROUNDS}).")
-    return "\n".join([*text, "", f"<sub>commit {head[:7]} · segunda revisão</sub>", ""])
+        return "O PR entra quando os checks obrigatórios passarem."
+    if asked + 1 < MAX_ROUNDS:
+        return f"Um commit novo com a correção é revisado de novo (rodada {asked + 1} de {MAX_ROUNDS})."
+    left = (blocking(findings) or findings or [{"severity": "blocking", "title": answer.get("summary")}])[0]
+    return "\n".join([
+        f"### Uma pessoa decide\n\nA segunda revisão pediu mudanças em {MAX_ROUNDS} commits deste PR e não roda mais nele. "
+        "O que falta resolver:",
+        "",
+        listed(left),
+        "",
+        "Quem for admin do repositório pode liberar o PR: põe o label `argos:hold`, tira e faz o merge.",
+    ])
 
 
 def publish() -> int:
@@ -415,9 +431,10 @@ def publish() -> int:
     answer = parsed(Path(env["RUNNER_TEMP"], "second-review.json").read_text(encoding="utf-8"))
     comments = f"repos/{repo}/issues/{number}/comments"
     asked = rounds([o for o in read_opinions(pages(comments)) if o.commit != head])
-    text = body(answer, head, env["MERGE_BASE"], env["AREAS"].split(","), asked)
+    parts = [*body(answer, head, env["MERGE_BASE"], env["AREAS"].split(",")), closing(answer, asked)]
+    text = "\n".join([*parts, "", f"<sub>commit {head[:7]} · segunda revisão</sub>", ""])
     posted = gh("-X", "POST", comments, "-f", f"body={text}")
-    # The verdict and the gate read only the app's comments: one of another account would leave the merge refused.
+    # The verdict and the gate read only the app's comments: one of another account would leave the merge refused. (#173)
     if posted["user"]["login"] != ARGOS:
         raise NotConcluded("o comentário não saiu com a identidade do app do Argos")
     print(f"segunda revisão: {'approve' if opinion(answer)[0] else 'request_changes'}")
@@ -429,7 +446,7 @@ def main() -> int:
         return {"plan": plan, "review": review, "publish": publish}[sys.argv[1]]()
     except NotConcluded as error:
         print(f"::error::a segunda revisão não concluiu: {error}. O PR não entra; rode de novo os jobs que falharam.")
-    except Exception as error:  # Whatever fails refuses. Only the type: the message may carry a response.
+    except Exception as error:  # Whatever fails refuses. Only the type: the message may carry a response. (#173)
         print(f"::error::a segunda revisão falhou ({type(error).__name__}). O PR não entra; rode de novo os jobs que falharam.")
     return 1
 

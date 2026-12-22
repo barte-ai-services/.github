@@ -10,6 +10,7 @@ Standard library only; needs bash and jq on the PATH.
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import os
 import re
@@ -71,18 +72,17 @@ def session(verdict: str, commit: str = HEAD[:7], at: str = "2026-12-21T10:07:27
     return {"user": {"login": login}, "node_id": "S", "body": body, "created_at": at, "updated_at": at}
 
 
-def second(verdict: str = "approve", commit: str = HEAD, login: str = APP, at: str = "2026-12-21T10:25:00Z", node: str = "N2") -> Json:
+def second(verdict: str = "approve", commit: str = HEAD, login: str = APP) -> Json:
     """The comment of the second review (#173)."""
     body = f"<!-- argos-second-review commit={commit} base={'b' * 40} verdict={verdict} -->\n## Ahrena · Segunda revisão\n"
-    return {"user": {"login": login}, "node_id": node, "body": body, "created_at": at, "updated_at": at}
+    at = "2026-12-21T10:25:00Z"
+    return {"user": {"login": login}, "node_id": "N2", "body": body, "created_at": at, "updated_at": at}
 
 
-def run(
-    number: int = 1, status: str = "completed", argos: str | None = "success", verdict: str | None = "success",
-    second: str | None = "skipped",
-) -> Json:
+def run(number: int = 1, status: str = "completed", **jobs: str | None) -> Json:
     """An Argos run of the head. None is a job that the version the caller pins does not have."""
-    names = {"argos / argos": argos, "argos / second-review": second, "argos / verdict": verdict}
+    ended = {"argos": "success", "second": "skipped", "verdict": "success", **jobs}
+    names = {"argos / argos": ended["argos"], "argos / second-review": ended["second"], "argos / verdict": ended["verdict"]}
     return {
         "id": number, "event": "pull_request", "status": status, "conclusion": "success" if status == "completed" else None,
         "run_started_at": f"2026-12-21T10:{number:02d}:00Z",
@@ -90,7 +90,7 @@ def run(
     }
 
 
-# The run of a caller pinned to a version from before the second review.
+# The run of a caller pinned to a version from before the second review. (#173)
 OLD_PIN = [run(second=None)]
 
 
@@ -158,7 +158,7 @@ DEPENDABOT_REFUSED = {
 }
 
 
-# Any: the values the contexts of the expression hold.
+# Any: the values the contexts of the expression hold. (#173)
 def condition(job: str, values: dict[str, Any], cancelled: bool = False) -> bool:
     """The `if:` of a job of argos.yml, evaluated. Only the operators these conditions use; an unknown name fails."""
     text = "\n".join(jobs()[job])
@@ -167,6 +167,7 @@ def condition(job: str, values: dict[str, Any], cancelled: bool = False) -> bool
     expression = re.sub(r"(?:needs|inputs)\.[\w.-]+", lambda m: f"values[{m.group(0)!r}]", " ".join(block.group(1).split()))
     expression = re.sub(r"!(?!=)", " not ", expression.replace("&&", " and ").replace("||", " or "))
     names = {"values": values, "startsWith": lambda text, start: str(text).startswith(start), "cancelled": lambda: cancelled}
+    # The expression is this repository's own workflow file, with no builtins in reach (#173).
     return bool(eval(expression, {"__builtins__": {}}, names))
 
 
@@ -330,21 +331,31 @@ class Gate(Forge):
 
     def test_without_auto_merge_only_a_second_approve_of_that_head_releases(self) -> None:
         """#173/AC-2 #173/AC-3 #173/AC-4 #173/AC-7: whatever the Decisor said, or did not, and with the old label or without it."""
-        for decision in (*RISKS, *NO_DECISION):
-            for pull in ({}, recorded()):
-                for env in ({}, {"REQUIRE_RUN": "true"}):
-                    with self.subTest(decision=decision, pull=pull, env=env):
-                        first = ci(decision=decision)
-                        self.assertAnswer("wait", state(comments=[first], pull=pull), "no second review approved", **env)
-                        self.assertAnswer("approve", state(comments=[first, second()], pull=pull), "second review", **env)
-                        self.assertAnswer("wait", state(comments=[first, second("request_changes")], pull=pull), "second review asked", **env)
-                        self.assertAnswer("wait", state(comments=[first, second(commit=OLD)], pull=pull), "no second review approved", **env)
+        cases = itertools.product((*RISKS, *NO_DECISION), ({}, recorded()), ({}, {"REQUIRE_RUN": "true"}))
+        for decision, pull, env in cases:
+            with self.subTest(decision=decision, pull=pull, env=env):
+                first = ci(decision=decision)
+                self.assertAnswer("wait", state(comments=[first], pull=pull), "no second review approved", **env)
+                self.assertAnswer("approve", state(comments=[first, second()], pull=pull), "second review", **env)
+                self.assertAnswer("wait", state(comments=[first, second("request_changes")], pull=pull), "second review asked", **env)
+                self.assertAnswer("wait", state(comments=[first, second(commit=OLD)], pull=pull), "no second review approved", **env)
 
     def test_the_newest_second_opinion_of_the_head_counts(self) -> None:
         """#173/AC-4"""
         first = ci(decision=HOLD_FOR_HUMAN)
         self.assertAnswer("wait", state(comments=[first, second(), second("request_changes")]), "asked for changes")
         self.assertAnswer("approve", state(comments=[first, second("request_changes"), second()]), "second review")
+
+    def test_a_request_for_changes_about_the_head_refuses_with_auto_merge(self) -> None:
+        """#173/AC-4: the newest opinion about the head's commits counts, whatever the Decisor said."""
+        self.assertAnswer("wait", state(comments=[ci(), second("request_changes")]), "second review asked")
+        carried = state(comments=[ci(commit=OLD), second("request_changes", commit=OLD)])
+        self.assertAnswer("wait", carried, "second review asked", BASE_MERGE_OF=OLD)
+
+    def test_with_auto_merge_an_opinion_about_another_commit_changes_nothing(self) -> None:
+        """#173/AC-1"""
+        self.assertAnswer("approve", state(comments=[ci(), second("request_changes", commit=OLD)]), "released")
+        self.assertAnswer("approve", state(comments=[ci(), second("request_changes"), second()]), "released")
 
     def test_only_the_argos_app_speaks_for_the_second_review(self) -> None:
         """#173/AC-2: another account, an edited comment, and a marker that is not the first line."""
@@ -377,12 +388,12 @@ class Gate(Forge):
                 given = state(comments=[ci(decision=decision)], runs=OLD_PIN)
                 self.assertAnswer("approve-with-risk", given, "hold_for_human", REQUIRE_RUN="true")
                 self.assertAnswer("approve", {**given, "pull": state(pull=recorded())["pull"]}, "argos:second-review", REQUIRE_RUN="true")
-                # Without the run, nothing tells the head apart.
+                # Without the run, nothing tells the head apart. (#173)
                 self.assertAnswer("wait", given, "no second review approved")
-        for decision in NO_DECISION:
+        for unread in NO_DECISION:
             for pull in ({}, recorded()):
-                with self.subTest(decision=decision, pull=pull):
-                    given = state(comments=[ci(decision=decision)], pull=pull, runs=OLD_PIN)
+                with self.subTest(decision=unread, pull=pull):
+                    given = state(comments=[ci(decision=unread)], pull=pull, runs=OLD_PIN)
                     self.assertAnswer("wait", given, "no second review approved", REQUIRE_RUN="true")
 
     def test_a_pull_request_that_changes_its_own_reviewer_gets_no_exception(self) -> None:
@@ -638,13 +649,13 @@ class ReusableMerge(Forge):
         """#173/AC-3 #173/AC-4 #173/AC-7: no label goes on, and no auto-merge stays without its approve."""
         for decision in (*RISKS, None):
             with self.subTest(decision=decision):
-                first = ci(decision=decision)
-                self.assertEqual(self.merge(state(comments=[first, second()])), [self.MERGE])
-                for comments in ([first], [first, second("request_changes")]):
-                    for pull in ({}, recorded()):
-                        self.assertEqual(self.merge(state(comments=comments, pull=pull)), [])
-                        for auto in ENABLERS:
-                            self.assertEqual(self.merge(state(comments=comments, pull=pull, auto=auto)), [self.DISABLE])
+                self.assertEqual(self.merge(state(comments=[ci(decision=decision), second()])), [self.MERGE])
+        refused: tuple[list[Json], ...] = ([], [second("request_changes")])
+        cases = itertools.product((*RISKS, None), refused, ({}, recorded()), (False, *ENABLERS))
+        for decision, opinions, pull, auto in cases:
+            with self.subTest(decision=decision, opinions=len(opinions), pull=pull, auto=auto):
+                given = state(comments=[ci(decision=decision), *opinions], pull=pull, auto=auto)
+                self.assertEqual(self.merge(given), [self.DISABLE] if auto else [])
 
     def test_a_session_on_a_commit_the_head_carries_over_counts_with_an_approve_of_the_head(self) -> None:
         """#116/AC-2: the head only merges the base, and the CI Argos reviewed it again."""
@@ -674,15 +685,16 @@ class ReusableMerge(Forge):
             "needs.review.outputs.blocking": "0", "needs.review.outputs.fixed": "false",
         }
         self.assertTrue(condition("merge", good))
-        # Without a status function, the job would be skipped with the second review: success() reads every ancestor.
+        # Without a status function, the job would be skipped with the second review: success() reads every ancestor. (#173)
         self.assertRegex(self.job(), r"if: >-\n\s+!cancelled\(\)")
         self.assertFalse(condition("merge", good, cancelled=True))
-        for name, values in {
+        blocked: dict[str, list[object]] = {
             "inputs.auto-merge": [False], "needs.review.result": ["failure", "skipped", "cancelled"],
             "needs.verdict.result": ["failure", "skipped", "cancelled"], "needs.review.outputs.inherited": ["true"],
             "needs.review.outputs.verdict": ["request_changes", "comment", ""], "needs.review.outputs.blocking": ["1", ""],
             "needs.review.outputs.fixed": ["true"],
-        }.items():
+        }
+        for name, values in blocked.items():
             for value in values:
                 with self.subTest(name, value=value):
                     self.assertFalse(condition("merge", {**good, name: value}))
