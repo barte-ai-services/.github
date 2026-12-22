@@ -63,9 +63,10 @@ name: argos
 #     turned off if it was on;
 #   - no published opinion (the Argos failed or did not run, or the comment did not go out): the job fails, in a red
 #     check that can be re-run, and auto-merge stays as it is (#100).
-# The Decisor asks the Clef for the risk and the probabilities. Its answer stops the bots, not people (#116): only
-# `auto_merge` lets a bot merge. With `hold_for_human`, or no answer, `argos/verdict` stays green on the approve and a
-# person merges: an auto-merge that a person turned on stays on, when nothing else refuses.
+# The Decisor asks the Clef for the risk and the probabilities. Its answer makes no PR wait for a person (#116): with
+# `auto_merge` the PR merges, and with any other decision it merges after the `merge` job adds `argos:second-review`. The
+# risk is then recorded, not examined, before the merge, until the second automated review exists (#173). A decision that
+# is missing or cannot be read keeps the bots from merging.
 # `argos:hold` is a person's label (#116): this workflow neither adds it nor takes it off on an approve, and no bot
 # merges a PR that carries it. One exception, from #108: the verdict puts it back when someone who is not an admin
 # took it off.
@@ -248,7 +249,7 @@ on:
         type: string
         default: ""
       auto-merge:
-        description: "Liga o auto-merge do PR quando o Argos aprova com 0 bloqueantes, o Decisor responde auto_merge e ninguém segura o PR."
+        description: "Liga o auto-merge do PR quando o Argos aprova com 0 bloqueantes e ninguém segura o PR. Se o Decisor não responde auto_merge, põe antes o label argos:second-review."
         type: boolean
         default: true
       fix:
@@ -1140,7 +1141,6 @@ jobs:
           VERDICT: ${{ steps.argos.outputs.verdict }}
           BLOCKING: ${{ steps.argos.outputs.blocking }}
           FIXED: ${{ steps.argos.outputs.fixed }}
-          DECISION: ${{ steps.argos.outputs.decision }}
         run: |
           # Defence in depth: with no verdict there is no opinion, and no opinion changes nothing.
           if [ -z "$VERDICT" ]; then
@@ -1159,7 +1159,7 @@ jobs:
             gh pr merge "$PR" -R "$REPO" --disable-auto >/dev/null
             echo "auto-merge desligado" >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "o Argos não libera o PR (verdict \`${VERDICT:-?}\`, ${BLOCKING:-?} bloqueante(s), decisor \`${DECISION:-?}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "o Argos não libera o PR (verdict \`${VERDICT:-?}\`, ${BLOCKING:-?} bloqueante(s))" >> "$GITHUB_STEP_SUMMARY"
 
       - name: o resumo
         env:
@@ -1174,7 +1174,7 @@ jobs:
             echo "### Argos"
             echo "verdict \`$VERDICT\` · $BLOCKING blocking · modo \`$MODE\`"
             echo
-            echo "Decisor (só \`auto_merge\` deixa um bot fazer o merge): \`$DECISION\`"
+            echo "Decisor (fora \`auto_merge\`, o merge leva o label \`argos:second-review\`): \`$DECISION\`"
             if [ "$INHERITED" = true ]; then
               echo
               echo "Parecer herdado de \`$REVIEWED\`: o head só mescla a base, e o diff do PR contra ela é o mesmo."
@@ -1334,7 +1334,7 @@ jobs:
             exit 1
           fi
           mkdir -p "$RUNNER_TEMP/argos-merge-gate-bin"
-          for script in argos_merge_gate.py argos_verdict.py; do
+          for script in argos_merge_gate.py argos_verdict.py argos-merge-decision.sh only-base-merges.sh; do
             gh api "repos/barte-ai-services/.github/contents/.github/scripts/$script?ref=$WORKFLOW_SHA" \
               -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/argos-merge-gate-bin/$script"
           done
@@ -1355,9 +1355,24 @@ jobs:
             echo "::warning::o Argos aprova, mas a org não tem o app do Argos: o PR espera um humano"
             exit 0
           fi
-          answer="$(python3 -I "$RUNNER_TEMP/argos-merge-gate-bin/argos_merge_gate.py")" || true
+          # The fetch of a head that merges the base reads its credential from the environment, not from the command line.
+          basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          answer="$(bash "$RUNNER_TEMP/argos-merge-gate-bin/argos-merge-decision.sh")" || true
           echo "argos merge gate: ${answer:=wait the gate did not run}" | tee -a "$GITHUB_STEP_SUMMARY"
           export GH_TOKEN="$APP_TOKEN"
+          # The risk is recorded before anything can merge.
+          if [ "${answer%% *}" = approve-with-risk ]; then
+            if gh api "repos/$REPO/issues/$PR/labels" -f 'labels[]=argos:second-review' >/dev/null; then
+              echo "o Decisor viu um risco: o label argos:second-review o registra" >> "$GITHUB_STEP_SUMMARY"
+              answer="approve ${answer#* }"
+            else
+              echo "::error::o label argos:second-review não entrou, e o risco não foi registrado: o PR não entra agora"
+              answer="unrecorded"
+            fi
+          fi
           if [ "${answer%% *}" = approve ]; then
             if gh pr merge "$PR" -R "$REPO" --squash --auto --match-head-commit "$HEAD" 2> "$RUNNER_TEMP/merge.err"; then
               echo "auto-merge ligado: o PR entra quando os checks obrigatórios passarem" >> "$GITHUB_STEP_SUMMARY"
@@ -1372,8 +1387,9 @@ jobs:
             echo "::error::não deu para ler se o auto-merge está ligado: ele pode ter ficado ligado sem liberação"
             exit 1
           fi
-          [ -n "$enabler" ] || exit 0
-          if [ "${answer%% *}" = person ] && [ "$enabler" = User ]; then
+          if [ -z "$enabler" ]; then
+            :
+          elif [[ "${answer%% *}" = running || "$answer" = unrecorded ]] && [ "$enabler" = User ]; then
             echo "auto-merge ligado por uma pessoa: fica ligado" >> "$GITHUB_STEP_SUMMARY"
           elif gh pr merge "$PR" -R "$REPO" --disable-auto >/dev/null; then
             echo "auto-merge desligado" >> "$GITHUB_STEP_SUMMARY"
@@ -1381,3 +1397,4 @@ jobs:
             echo "::error::o auto-merge está ligado sem liberação e não desligou"
             exit 1
           fi
+          [ "$answer" != unrecorded ]

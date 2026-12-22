@@ -6,28 +6,32 @@ auto-merge.yml (herald-barte). It allows a merge only when all of this holds for
 - the pull request is open, not a draft, not from a fork, at the head the caller read, based on the
   repository's default branch, and without argos:hold;
 - the newest comment of the CI Argos, edited by no one else, approves that head with 0 blockers, is
-  not a `fixed:` one, and its Decisor answered exactly `auto_merge`;
+  not a `fixed:` one, and carries a decision of its Decisor that can be read;
 - the newest marker the review sessions left on that head, if any, is an approve.
 The two sources are read apart: a later CI approve does not hide a session that asked for changes, as
 in infra#665; a later session approve on the same head does. Only a writer of the repository speaks
 for a session. What is missing, unreadable or unknown refuses.
 
-An approve that only a person may act on answers `person`, and never hides another reason: the Decisor
-did not answer auto_merge, or an Argos run on the head is still going. This stops the bots only. The check argos/verdict (argos_verdict.py) stays green on an approve whose
-Decisor asked for a person, so that a person can merge it (#45, #116).
+No answer waits for a person because of the Decisor. When it decided anything but `auto_merge`, the merge
+is released with a risk to record: the caller adds argos:second-review first, and does not merge if it
+cannot. The risk is recorded, not examined, before the merge; a second automated review is what will
+examine it. A missing or unreadable decision refuses.
 
 Environment: GH_TOKEN, REPO, PR, HEAD, and optionally
-- BASE_MERGE_OF: the approved commit and every commit the head carries over from it, separated by
-  whitespace, once the caller proved that they only merge the base (only-base-merges.sh). What was said
-  about any of them holds for the head;
+- BASE_MERGE_OF: every commit the head carries over, separated by whitespace, once the caller proved that
+  what follows them only merges the base (argos-merge-decision.sh). What was said about any of them holds
+  for the head;
 - REQUIRE_RUN=true: the Argos run on the head must also have completed well. The Actions API answers
   this, because the herald's app reads neither check runs nor commit statuses.
 
 It prints one line and exits 0 only on approve:
 - `approve <why>`: a bot may merge;
-- `person <why>`: only a person may. An auto-merge that a person turned on is that decision, and stays;
+- `approve-with-risk <why>`: the same, after the caller recorded the risk with argos:second-review. The
+  exit code is 1, so that a caller that does not know this answer does not merge;
+- `running <why>`: all that is missing is an Argos run on the head that has not ended. An auto-merge that a
+  person turned on stays;
 - `stale <sha> <why>`: the approve is of an earlier commit, for the caller to prove BASE_MERGE_OF;
-- `dependabot <why>`: every commit is Dependabot's own. The Argos does not review it, and
+- `dependabot <why>`: every commit is Dependabot's own, and no review refused it. The Argos does not ask for one, and
   dependabot-auto-merge.yml decides;
 - `wait <why>`: anything else. No auto-merge stays on, whoever turned it on.
 """
@@ -50,6 +54,9 @@ SESSION = "<!-- ahrena-review:"
 SESSION_MARKER = re.compile(r"<!-- ahrena-review:(\d+):([0-9a-f]{7,40})?(?: verdict=([a-z_-]+) -->)?")
 WRITERS = ("admin", "maintain", "write")
 DEPENDABOT = "dependabot[bot]"
+SECOND_REVIEW = "argos:second-review"
+# What the Decisor can say on an approve. A word that is not here is not a decision that was read.
+DECISIONS = ("auto_merge", "hold_for_human")
 # The API lists at most this many commits of a pull request.
 COMMITS_LISTED = 250
 RUNNING = "an Argos run on the head is still running"
@@ -132,11 +139,11 @@ def ci_refusal(comment: Json) -> str | None:
     return None
 
 
-def decisor_refusal(comment: Json) -> str | None:
+def decided(comment: Json) -> str | None:
     header = HEADER.search(comment["body"])
     decisor = DECISOR.search(header.group(0)) if header else None
-    decision = decisor.group(1).split(":")[0].strip() if decisor else ""
-    return None if decision == "auto_merge" else f"the Decisor said {decision or 'nothing'}, not auto_merge: a person merges"
+    decision = decisor.group(1).split(":")[0].strip() if decisor else None
+    return decision if decision in DECISIONS else None
 
 
 def run_refusal(repo: str, head: str) -> str | None:
@@ -175,38 +182,57 @@ def ended_refusal(repo: str, runs: list[Json]) -> str | None:
     return NO_REVIEW
 
 
-def gate(repo: str, number: str, head: str, base_merge_of: str, require_run: bool) -> str:
+def dependabot_answer(ci: list[Json], commits: list[str]) -> str:
+    """No review is due on Dependabot's own commits, but one that refused them counts."""
+    # A comment whose commit cannot be read may be about this head.
+    about = [c for c in ci if reviewed(Review(c["body"], c["updated_at"], trusted=True)) in (None, *commits)]
+    refusal = ci_refusal(about[-1]) if about else None
+    return f"wait {refusal}" if refusal else "dependabot every commit is Dependabot's own: its workflow decides"
+
+
+def released(comment: Json, pull: Json) -> str:
+    """The answer when everything but the Decisor allows the merge."""
+    decision, head = decided(comment), pull["head"]["sha"][:7]
+    if decision is None:
+        return "wait the Decisor left no decision that can be read"
+    if decision == "auto_merge":
+        return f"approve the Argos released {head}"
+    if SECOND_REVIEW in [label["name"] for label in pull["labels"]]:
+        return f"approve the Argos released {head}, and {SECOND_REVIEW} records that the Decisor said {decision}"
+    return f"approve-with-risk the Argos released {head}, and the Decisor said {decision}"
+
+
+def gate(repo: str, number: str, commits: list[str], require_run: bool) -> str:
+    """The answer for the head, commits[0]. The others are the commits it carries over."""
+    head = commits[0]
     pull = gh(f"repos/{repo}/pulls/{number}")
     refusal = pull_refusal(pull, repo, head)
     if refusal:
         return f"wait {refusal}"
-    if author(pull) == DEPENDABOT and only_dependabot(pages(f"repos/{repo}/pulls/{number}/commits"), head):
-        return "dependabot every commit is Dependabot's own: its workflow decides"
     comments = pages(f"repos/{repo}/issues/{number}/comments")
-    commits = [head, *base_merge_of.split()]
     ci = [c for c in comments if author(c) == ARGOS and c["body"].startswith(MARKER)]
-    if not ci:
-        return "wait no CI Argos comment"
-    refusal = ci_refusal(ci[-1]) or session_refusal(comments, repo, number, commits)
+    refusal = session_refusal(comments, repo, number, commits)
+    if refusal:
+        return f"wait {refusal}"
+    if author(pull) == DEPENDABOT and only_dependabot(pages(f"repos/{repo}/pulls/{number}/commits"), head):
+        return dependabot_answer(ci, commits)
+    refusal = ci_refusal(ci[-1]) if ci else "no CI Argos comment"
     if refusal:
         return f"wait {refusal}"
     commit = reviewed(Review(ci[-1]["body"], ci[-1]["updated_at"], trusted=True))
     if commit not in commits:
         return f"stale {commit} the approve is of {str(commit)[:7]}, not of the head {head[:7]}"
     refusal = run_refusal(repo, head) if require_run else None
-    if refusal and refusal != RUNNING:
-        return f"wait {refusal}"
-    # Last, so that nothing else is hidden behind them.
-    refusal = refusal or decisor_refusal(ci[-1])
     if refusal:
-        return f"person {refusal}"
-    return f"approve the Argos released {head[:7]}"
+        return f"{'running' if refusal == RUNNING else 'wait'} {refusal}"
+    return released(ci[-1], pull)
 
 
 def main() -> int:
     env = os.environ
     try:
-        answer = gate(env["REPO"], env["PR"], env["HEAD"], env.get("BASE_MERGE_OF", ""), env.get("REQUIRE_RUN") == "true")
+        commits = [env["HEAD"], *env.get("BASE_MERGE_OF", "").split()]
+        answer = gate(env["REPO"], env["PR"], commits, env.get("REQUIRE_RUN") == "true")
     except Exception as error:  # Whatever fails refuses. Only the type: the message may carry a response.
         answer = f"wait could not read the pull request ({type(error).__name__})"
     print(answer)

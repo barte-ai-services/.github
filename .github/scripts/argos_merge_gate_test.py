@@ -572,7 +572,10 @@ class ReusableMerge(Forge):
         self.assertIn("job.workflow_sha", job)
         self.assertIn("^[0-9a-f]{40}$", job)
         self.assertNotIn("actions/checkout", job)
-        self.assertIn("python3 -I", job)
+        # Both callers ask through the script that adds the commits the head carries over, and it runs the gate isolated.
+        self.assertIn("argos-merge-decision.sh", HERALD)
+        self.assertNotIn("argos_merge_gate.py\"", job + HERALD)
+        self.assertIn('python3 -I "$here/argos_merge_gate.py"', (HERE / "argos-merge-decision.sh").read_text(encoding="utf-8"))
         self.assertIn("environment: ${{ inputs.environment || null }}", job)
 
 
