@@ -1,6 +1,6 @@
 """The Argos reusable releases the merge on an approve with 0 blockers, and opens the follow-ups.
 
-Runs the follow-ups step and the hold step of .github/workflows/argos.yml, read as text with the
+Runs the follow-ups step and the step that turns auto-merge off of .github/workflows/argos.yml, read as text with the
 standard library only, against a fake `gh` defined as a shell function, which logs each call with
 the token it ran under. Needs bash and jq on the PATH, as the runner has them.
 
@@ -196,22 +196,20 @@ class Hold(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.run_step = Run(Path(self.tmp.name))
-        self.script = step("- name: o argos:hold, quando o Argos não libera o merge")
+        self.script = step("- name: Turns auto-merge off when the Argos does not release the pull request")
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_an_approve_with_no_blocker_lifts_the_hold_whatever_the_decisor(self) -> None:
-        """#45/AC-1"""
+    def test_an_approve_with_no_blocker_changes_nothing_whatever_the_decisor(self) -> None:
+        """#45/AC-1 #116/AC-3"""
         self.run_step(
             self.script, GH_TOKEN="app", VERDICT="approve", BLOCKING="0", FIXED="false",
             DECISION="hold_for_human: risco=medium, auto_merge=0.16",
         )
-        calls = self.run_step.calls()
-        self.assertTrue(any("--remove-label argos:hold" in c for c in calls))
-        self.assertFalse(any("--add-label" in c for c in calls))
+        self.assertEqual(self.run_step.calls(), [])
 
-    def test_anything_else_holds_and_turns_auto_merge_off(self) -> None:
+    def test_anything_else_turns_auto_merge_off(self) -> None:
         """#45/AC-5: a published opinion; no opinion (an empty verdict) is in argos_hold_test.py, #100/AC-4."""
         for verdict, blocking in (("request_changes", "1"), ("approve", "1"), ("comment", "0")):
             with self.subTest(verdict=verdict, blocking=blocking):
@@ -220,13 +218,11 @@ class Hold(unittest.TestCase):
                     self.script, GH_TOKEN="app", VERDICT=verdict, BLOCKING=blocking, FIXED="false",
                     DECISION="auto_merge: risco=low", AUTOMERGE="true",
                 )
-                calls = self.run_step.calls()
-                self.assertTrue(any("--add-label argos:hold" in c for c in calls))
-                self.assertTrue(any("--disable-auto" in c for c in calls))
+                self.assertTrue(any("--disable-auto" in c for c in self.run_step.calls()))
 
-    def test_the_hold_is_the_apps(self) -> None:
+    def test_auto_merge_is_turned_off_with_the_apps_token(self) -> None:
         """#45/AC-6"""
-        at = TEXT[TEXT.index("- name: o argos:hold, quando o Argos não libera o merge") :]
+        at = TEXT[TEXT.index("- name: Turns auto-merge off when the Argos does not release the pull request") :]
         self.assertIn("GH_TOKEN: ${{ steps.app.outputs.token || github.token }}", at[: at.index("run: |")])
 
     def test_an_erodos_fix_leaves_the_decision_to_the_next_review(self) -> None:
@@ -235,15 +231,7 @@ class Hold(unittest.TestCase):
         self.assertEqual(self.run_step.calls(), [])
 
 
-class Merge(unittest.TestCase):
-    def test_auto_merge_needs_an_approve_with_no_blocker_and_no_fix(self) -> None:
-        """#45/AC-1 #45/AC-7: the Decisor is not in the condition."""
-        cond = condition("- name: o merge, quando o Argos aprova com 0 bloqueantes")
-        self.assertIn("steps.argos.outputs.verdict == 'approve'", cond)
-        self.assertIn("steps.argos.outputs.blocking == '0'", cond)
-        self.assertIn("steps.argos.outputs.fixed != 'true'", cond)
-        self.assertNotIn("decision", cond)
-
+class Push(unittest.TestCase):
     def test_the_erodos_pushes_with_the_apps_token_only(self) -> None:
         """#45/AC-7"""
         self.assertIn("ARGOS_PUSH_TOKEN: ${{ steps.push.outputs.token }}", TEXT)

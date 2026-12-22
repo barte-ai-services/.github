@@ -53,28 +53,31 @@ name: argos
 #     vêm do head do PR: o script é baixado do commit deste reusable (job.workflow_sha) para o $RUNNER_TEMP, e o
 #     conteúdo vem da main da forge e das fontes, num commit fixado. Parecer herdado pula esses passos.
 #
-# Quem decide o merge é o parecer do Argos, e não o Decisor (decisão do Fernando de 12/11/2026, em
-# barte-ai-services/.github#45):
-#   - approve com 0 bloqueantes e warnings: o Erodos faz uma rodada de autofix dos warnings mecânicos
-#     (kind como), num commit que o app empurra para a branch do PR. Esse commit dispara o CI e uma nova
-#     revisão, e é ela que decide;
-#   - approve com 0 bloqueantes, sem warnings ou depois da rodada: cada warning que sobrou vira uma issue de
-#     follow-up no repositório do PR, ligada a ele, e o auto-merge é ligado. Não há hold;
-#   - qualquer outro parecer publicado (bloqueante, request_changes, comment): argos:hold;
-#   - sem parecer publicado (o Argos falhou ou não rodou, ou o comentário não saiu): sem hold. O job falha, num
-#     check vermelho que se re-executa, e o label e o auto-merge ficam como estão (#100).
-# O Decisor ainda pergunta ao Clef o risco e as probabilidades, e a resposta vai no parecer, só como
-# informação.
+# What the opinion does to the merge (barte-ai-services/.github#45, #116):
+#   - approve with 0 blockers and warnings: the Erodos does one autofix round of the mechanical warnings (kind como),
+#     in a commit the app pushes to the PR's branch. That commit starts the CI and a new review, which decides;
+#   - approve with 0 blockers, without warnings or after the round: each warning left becomes a follow-up issue in the
+#     PR's repository, linked to it, and `argos/verdict` is green. The `merge` job then turns auto-merge on, if
+#     argos_merge_gate.py allows it;
+#   - any other published opinion (a blocker, request_changes, comment): `argos/verdict` is red, and auto-merge is
+#     turned off if it was on;
+#   - no published opinion (the Argos failed or did not run, or the comment did not go out): the job fails, in a red
+#     check that can be re-run, and auto-merge stays as it is (#100).
+# The Decisor asks the Clef for the risk and the probabilities. Its answer stops the bots, not people (#116): only
+# `auto_merge` lets a bot merge. With `hold_for_human`, or no answer, `argos/verdict` stays green on the approve and a
+# person merges.
+# `argos:hold` is a person's label (#116): this workflow neither adds it nor takes it off on an approve, and no bot
+# merges a PR that carries it. One exception, from #108: the verdict puts it back when someone who is not an admin
+# took it off.
 #
-# O auto-merge (squash) é ligado com o token do app do Argos: o GitHub faz o merge quando os checks
-# obrigatórios do ruleset passam, e não antes. O token tem de ser o do app, e não o github.token: um merge
-# feito pelo github.token não dispara os workflows da main, e um push dele (o do Erodos) não dispararia a nova
-# revisão. Num repo com o auto-merge desligado (o template), ou sem o app, o passo avisa e o PR espera um
-# humano. Para desligar num repo, o caller passa auto-merge: false; para desligar o autofix, fix: false. O app
-# precisa de Contents: write e Pull requests: write. Os follow-ups saem com o token do app quando ele tem
-# Issues: write; senão, com o github.token, porque o caller dá issues: write, que o workflow exige; se o
-# follow-up falha, fica listado no parecer e o merge segue igual. O hold, quando existe, é aplicado e removido
-# pelo app.
+# The auto-merge (squash) is turned on with the Argos app's token: GitHub merges when the ruleset's required checks
+# pass, and not before. The token has to be the app's, and not the github.token: a merge made by the github.token
+# does not start the workflows of main, and a push of it (the Erodos's) would not start the new review. In a repo with
+# auto-merge off (the template), or without the app, the step warns and the PR waits for a person. To turn it off in a
+# repo, the caller passes auto-merge: false; to turn the autofix off, fix: false. The app needs Contents: write and
+# Pull requests: write. The follow-ups go out with the app's token when it has Issues: write; if not, with the
+# github.token, because the caller gives issues: write, which the workflow requires; if a follow-up fails, it is
+# listed in the opinion and the merge goes on.
 #
 # Precisa da variable de org CLOUDFLARE_ACCOUNT_ID e do secret CLOUDFLARE_API_TOKEN (escopo Workers AI).
 # Sem eles, ou com o Clef fora, a decisão é hold_for_human, e a review sai do mesmo jeito.
@@ -215,7 +218,8 @@ name: argos
 # #108: the argos/verdict check. The reusable's `verdict` job turns the Argos's opinion into the check run
 # `argos/verdict`, with the rule the Backstage had in its own caller: green only with the Argos's approve of the
 # current head with 0 blockers (or of a commit the head only merges the base into), and no `argos:hold`, or when an
-# admin lifted the hold after the Argos last spoke. A caller that calls this workflow gets the check without
+# admin lifted the hold after the Argos last spoke (no bot adds the hold since #116: to overrule the Argos, an admin
+# adds the label and takes it off). A caller that calls this workflow gets the check without
 # copying a script. What the caller has to do:
 #   - give `checks: write` besides the `contents: read` and `pull-requests: write` it gives today (the `verdict`
 #     job creates the check run, and a reusable job that asks for more than the caller gives fails);
@@ -244,7 +248,7 @@ on:
         type: string
         default: ""
       auto-merge:
-        description: "Liga o auto-merge do PR quando o Argos aprova com 0 bloqueantes."
+        description: "Liga o auto-merge do PR quando o Argos aprova com 0 bloqueantes, o Decisor responde auto_merge e ninguém segura o PR."
         type: boolean
         default: true
       fix:
@@ -313,13 +317,19 @@ jobs:
     # Vazio, o input vira null e o job não declara environment. A doc não diz o que um environment vazio faz; (#50)
     # null é o valor de uma expressão que deixa o campo sem valor. (#50)
     environment: ${{ inputs.environment || null }}
+    # What the merge job's condition reads (#116).
+    outputs:
+      inherited: ${{ steps.inherit.outputs.inherited }}
+      verdict: ${{ steps.argos.outputs.verdict }}
+      blocking: ${{ steps.argos.outputs.blocking }}
+      fixed: ${{ steps.argos.outputs.fixed }}
     # #112: only what the steps below use, and never `checks: write`: this token reaches the Argos and Erodos
-    # container as GH_TOKEN, and with it the model could publish a green `argos/verdict`. The Erodos's push and
-    # the merge use the app's token, which does not depend on these.
+    # container as GH_TOKEN, and with it the model could publish a green `argos/verdict`. The Erodos's push uses
+    # the app's token, which does not depend on these.
     permissions:
       # The checkout, and the lenses' script read from this reusable's commit (#112).
       contents: read
-      # The opinion comment, the PR's labels and argos:hold when the org has no app, and the Argos's reads (#112).
+      # The opinion comment and turning auto-merge off when the org has no app, and the Argos's reads (#112).
       pull-requests: write
       # The follow-up issues, opened with this token while the app has no Issues: write (#112).
       issues: write
@@ -361,7 +371,7 @@ jobs:
           private-key: ${{ inputs.environment != '' && secrets.ARGOS_APP_PRIVATE_KEY || inputs.environment == '' && secrets.argos-app-private-key || '' }}
 
       # The Erodos's push gets a token of its own: contents: write on this repository only. The app's
-      # full token (pull requests, the hold, the opinion) never enters the container where the model reads
+      # full token (pull requests, the opinion) never enters the container where the model reads
       # the PR.
       - name: o token do push do Erodos, só com escrita no conteúdo deste repositório
         id: push
@@ -1101,24 +1111,18 @@ jobs:
             gh pr comment "$PR" -R "$REPO" --body-file "$body"
           fi
 
-      # O Argos é quem decide o merge, pelo parecer, e não o Decisor. approve com 0 bloqueantes libera: o label
-      # sai. Qualquer outro parecer publicado (um bloqueante, request_changes, comment, uma checagem vermelha)
-      # segura: o PR ganha o label argos:hold e o auto-merge sai, se alguém o tinha ligado. O auto-merge.yml da
-      # org não liga o auto-merge num PR com esse label. Quando o Erodos empurrou um commit num approve, a
-      # revisão desse commit decide, e o label fica como está. Sem parecer publicado, sem hold: o passo só roda
-      # se o Argos terminou com sucesso e o parecer foi para o PR. Se o Argos cai (cota, erro do modelo, saída
-      # inválida, sem token) ou um passo antes dele falha, este passo é pulado, o job falha e o "Re-run" faz a
-      # revisão de novo; o label e o auto-merge ficam como estavam. O caminho do segredo e do diff cortado
-      # publica um parecer fixo, e esse segura. Este passo roda antes de o job terminar, e o check do Argos só
-      # fica verde no fim: o GitHub não tem como mesclar entre os dois.
-      - name: o argos:hold, quando o Argos não libera o merge
-        # An inherited opinion leaves the label as it is, held or lifted.
+      # Any published opinion other than an approve with 0 blockers turns auto-merge off, if someone had turned it on.
+      # `argos:hold` is a person's label, and this step does not touch it (#116). When the Erodos pushed a commit on an
+      # approve, the review of that commit decides. With no published opinion the step does not run: if the Argos fails
+      # (quota, model error, invalid output, no token) or a step before it does, the job fails and "Re-run" reviews
+      # again (#100). The path of the leaked secret and of the cut diff publishes a fixed opinion, which counts here.
+      - name: Turns auto-merge off when the Argos does not release the pull request
+        # An inherited opinion leaves auto-merge as it is.
         if: >-
           steps.argos.outcome == 'success'
           && steps.publish.outcome == 'success'
           && steps.inherit.outputs.inherited != 'true'
         env:
-          # O próprio Argos aplica e remove o hold: o token do app, e o do job só onde a org não tem o app.
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           REPO: ${{ github.repository }}
           VERDICT: ${{ steps.argos.outputs.verdict }}
@@ -1126,51 +1130,22 @@ jobs:
           FIXED: ${{ steps.argos.outputs.fixed }}
           DECISION: ${{ steps.argos.outputs.decision }}
         run: |
-          label="argos:hold"
-          # Defence in depth: with no verdict there is no opinion, and no opinion holds nothing.
+          # Defence in depth: with no verdict there is no opinion, and no opinion changes nothing.
           if [ -z "$VERDICT" ]; then
-            echo "::error::o hold não roda sem parecer: o Argos não deu verdict, e o label e o auto-merge ficam como estão"
+            echo "::error::o Argos não deu verdict: sem parecer, o auto-merge fica como está"
             exit 1
           fi
           if [ "$VERDICT" = approve ] && [ "$BLOCKING" = 0 ]; then
             if [ "$FIXED" = true ]; then
               echo "o Erodos empurrou um commit: a revisão dele decide" >> "$GITHUB_STEP_SUMMARY"
-              exit 0
             fi
-            gh pr edit "$PR" -R "$REPO" --remove-label "$label" >/dev/null 2>&1 || true
-            echo "o Argos libera o merge" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          gh label create "$label" -R "$REPO" --color B60205 \
-            --description "O Argos segurou o PR: o auto-merge fica desligado até uma revisão aprovar" >/dev/null 2>&1 || true
-          gh pr edit "$PR" -R "$REPO" --add-label "$label" >/dev/null
           if [ "$(gh pr view "$PR" -R "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" = true ]; then
             gh pr merge "$PR" -R "$REPO" --disable-auto >/dev/null
             echo "auto-merge desligado" >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "o Argos segura o PR (verdict \`${VERDICT:-?}\`, ${BLOCKING:-?} bloqueante(s), decisor \`${DECISION:-?}\`): label $label" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: o merge, quando o Argos aprova com 0 bloqueantes
-        # An inherited opinion leaves auto-merge as it is, like the hold: the label may be on the PR.
-        if: >-
-          inputs.auto-merge
-          && steps.inherit.outputs.inherited != 'true'
-          && steps.argos.outputs.verdict == 'approve'
-          && steps.argos.outputs.blocking == '0'
-          && steps.argos.outputs.fixed != 'true'
-        env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::warning::o Argos aprova, mas o app do Argos não deu token: o PR espera um humano"
-            exit 0
-          fi
-          if gh pr merge "$PR" -R "$REPO" --squash --auto --match-head-commit "$HEAD" 2> "$RUNNER_TEMP/merge.err"; then
-            echo "auto-merge ligado: o PR entra quando os checks obrigatórios passarem" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::warning::o auto-merge não foi ligado, e o PR espera um humano: $(head -n1 "$RUNNER_TEMP/merge.err")"
-          fi
+          echo "o Argos não libera o PR (verdict \`${VERDICT:-?}\`, ${BLOCKING:-?} bloqueante(s), decisor \`${DECISION:-?}\`)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: o resumo
         env:
@@ -1185,7 +1160,7 @@ jobs:
             echo "### Argos"
             echo "verdict \`$VERDICT\` · $BLOCKING blocking · modo \`$MODE\`"
             echo
-            echo "Decisor (informação, não segura o merge): \`$DECISION\`"
+            echo "Decisor (só \`auto_merge\` deixa um bot fazer o merge): \`$DECISION\`"
             if [ "$INHERITED" = true ]; then
               echo
               echo "Parecer herdado de \`$REVIEWED\`: o head só mescla a base, e o diff do PR contra ela é o mesmo."
@@ -1291,3 +1266,89 @@ jobs:
             -f output[title]="argos/verdict: $conclusion" \
             -f output[summary]="$reason"
           echo "argos/verdict: $conclusion: $reason"
+
+  # The merge (#116). A job of its own, after `verdict`: the review job used to turn auto-merge on before
+  # `argos/verdict` was published, on the CI's own approve. A failed or skipped verdict skips it, and so does an
+  # inherited opinion, which leaves auto-merge as it is. The gate reads the live pull request again: the head, the
+  # base, argos:hold, the Decisor and the review sessions.
+  merge:
+    needs: [review, verdict]
+    if: >-
+      inputs.auto-merge
+      && needs.verdict.result == 'success'
+      && needs.review.outputs.inherited != 'true'
+      && needs.review.outputs.verdict == 'approve'
+      && needs.review.outputs.blocking == '0'
+      && needs.review.outputs.fixed != 'true'
+    # Where the app's key is an environment secret, as in the review job.
+    environment: ${{ inputs.environment || null }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # One at a time per pull request; the gate reads the live head, so the order does not matter.
+    concurrency:
+      group: argos-merge-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    # No more than every caller gives: a job that asks for more keeps the whole workflow from starting. The merge
+    # itself uses the app's token.
+    permissions:
+      # The gate, read from this reusable's commit.
+      contents: read
+      # The pull request, its comments and their edits.
+      pull-requests: read
+    env:
+      HAS_APP_KEY: ${{ (inputs.environment != '' && secrets.ARGOS_APP_PRIVATE_KEY || inputs.environment == '' && secrets.argos-app-private-key || '') != '' }}
+    steps:
+      - name: The Argos app's token, when the org has the app
+        id: app
+        if: vars.ARGOS_APP_ID != '' && env.HAS_APP_KEY == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ vars.ARGOS_APP_ID }}
+          private-key: ${{ inputs.environment != '' && secrets.ARGOS_APP_PRIVATE_KEY || inputs.environment == '' && secrets.argos-app-private-key || '' }}
+          permission-contents: write
+          permission-pull-requests: write
+      # The scripts come from the commit of this reusable, never from the PR (same as the verdict's).
+      - name: The gate, from the commit of this reusable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::o commit deste reusable não veio como SHA de 40 hex (job.workflow_sha)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/argos-merge-gate-bin"
+          for script in argos_merge_gate.py argos_verdict.py; do
+            gh api "repos/barte-ai-services/.github/contents/.github/scripts/$script?ref=$WORKFLOW_SHA" \
+              -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/argos-merge-gate-bin/$script"
+          done
+      - name: Merges only what the gate allows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -z "$APP_TOKEN" ]; then
+            echo "::warning::o Argos aprova, mas o app do Argos não deu token: o PR espera um humano"
+            exit 0
+          fi
+          answer="$(python3 -I "$RUNNER_TEMP/argos-merge-gate-bin/argos_merge_gate.py")" || true
+          echo "argos merge gate: ${answer:=wait the gate did not run}" | tee -a "$GITHUB_STEP_SUMMARY"
+          export GH_TOKEN="$APP_TOKEN"
+          if [ "${answer%% *}" = approve ]; then
+            if gh pr merge "$PR" -R "$REPO" --squash --auto --match-head-commit "$HEAD" 2> "$RUNNER_TEMP/merge.err"; then
+              echo "auto-merge ligado: o PR entra quando os checks obrigatórios passarem" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::o auto-merge não foi ligado, e o PR espera um humano: $(head -n1 "$RUNNER_TEMP/merge.err")"
+            fi
+            exit 0
+          fi
+          # An earlier head may have turned it on.
+          if [ "$(gh pr view "$PR" -R "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')" = true ]; then
+            gh pr merge "$PR" -R "$REPO" --disable-auto >/dev/null
+            echo "auto-merge desligado" >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""A fake `gh` for argos_merge_gate_test.py (#116, #168): it answers from the JSON file in FAKE_GH_STATE.
+
+Each call is appended to FAKE_GH_LOG with the token it ran under. A call it does not know fails, so
+that a test never passes on an answer the forge would not give. It is a committed executable because a
+temporary directory may be noexec.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+args = sys.argv[1:]
+call = " ".join(args)
+with open(os.environ["FAKE_GH_STATE"], encoding="utf-8") as handle:
+    state = json.load(handle)
+with open(os.environ["FAKE_GH_LOG"], "a", encoding="utf-8") as log:
+    log.write(f"gh {call} [token={os.environ.get('GH_TOKEN', '')}]\n")
+
+
+def answer(value: object) -> None:
+    """Print the JSON, through the real jq when the call has --jq, and stop."""
+    text = json.dumps(value)
+    if "--jq" in args:
+        query = args[args.index("--jq") + 1]
+        text = subprocess.run(["jq", "-r", query], input=text, capture_output=True, text=True, check=True).stdout.rstrip("\n")
+    print(text)
+    sys.exit(0)
+
+
+def fail(message: str) -> None:
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+for denied in state.get("deny", []):
+    if denied in call:
+        fail("gh: Resource not accessible by integration (HTTP 403)")
+
+if call.startswith("repo list"):
+    answer([{"name": "r"}])
+if call.startswith("pr list"):
+    answer(state["list"])
+if call.startswith("pr view"):
+    answer({"autoMergeRequest": {} if state.get("auto") else None})
+if call.startswith(("pr merge", "pr update-branch")):
+    sys.exit(0)
+if call.startswith("api graphql"):
+    answer([{"data": {"node": {"author": {"login": "argos-by-ahrena"}, "userContentEdits": {"nodes": [{"editor": {"login": e}} for e in state.get("editors", [])]}}}}])
+path = next((a for a in args if a.startswith("repos/")), "")
+if path == "repos/o/r":
+    answer({"allow_auto_merge": True, "allow_merge_commit": False, "allow_squash_merge": True, "default_branch": "main"})
+if re.fullmatch(r"repos/o/r/pulls/\d+", path):
+    answer(state["pull"])
+if re.fullmatch(r"repos/o/r/issues/\d+/comments", path):
+    answer([state["comments"]])
+if match := re.fullmatch(r"repos/o/r/collaborators/(.+)/permission", path):
+    if match.group(1) not in state["permissions"]:
+        fail("gh: Not Found (HTTP 404)")
+    answer({"permission": state["permissions"][match.group(1)]})
+if path.startswith("repos/o/r/actions/workflows/argos.yml/runs?"):
+    if f"head_sha={state['pull']['head']['sha']}" not in path:
+        answer({"total_count": 0, "workflow_runs": []})
+    answer({"total_count": len(state["runs"]), "workflow_runs": [{k: v for k, v in r.items() if k != "jobs"} for r in state["runs"]]})
+if match := re.match(r"repos/o/r/actions/runs/(\d+)/jobs", path):
+    answer({"jobs": next(r["jobs"] for r in state["runs"] if r["id"] == int(match.group(1)))})
+if re.fullmatch(r"repos/o/r/commits/\w+", path):
+    answer({"sha": "f" * 40, "parents": [{"sha": "1"}] * state.get("parents", 1)})
+fail(f"fake gh: unknown call: {call}")

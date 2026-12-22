@@ -300,11 +300,11 @@ class Workflow(unittest.TestCase):
         self.assertRegex(argos, re.escape('if [ "$INHERITED" = true ]; then'))
         self.assertLess(argos.index("INHERITED_VERDICT"), argos.index("docker run"))
 
-    def test_the_comment_and_the_hold_stay_as_they_are(self) -> None:
+    def test_the_comment_and_auto_merge_stay_as_they_are(self) -> None:
         guard = "steps.inherit.outputs.inherited != 'true'"
         self.assertIn(guard, self.step("o parecer, no PR"))
-        self.assertIn(guard, self.step("o argos:hold"))
-        self.assertIn(guard, self.step("o merge, quando"))
+        self.assertIn(guard, self.step("Turns auto-merge off"))
+        self.assertIn("needs.review.outputs.inherited != 'true'", self.text[self.text.index("\n  merge:\n") :])
 
     def test_only_the_app_comment_is_inherited(self) -> None:
         """#39/AC-2: github-actions[bot] is any workflow of the repo."""
