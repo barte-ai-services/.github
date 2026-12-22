@@ -24,6 +24,9 @@ Trivy (disco cheio, falha ao baixar o banco) é só aviso no relatório e falha 
 
 O Trivy roda da imagem `aquasec/trivy`, fixada por versão e digest em `trivy.sh`. Exceções: um `.trivyignore` do
 repositório (input `ignorefile`), um id por linha, lido quando existe.
+Com `ignorefile: .trivyignore.yaml`, cada exceção leva o caminho e o motivo (`statement`). Pastas que não chegam a uma
+conta, como dados de teste e o ambiente do emulador, saem do scan pelo input `skip-dirs`: globs separados por espaço,
+como `**/tests/testdata` (backstage#2534).
 
 ## Ativação
 

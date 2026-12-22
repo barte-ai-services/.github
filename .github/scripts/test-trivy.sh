@@ -54,6 +54,13 @@ touch "$work/.trivyignore"
 check "ignorefile passed when present" 0 SCAN=image TARGETS="app:ci"
 expect "$work/log" "--ignorefile /work/.trivyignore"
 rm "$work/.trivyignore"
+# backstage#2534: skip-dirs, one flag per glob, and nothing outside the workspace
+check "skip-dirs passed one by one" 0 SCAN=config TARGETS="terraform" SKIP_DIRS="**/tests/testdata **/environments/local"
+expect "$work/log" "--skip-dirs \*\*/tests/testdata --skip-dirs \*\*/environments/local"
+check "no skip-dirs, no flag" 0 SCAN=config TARGETS="terraform"
+grep -q -- --skip-dirs "$work/log" && { echo "FAIL skip-dirs flag without the input"; fail=1; }
+check "skip-dirs with .. is refused" 2 SCAN=config TARGETS="terraform" SKIP_DIRS="../x"
+check "skip-dirs with a shell char is refused" 2 SCAN=config TARGETS="terraform" SKIP_DIRS='a;rm'
 # inputs validated
 check "unknown scan" 2 SCAN=fs TARGETS="."
 check "bad exit-code" 2 SCAN=image TARGETS="a" EXIT_CODE=2
