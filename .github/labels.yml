@@ -95,4 +95,7 @@
 # --- review ---
 - name: "argos:hold"
   color: "B60205"
-  description: "O Argos segurou o PR: o auto-merge fica desligado até uma revisão aprovar"
+  description: "Uma pessoa segura o PR: nenhum bot faz o merge até uma pessoa tirar o label"
+- name: "argos:second-review"
+  color: "FBCA04"
+  description: "O Decisor viu um risco ou não respondeu: o PR entra e fica marcado para a segunda revisão"

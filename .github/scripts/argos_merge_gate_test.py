@@ -1,0 +1,921 @@
+"""No bot merges a pull request the Argos, or a person, has not released (#116, #168).
+
+Runs argos_merge_gate.py, the merge job of .github/workflows/argos.yml and the herald's step of
+.github/workflows/auto-merge.yml, read as text, against the fake `gh` of argos-merge-gate-fake/.
+Standard library only; needs bash and jq on the PATH.
+
+    python3 -m unittest discover -s .github/scripts -p argos_merge_gate_test.py -v
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+import argos_verdict
+from argos_permissions_test import jobs, permissions
+from test_argos_release import TEXT, step
+
+# Any: JSON in the shape of the GitHub API's answers, built here for the fake gh.
+Json = dict[str, Any]
+
+HERE = Path(__file__).resolve().parent
+GATE = HERE / "argos_merge_gate.py"
+CASES = HERE / "argos-verdict-cases"
+# <name>.expected is the answer of argos-verdict.jq. The gate says more on these: the Decisor did not answer auto_merge, or
+# only a session approved.
+STRICTER = {
+    "ac3-ci-approve-on-head": "approve-with-risk", "ac3-session-approve-full-sha": "wait", "ac3-session-approve-on-head": "wait",
+    "ac4-session-approve-old-head": "wait",
+}
+HERALD = (HERE.parent / "workflows" / "auto-merge.yml").read_text(encoding="utf-8")
+HERALD_STEP = "- name: liga o auto-merge nos PRs abertos"
+MERGE_STEP = "- name: Merges only what the gate allows"
+REVIEW_STEP = "- name: o Argos lê o PR"
+PUBLISH_STEP = "- name: o parecer, no PR"
+AUTO_OFF_STEP = "- name: Turns auto-merge off when the Argos does not release the pull request"
+
+HEAD = "f6e6c0a9d383516c16f809da82e892e23eb7f736"
+OLD = "1234567" + "0" * 33
+APP = "argos-by-ahrena[bot]"
+AUTO_MERGE = "auto_merge: risco=low, auto_merge=0.97, regressão=0.05"
+# The text names auto_merge too, as the real one does: only the word before the colon is the decision.
+HOLD_FOR_HUMAN = "hold_for_human: risco=medium, auto_merge=0.16, regressão=0.30"
+# Every answer of the Decisor that is not auto_merge, and what is no answer.
+RISKS = (HOLD_FOR_HUMAN, "hold_for_human: sem decisor")
+NO_DECISION = ("—", None, "", "auto_merge_later: x")
+
+
+def ci(verdict: str = "approve", decision: str | None = AUTO_MERGE, blocking: int = 0, commit: str = HEAD) -> Json:
+    """The CI Argos's comment, in the shape the runtime publishes."""
+    decisor = "" if decision is None else f"  ·  **Decisor:** `{decision}`"
+    body = (
+        f"<!-- ahrena-review -->\n## Ahrena · Code Review\n\n**Verdict:** `{verdict}`{decisor}\n\n"
+        f"🔴 **{blocking}** bloqueantes · 🟡 **2** warnings\n\n<sub>commit {commit} · modo comment</sub>\n"
+    )
+    at = "2026-12-21T10:12:00Z"
+    return {"user": {"login": APP}, "node_id": "N", "body": body, "created_at": at, "updated_at": at}
+
+
+def session(verdict: str, commit: str = HEAD[:7], at: str = "2026-12-21T10:07:27Z", login: str = "writer") -> Json:
+    body = f"<!-- ahrena-review:5:{commit} verdict={verdict} -->\n\nopinion\n"
+    return {"user": {"login": login}, "node_id": "S", "body": body, "created_at": at, "updated_at": at}
+
+
+def run(number: int = 1, status: str = "completed", argos: str | None = "success", verdict: str | None = "success") -> Json:
+    """An Argos run of the head; verdict None is a caller pinned to a version without the verdict job."""
+    names = {"argos / argos": argos, "argos / verdict": verdict}
+    return {
+        "id": number, "event": "pull_request", "status": status, "conclusion": "success" if status == "completed" else None,
+        "run_started_at": f"2026-12-21T10:{number:02d}:00Z",
+        "jobs": [{"name": n, "conclusion": c, "status": "completed"} for n, c in names.items() if c is not None],
+    }
+
+
+def empty(number: int, conclusion: str) -> Json:
+    """A run that ended before any job was created."""
+    return {**run(number, argos=None, verdict=None), "conclusion": conclusion}
+
+
+# Any: each change replaces one JSON value of the fake state, of any shape.
+def state(**changes: Any) -> Json:
+    """A pull request every bot may merge, with the changes a test makes to it."""
+    pull = {
+        "state": "open", "draft": False, "labels": [], "user": {"login": "writer"},
+        "head": {"sha": HEAD, "repo": {"full_name": "o/r"}},
+        "base": {"ref": "main", "repo": {"full_name": "o/r", "default_branch": "main"}},
+    }
+    pull.update(changes.pop("pull", {}))
+    base: Json = {"pull": pull, "comments": [ci()], "permissions": {"writer": "write"}, "runs": [run()], "auto": False}
+    base.update(changes)
+    return base
+
+
+# Who may have turned auto-merge on: a person, a bot, and an answer that does not say.
+ENABLERS = ("User", "Bot", True)
+
+
+def bump(author: str = "dependabot[bot]", committer: str = "web-flow", verified: bool = True, sha: str = HEAD) -> Json:
+    """A commit as Dependabot pushes it: GitHub commits and signs it."""
+    return {"sha": sha, "author": {"login": author}, "committer": {"login": committer}, "commit": {"verification": {"verified": verified}}}
+
+
+# Any: each field replaces one JSON value of the pull request, of any shape.
+def dependabot(*commits: Json, **pull: Any) -> Json:
+    """A Dependabot pull request: the Argos never reviews it."""
+    return state(comments=[], runs=[], commits=list(commits), pull={"user": {"login": "dependabot[bot]"}, **pull})
+
+
+def held() -> Json:
+    return {"labels": [{"name": "argos:hold"}]}
+
+
+def recorded() -> Json:
+    return {"labels": [{"name": "argos:second-review"}]}
+
+
+def based_on(branch: str) -> Json:
+    return {"base": {"ref": branch, "repo": {"full_name": "o/r", "default_branch": "main"}}}
+
+
+NOT_ONLY_DEPENDABOT = {
+    "held": dependabot(bump(), **held()), "stacked": dependabot(bump(), **based_on("feat/parent")),
+    "a writer's commit": dependabot(bump(sha=OLD), bump(author="writer", committer="writer")),
+    "a writer's commit under Dependabot's name, signed": dependabot(bump(sha=OLD), bump(committer="writer")),
+    "unsigned": dependabot(bump(verified=False)), "no account": dependabot({**bump(), "author": None}),
+    "no commit": dependabot(), "the list is of another head": dependabot(bump(sha=OLD)),
+    "more commits than the API lists": dependabot(*[bump()] * 250),
+    "commits not readable": {**dependabot(bump()), "deny": ["pulls/5/commits"]},
+}
+
+
+# What a review said about a Dependabot head, for its own commits no longer to be enough.
+DEPENDABOT_REFUSED = {
+    "a session asked for changes": [session("request-changes")], "the CI Argos asked for changes": [ci("request_changes", blocking=1)],
+    "the CI Argos only commented": [ci("comment")], "the session after a CI approve": [ci(), session("request-changes")],
+}
+
+
+class Forge(unittest.TestCase):
+    """Runs a script with the fake gh first on the PATH."""
+
+    git_env: dict[str, str] = {}
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.log = self.root / "log"
+
+    def execute(self, command: list[str], given: Json, **env: str) -> subprocess.CompletedProcess[str]:
+        (self.root / "state.json").write_text(json.dumps(given))
+        self.log.write_text("")
+        base = {
+            "PATH": f"{HERE / 'argos-merge-gate-fake'}:{os.environ['PATH']}",
+            "FAKE_GH_STATE": str(self.root / "state.json"), "FAKE_GH_LOG": str(self.log),
+            "RUNNER_TEMP": str(self.root), "GITHUB_STEP_SUMMARY": str(self.root / "summary"),
+            "GITHUB_WORKSPACE": str(HERE.parents[1]), "GH_TOKEN": "job",
+            "REPO": "o/r", "PR": "5", "HEAD": HEAD,
+        }
+        return subprocess.run(command, env={**base, **env}, capture_output=True, text=True)
+
+    def writes(self) -> list[str]:
+        """The calls that change something."""
+        return [c for c in self.log.read_text().splitlines() if re.search(r"^gh (pr (merge|edit|update-branch)|label)|-label|/labels| -X ", c)]
+
+    def fetch_from(self, origin: Path) -> None:
+        """What git fetches from the repository comes from this directory."""
+        config = self.root / "gitconfig"
+        config.write_text(f'[url "{origin}"]\n  insteadOf = https://github.com/o/r\n[user]\n  name = t\n  email = t@example.com\n')
+        self.git_env = {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def updated_twice(self, resolved: bool = False) -> tuple[Json, str, str]:
+        """A real history: A approved, then M1 and M2, two updates of the branch. The state, A and M1.
+
+        With `resolved`, M2 also changes a file by hand: it is no longer only a merge of the base.
+        """
+        origin = self.root / "origin"
+        self.fetch_from(origin)
+
+        def git(*args: str) -> str:
+            done = subprocess.run(["git", "-C", str(origin), *args], env={**os.environ, **self.git_env}, capture_output=True, text=True, check=True)
+            return done.stdout.strip()
+
+        def commit(name: str) -> str:
+            (origin / name).write_text(name)
+            git("add", name)
+            git("commit", "-qm", name)
+            return git("rev-parse", "HEAD")
+
+        origin.mkdir()
+        git("init", "-q", "-b", "main")
+        commit("base")
+        git("checkout", "-qb", "feat")
+        approved, merges = commit("change"), []
+        for name in ("one", "two"):
+            git("checkout", "-q", "main")
+            base = commit(name)
+            git("checkout", "-q", "feat")
+            git("merge", "-q", "--no-ff", "-m", "update", "main")
+            if resolved and name == "two":
+                (origin / "change").write_text("by hand")
+                git("commit", "-qa", "--amend", "-m", "update")
+            merges.append(git("rev-parse", "HEAD"))
+        # The remote's HEAD is the default branch.
+        git("checkout", "-q", "main")
+        given = state(pull={"head": {"sha": merges[1], "repo": {"full_name": "o/r"}}}, comments=[ci(commit=approved)], listed_head=merges[1])
+        given["graph"] = {merges[1]: {"sha": merges[1], "parents": [{"sha": merges[0]}, {"sha": base}]}}
+        return given, approved, merges[0]
+
+    def imported(self, *merges: str) -> tuple[Json, str]:
+        """A real history made in one go: A changes a file, and each merge adds the base to what came before it.
+
+        A merge is `update` (the base is the second parent), `reversed` (it is the first), or `reversed by hand` (and a
+        file differs from what git makes). The state, with the CI Argos's approve on the last merge, and A.
+        """
+        origin = self.root / "origin"
+        self.fetch_from(origin)
+
+        def commit(ref: str, mark: int, parents: list[int], **files: str) -> str:
+            lines = [f"commit refs/heads/{ref}", f"mark :{mark}", "committer t <t@example.com> 0 +0000", "data 1", "c"]
+            lines += [f"{word} :{parent}" for word, parent in zip(("from", "merge"), parents)]
+            for name, text in files.items():
+                lines += [f"M 100644 inline {name}", f"data {len(text)}", text]
+            return "\n".join(lines) + "\n\n"
+
+        stream = commit("main", 1, [], base="base") + commit("feat", 2, [1], change="change") + commit("main", 3, [1], one="one")
+        last = 2
+        for mark, kind in enumerate(merges, start=4):
+            change = "by hand" if kind == "reversed by hand" else "change"
+            stream += commit("head", mark, [last, 3] if kind == "update" else [3, last], change=change, one="one")
+            last = mark
+
+        def git(*args: str, given: str = "") -> str:
+            command = ["git", "-C", str(origin), *args]
+            return subprocess.run(command, input=given, env={**os.environ, **self.git_env}, capture_output=True, text=True, check=True).stdout.strip()
+
+        origin.mkdir()
+        git("init", "-q", "-b", "main")
+        git("fast-import", "--quiet", given=stream)
+        head = git("rev-parse", "refs/heads/head")
+        given = state(pull={"head": {"sha": head, "repo": {"full_name": "o/r"}}}, comments=[ci(commit=head)], listed_head=head, parents=2)
+        return given, git("rev-parse", "refs/heads/feat")
+
+
+class Gate(Forge):
+    def gate(self, given: Json, **env: str) -> tuple[bool, str]:
+        done = self.execute([sys.executable, "-I", str(GATE)], given, **env)
+        self.assertEqual(len(done.stdout.splitlines()), 1, done.stdout + done.stderr)
+        line = done.stdout.strip()
+        self.assertEqual(done.returncode == 0, line.startswith("approve "), line)
+        return done.returncode == 0, line
+
+    def refused(self, given: Json, why: str, **env: str) -> None:
+        allowed, line = self.gate(given, **env)
+        self.assertFalse(allowed, line)
+        self.assertIn(why, line)
+
+    def allowed(self, given: Json, **env: str) -> None:
+        allowed, line = self.gate(given, **env)
+        self.assertTrue(allowed, line)
+
+    def test_a_clean_approve_is_allowed(self) -> None:
+        """#116/AC-1"""
+        self.allowed(state())
+
+    def test_a_later_ci_approve_does_not_hide_a_session_that_asked_for_changes(self) -> None:
+        """#116/AC-2: infra#665, session at 10:07:27 and CI approve at 10:12:00 on f6e6c0a; each source is judged alone."""
+        self.refused(state(comments=[session("request-changes"), ci()]), "request_changes")
+        self.refused(state(comments=[session("request-changes"), ci(decision=HOLD_FOR_HUMAN)]), "request_changes")
+
+    def test_a_session_that_only_commented_stands_too(self) -> None:
+        """#116/AC-2"""
+        self.refused(state(comments=[session("comment"), ci()]), "comment")
+
+    def test_a_later_session_approve_clears_the_earlier_one(self) -> None:
+        """#116/AC-2"""
+        self.allowed(state(comments=[session("request-changes"), ci(), session("approve", at="2026-12-21T10:20:00Z")]))
+        self.refused(state(comments=[session("approve"), ci(), session("request-changes", at="2026-12-21T10:20:00Z")]), "request_changes")
+
+    def test_a_session_on_another_head_does_not_count(self) -> None:
+        """#116/AC-2"""
+        self.allowed(state(comments=[session("request-changes", commit=OLD[:7]), ci()]))
+
+    def test_only_a_writer_speaks_for_a_session(self) -> None:
+        """#116/AC-2"""
+        self.allowed(state(comments=[session("request-changes", login="stranger"), ci()]))
+        self.refused(state(comments=[session("request-changes"), ci(), session("approve", at="2026-12-21T10:20:00Z", login="stranger")]), "request_changes")
+
+    def test_an_unreadable_session_marker_refuses(self) -> None:
+        """#116/AC-2: a marker with no verdict, as some sessions write, and one with no readable commit."""
+        for marker in (f"<!-- ahrena-review:5:{HEAD[:7]} -->", "<!-- ahrena-review:5:xyz verdict=approve -->"):
+            with self.subTest(marker=marker):
+                comment = session("approve", at="2026-12-21T10:20:00Z")
+                comment["body"] = marker + "\n"
+                self.refused(state(comments=[ci(), comment]), "unreadable")
+
+    def test_a_decision_other_than_auto_merge_releases_the_merge_with_a_risk_to_record(self) -> None:
+        """#116/AC-1: no one waits for a person. The exit code stays 1, so that only a caller that knows the word merges."""
+        for decision in RISKS:
+            with self.subTest(decision=decision):
+                self.assertAnswer("approve-with-risk", state(comments=[ci(decision=decision)]), "hold_for_human")
+                self.assertAnswer("approve", state(comments=[ci(decision=decision)], pull=recorded()), "argos:second-review")
+        inherited = state(comments=[ci(decision=HOLD_FOR_HUMAN, commit=OLD)])
+        self.assertAnswer("stale", inherited, OLD)
+        self.assertAnswer("approve-with-risk", inherited, "hold_for_human", BASE_MERGE_OF=OLD)
+
+    def test_a_missing_or_unreadable_decision_refuses(self) -> None:
+        """#116/AC-1"""
+        for decision in NO_DECISION:
+            for pull in ({}, recorded()):
+                with self.subTest(decision=decision, pull=pull):
+                    self.assertAnswer("wait", state(comments=[ci(decision=decision)], pull=pull), "Decisor")
+
+    def test_the_decisor_does_not_hide_another_refusal(self) -> None:
+        """#116/AC-2: with hold_for_human, whatever else refuses is the reason."""
+        human = ci(decision=HOLD_FOR_HUMAN)
+        others = {
+            "session": state(comments=[session("request-changes"), human]), "hold": state(comments=[human], pull=held()),
+            "moved": state(comments=[human], pull={"head": {"sha": OLD, "repo": {"full_name": "o/r"}}}),
+            "stacked": state(comments=[human], pull=based_on("feat/parent")), "edited": state(comments=[human], editors=["writer"]),
+            "blocking": state(comments=[ci(decision=HOLD_FOR_HUMAN, blocking=1)]), "fixed": state(comments=[ci(decision="fixed: rodada 1")]),
+            "verdict": state(comments=[human], runs=[run(verdict="failure")]), "no run": state(comments=[human], runs=[]),
+        }
+        for name, given in others.items():
+            with self.subTest(name):
+                line = self.gate(given, REQUIRE_RUN="true")[1]
+                self.assertTrue(line.startswith("wait ") and "Decisor" not in line, line)
+
+    def test_a_run_still_going_after_an_approve_of_the_head_is_told_apart(self) -> None:
+        """#116/AC-2: the herald always left a person's auto-merge on here. A failure already known is another refusal."""
+        going = run(2, status="in_progress", argos=None, verdict=None)
+        self.assertAnswer("running", state(runs=[going]), "still running", REQUIRE_RUN="true")
+        self.assertAnswer("running", state(runs=[going], comments=[ci(decision=HOLD_FOR_HUMAN)]), "still running", REQUIRE_RUN="true")
+        self.assertAnswer("running", state(runs=[run(1), going]), "still running", REQUIRE_RUN="true")
+        skipped = run(3, argos="skipped", verdict=None)
+        self.assertAnswer("running", state(runs=[going, skipped]), "still running", REQUIRE_RUN="true")
+        for given in (state(runs=[run(1, verdict="failure"), going]), state(comments=[], runs=[going])):
+            line = self.gate(given, REQUIRE_RUN="true")[1]
+            self.assertTrue(line.startswith("wait "), line)
+
+    def assertAnswer(self, word: str, given: Json, why: str, **env: str) -> None:
+        line = self.gate(given, **env)[1]
+        self.assertEqual(line.split()[0], word, line)
+        self.assertIn(why, line)
+
+    def test_the_ci_verdict_is_an_approve_of_the_head_with_no_blocker(self) -> None:
+        """#116/AC-2"""
+        self.refused(state(comments=[]), "no CI Argos comment")
+        self.refused(state(comments=[session("approve")]), "no CI Argos comment")
+        self.refused(state(comments=[ci("request_changes")]), "not approved")
+        self.refused(state(comments=[ci(blocking=1)]), "not approved")
+        self.refused(state(comments=[ci(), ci("comment")]), "not approved")
+
+    def test_a_comment_edited_by_someone_else_refuses(self) -> None:
+        """#116/AC-2"""
+        self.allowed(state(editors=["argos-by-ahrena"]))
+        self.refused(state(editors=["argos-by-ahrena", "writer"]), "edited")
+
+    def test_an_old_approve_is_stale_until_the_head_is_known_to_only_merge_the_base(self) -> None:
+        given = state(comments=[ci(commit=OLD)])
+        _, line = self.gate(given)
+        self.assertTrue(line.startswith(f"stale {OLD} "), line)
+        self.allowed(given, BASE_MERGE_OF=OLD)
+        self.refused(given, "stale", BASE_MERGE_OF="9" * 40)
+        self.refused(state(comments=[session("request-changes", commit=OLD[:7]), ci(commit=OLD)]), "request_changes", BASE_MERGE_OF=OLD)
+
+    def test_a_session_on_any_commit_the_head_carries_over_counts(self) -> None:
+        """#116/AC-2: A approved, M1 and M2 merge the base, and a session asked for changes on M1."""
+        first = "abcdef0" + "1" * 33
+        given = state(comments=[ci(commit=OLD), session("request-changes", commit=first[:7])])
+        self.refused(given, "request_changes", BASE_MERGE_OF=f"{OLD} {HEAD} {first}")
+        given["comments"].append(session("approve", at="2026-12-21T10:30:00Z"))
+        self.allowed(given, BASE_MERGE_OF=f"{OLD} {HEAD} {first}")
+
+    def test_dependabots_own_commits_are_left_to_its_workflow(self) -> None:
+        """#116/AC-2: never an approve, and only while every commit is Dependabot's, signed by GitHub."""
+        self.assertTrue(self.gate(dependabot(bump()))[1].startswith("dependabot "))
+        for name, given in NOT_ONLY_DEPENDABOT.items():
+            with self.subTest(name):
+                self.assertTrue(self.gate(given)[1].startswith("wait "))
+
+    def test_a_review_that_refuses_a_dependabot_head_counts(self) -> None:
+        """#116/AC-2: what was said about another head, by no writer, or as an approve, leaves it to its workflow."""
+        for name, comments in DEPENDABOT_REFUSED.items():
+            with self.subTest(name):
+                self.assertTrue(self.gate({**dependabot(bump()), "comments": comments})[1].startswith("wait "))
+        for comments in (
+            [session("request-changes", commit=OLD[:7])], [ci("request_changes", blocking=1, commit=OLD)],
+            [session("request-changes", login="stranger")], [ci(), session("approve")],
+        ):
+            self.assertAnswer("dependabot", {**dependabot(bump()), "comments": comments}, "Dependabot")
+
+    def test_the_hold_refuses(self) -> None:
+        """#116/AC-3"""
+        self.refused(state(pull=held()), "argos:hold")
+
+    def test_the_live_state_refuses(self) -> None:
+        self.refused(state(pull={"state": "closed"}), "not open")
+        self.refused(state(pull={"draft": True}), "draft")
+        self.refused(state(pull={"head": {"sha": OLD, "repo": {"full_name": "o/r"}}}), "head moved")
+        self.refused(state(pull={"head": {"sha": HEAD, "repo": None}}), "fork")
+
+    def test_a_base_other_than_the_default_branch_refuses(self) -> None:
+        """#168/AC-1"""
+        self.refused(state(pull=based_on("feat/parent")), "stacked layer")
+
+    def test_what_cannot_be_read_refuses(self) -> None:
+        for denied in ("pulls/5", "issues/5/comments", "graphql", "collaborators"):
+            with self.subTest(denied=denied):
+                self.refused(state(comments=[session("approve"), ci()], deny=[denied]), "could not read")
+
+    def test_a_run_is_read_only_when_asked(self) -> None:
+        self.allowed(state(runs=[run(status="in_progress")]))
+        self.refused(state(runs=[run(status="in_progress")]), "still running", REQUIRE_RUN="true")
+
+    def test_the_run_on_the_head_must_have_completed_well(self) -> None:
+        """#116/AC-2: a caller with the verdict job, and one pinned to a version without it."""
+        refused = {
+            "no run": [], "review failed": [run(argos="failure")], "review cancelled": [run(argos="cancelled")],
+            "only skipped reviews": [run(argos="skipped")], "verdict failed": [run(verdict="failure")],
+            "verdict skipped": [run(verdict="skipped")],
+            "old pin failed": [run(argos="failure", verdict=None)],
+            "a newer label event failed the verdict": [run(1), run(2, argos="skipped", verdict="failure")],
+            "a newer run is queued": [run(1), run(2, status="queued", argos=None, verdict=None)],
+            "the newest run has no job": [run(1), run(2, argos=None, verdict=None)],
+            "the newest run failed to start": [run(1), empty(2, "startup_failure")],
+            "cancelled before any job, after a failed review": [run(1, argos="failure", verdict="failure"), empty(2, "cancelled")],
+            "cancelled before any job, after a failed verdict": [run(1, verdict="failure"), empty(2, "cancelled")],
+            "cancelled with a job": [run(1), {**run(2, argos="cancelled", verdict=None), "conclusion": "cancelled"}],
+        }
+        for name, runs in refused.items():
+            with self.subTest(name):
+                self.refused(state(runs=runs), "Argos", REQUIRE_RUN="true")
+        allowed = {
+            "one run": [run()], "old pin": [run(verdict=None)],
+            "an older failure": [run(1, argos="failure", verdict="failure"), run(2)],
+            "a later label event": [run(1, verdict="failure"), run(2, argos="skipped")],
+            "an old pin with a later skipped run": [run(1, verdict=None), run(2, argos="skipped", verdict=None)],
+            "cancelled before any job, after a good review": [run(1), empty(2, "cancelled"), empty(3, "cancelled")],
+            "cancelled before any job, between a good review and a label event": [run(1), empty(2, "cancelled"), run(3, argos="skipped")],
+        }
+        for name, runs in allowed.items():
+            with self.subTest(name):
+                self.allowed(state(runs=runs), REQUIRE_RUN="true")
+
+    def test_a_head_whose_only_runs_were_cancelled_before_any_job_has_no_review(self) -> None:
+        """#116/AC-2: and while a run is still going, it is waited for."""
+        cancelled = [empty(1, "cancelled"), empty(2, "cancelled")]
+        self.assertAnswer("wait", state(runs=cancelled), "no Argos review ran", REQUIRE_RUN="true")
+        going = run(3, status="in_progress", argos=None, verdict=None)
+        self.assertAnswer("running", state(runs=[*cancelled, going]), "still running", REQUIRE_RUN="true")
+
+    def test_the_job_names_the_callers_use_are_known(self) -> None:
+        """platform-ontology publishes argos/verdict from its own job, next to a skipped job named `argos`."""
+        own = run()
+        own["jobs"][1]["name"] = "argos/verdict"
+        self.allowed(state(runs=[own]), REQUIRE_RUN="true")
+        own["jobs"][1]["conclusion"] = "failure"
+        self.refused(state(runs=[own]), "verdict", REQUIRE_RUN="true")
+
+    def test_the_real_comments_in_the_cases(self) -> None:
+        """#56, #130: argos-verdict-cases/<name>.json, and the first word of the answer in <name>.expected."""
+        inputs = sorted(CASES.glob("*.json"))
+        self.assertGreater(len(inputs), 20)
+        self.assertLessEqual(set(STRICTER), {path.stem for path in inputs})
+        for path in inputs:
+            with self.subTest(path.stem):
+                case = json.loads(path.read_text())
+                pull = {"labels": [{"name": n} for n in case["labels"]], "head": {"sha": case["head"], "repo": {"full_name": "o/r"}}}
+                comments = [{"node_id": "N", **c} for c in case["comments"]]
+                given = state(pull=pull, comments=comments, permissions={w: "write" for w in case["writers"]})
+                _, line = self.gate(given, PR=str(case["pr"]), HEAD=case["head"])
+                expected = STRICTER.get(path.stem) or path.with_suffix(".expected").read_text().strip()
+                self.assertEqual(line.split()[0], expected, line)
+
+
+class ReusableMerge(Forge):
+    """The merge job of argos.yml."""
+
+    def merge(self, given: Json, **env: str) -> list[str]:
+        done = self.attempt(given, **env)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return self.writes()
+
+    def attempt(self, given: Json, **env: str) -> subprocess.CompletedProcess[str]:
+        bin_dir = self.root / "argos-merge-gate-bin"
+        bin_dir.mkdir(exist_ok=True)
+        # Only what the job downloads: a script it forgets is missing here too.
+        job = self.job()
+        for path in HERE.glob("*.*"):
+            if f" {path.name}" in job:
+                (bin_dir / path.name).write_text(path.read_text())
+        script = self.root / "step.sh"
+        script.write_text(step(MERGE_STEP))
+        return self.execute(["bash", "-e", str(script)], given, **{"APP_ID": "1", "APP_TOKEN": "app", **self.git_env, **env})
+
+    def test_a_refusal_that_cannot_turn_auto_merge_off_fails_the_job(self) -> None:
+        """#116/AC-1: who turned it on cannot be read, the forge refuses to turn it off, or the app gave no token."""
+        for denied in (["pulls/5 --jq", "pr view"], ["--disable-auto"]):
+            with self.subTest(denied=denied):
+                done = self.attempt(state(pull=held(), auto="Bot", deny=denied))
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("::error::", done.stdout)
+        done = self.attempt(state(pull=held(), auto="Bot"), APP_TOKEN="")
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("::error::", done.stdout)
+
+    def test_the_job_knows_whether_the_org_has_the_app(self) -> None:
+        self.assertIn("          APP_ID: ${{ vars.ARGOS_APP_ID }}\n", self.job())
+
+    def job(self) -> str:
+        return "\n".join(jobs()["merge"])
+
+    def test_a_clean_approve_merges_that_head_with_the_apps_token(self) -> None:
+        """#116/AC-1"""
+        self.assertEqual(self.merge(state()), [f"gh pr merge 5 -R o/r --squash --auto --match-head-commit {HEAD} [token=app]"])
+
+    def test_infra_665_is_not_merged_and_keeps_its_label(self) -> None:
+        """#116/AC-1 #116/AC-2 #116/AC-3"""
+        self.assertEqual(self.merge(state(comments=[session("request-changes"), ci()])), [])
+        self.assertEqual(self.merge(state(comments=[session("request-changes"), ci(decision=HOLD_FOR_HUMAN)])), [])
+        self.assertEqual(self.merge(state(pull=held())), [])
+
+    def test_a_moved_head_and_a_stacked_layer_are_not_merged(self) -> None:
+        self.assertEqual(self.merge(state(pull={"head": {"sha": OLD, "repo": {"full_name": "o/r"}}})), [])
+        self.assertEqual(self.merge(state(pull=based_on("feat/parent"))), [])
+
+    def test_a_refusal_turns_off_an_auto_merge_already_on(self) -> None:
+        """#116/AC-1: a head approved earlier may have turned it on."""
+        for name, given in {
+            "hold": state(pull=held()), "session": state(comments=[session("request-changes"), ci()]),
+            "session and Decisor": state(comments=[session("request-changes"), ci(decision=HOLD_FOR_HUMAN)]),
+            "moved": state(pull={"head": {"sha": OLD, "repo": {"full_name": "o/r"}}}), "stacked": state(pull=based_on("feat/parent")),
+        }.items():
+            for auto in ENABLERS:
+                with self.subTest(name, auto=auto):
+                    self.assertEqual(self.merge({**given, "auto": auto}), [self.DISABLE])
+
+    DISABLE = "gh pr merge 5 -R o/r --disable-auto [token=app]"
+
+    MERGE = f"gh pr merge 5 -R o/r --squash --auto --match-head-commit {HEAD} [token=app]"
+    LABEL = "gh api repos/o/r/issues/5/labels -f labels[]=argos:second-review [token=app]"
+
+    def test_a_risk_the_decisor_saw_is_recorded_before_the_merge(self) -> None:
+        """#116/AC-1: also when auto-merge is already on. With auto_merge, or with the label there, none is added."""
+        for decision in RISKS:
+            for auto in (False, *ENABLERS):
+                with self.subTest(decision=decision, auto=auto):
+                    self.assertEqual(self.merge(state(comments=[ci(decision=decision)], auto=auto)), [self.LABEL, self.MERGE])
+        self.assertEqual(self.merge(state(comments=[ci(decision=HOLD_FOR_HUMAN)], pull=recorded())), [self.MERGE])
+        self.assertEqual(self.merge(state(pull=recorded())), [self.MERGE])
+
+    def test_a_risk_that_cannot_be_recorded_is_not_merged(self) -> None:
+        """#116/AC-1: the job fails, a bot's auto-merge is turned off, and the one a person turned on stays."""
+        given = state(comments=[ci(decision=HOLD_FOR_HUMAN)], deny=["issues/5/labels"])
+        for auto, then in ((False, []), ("User", []), ("Bot", [self.DISABLE]), (True, [self.DISABLE])):
+            with self.subTest(auto=auto):
+                done = self.attempt({**given, "auto": auto})
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("::error::", done.stdout)
+                self.assertEqual(self.writes(), [self.LABEL, *then])
+
+    def test_an_unreadable_decision_is_not_merged(self) -> None:
+        """#116/AC-1"""
+        self.assertEqual(self.merge(state(comments=[ci(decision=None)])), [])
+        self.assertEqual(self.merge(state(comments=[ci(decision=None)], auto="User")), [self.DISABLE])
+
+    def test_a_session_on_a_commit_the_head_carries_over_counts_with_an_approve_of_the_head(self) -> None:
+        """#116/AC-2: the head only merges the base, and the CI Argos reviewed it again."""
+        given, approved, first = self.updated_twice()
+        head = given["listed_head"]
+        self.assertEqual(self.merge({**given, "comments": [ci(commit=head)]}, HEAD=head), [self.MERGE.replace(HEAD, head)])
+        for commit in (approved, first):
+            with self.subTest(commit=commit[:7]):
+                comments = [session("request-changes", commit=commit[:7]), ci(commit=head)]
+                self.assertEqual(self.merge({**given, "comments": comments, "auto": "User"}, HEAD=head), [self.DISABLE])
+
+    def test_a_head_that_cannot_be_read_is_not_merged(self) -> None:
+        """#116/AC-2: without its parents or its history, a session on an earlier commit may be missed."""
+        self.assertEqual(self.merge(state(deny=["r/commits/"])), [])
+        self.fetch_from(self.root / "missing")
+        self.assertEqual(self.merge(state(parents=2)), [])
+
+    def test_without_the_app_nothing_is_merged(self) -> None:
+        self.assertEqual(self.merge(state(), APP_ID="", APP_TOKEN=""), [])
+
+    def test_the_job_waits_for_a_successful_verdict(self) -> None:
+        """#116/AC-2: a failed or skipped verdict skips the job, by the result and by the implicit success()."""
+        job = self.job()
+        self.assertIn("    needs: [review, verdict]\n", job)
+        cond = " ".join(job[job.index("    if: >-") : job.index("    environment:")].split())
+        for part in (
+            "inputs.auto-merge", "needs.verdict.result == 'success'", "needs.review.outputs.inherited != 'true'",
+            "needs.review.outputs.verdict == 'approve'", "needs.review.outputs.blocking == '0'", "needs.review.outputs.fixed != 'true'",
+        ):
+            self.assertIn(part, cond)
+        self.assertNotRegex(cond, r"always\(\)|failure\(\)|cancelled\(\)|\|\|")
+
+    def test_the_review_job_hands_over_what_the_condition_reads(self) -> None:
+        review = "\n".join(jobs()["review"])
+        for name, source in (("inherited", "inherit"), ("verdict", "argos"), ("blocking", "argos"), ("fixed", "argos")):
+            self.assertIn(f"      {name}: ${{{{ steps.{source}.outputs.{name} }}}}\n", review)
+
+    def test_only_the_merge_job_merges(self) -> None:
+        """#116/AC-2"""
+        for name, lines in jobs().items():
+            code = "\n".join(line for line in lines if not line.strip().startswith("#"))
+            self.assertEqual(len(re.findall(r"gh pr merge .*--auto\b", code)), 1 if name == "merge" else 0, name)
+
+    def test_the_job_asks_for_nothing_an_old_caller_does_not_give(self) -> None:
+        """A reusable that asks for more than its caller grants does not start."""
+        self.assertEqual(permissions(jobs()["merge"]), {"contents": "read", "pull-requests": "read"})
+
+    def test_the_gate_comes_from_the_commit_of_the_reusable(self) -> None:
+        job = self.job()
+        self.assertIn("job.workflow_sha", job)
+        self.assertIn("^[0-9a-f]{40}$", job)
+        self.assertNotIn("actions/checkout", job)
+        # Both callers ask through the script that adds the commits the head carries over, and it runs the gate isolated.
+        self.assertIn("argos-merge-decision.sh", HERALD)
+        self.assertNotIn("argos_merge_gate.py\"", job + HERALD)
+        self.assertIn('python3 -I "$here/argos_merge_gate.py"', (HERE / "argos-merge-decision.sh").read_text(encoding="utf-8"))
+        self.assertIn("environment: ${{ inputs.environment || null }}", job)
+
+
+class ReusableHold(unittest.TestCase):
+    def test_the_reusable_never_adds_or_removes_the_hold(self) -> None:
+        """#116/AC-3: argos:hold is a person's label. The verdict script still puts back one a non-admin removed."""
+        for name, text in {"argos.yml": TEXT, "auto-merge.yml": HERALD}.items():
+            with self.subTest(name):
+                code = "\n".join(line for line in text.splitlines() if not line.strip().startswith("#"))
+                for call in ("argos:hold", "gh pr edit", "gh label", "--remove-label", "DELETE"):
+                    self.assertNotIn(call, code)
+                # The one label the merge adds.
+                self.assertEqual(code.count("/labels"), 1)
+                self.assertEqual(code.count("/labels\" -f 'labels[]=argos:second-review'"), 1)
+
+    def test_the_label_of_a_recorded_risk_is_declared(self) -> None:
+        """#116/AC-1"""
+        self.assertIn('- name: "argos:second-review"\n', (HERE.parent / "labels.yml").read_text(encoding="utf-8"))
+
+    def test_the_decisor_does_not_turn_auto_merge_off_in_the_review_job(self) -> None:
+        """#116/AC-1"""
+        at = TEXT[TEXT.index(AUTO_OFF_STEP) :]
+        self.assertNotIn("DECISION", at[: at.index("\n      - name:")])
+
+    def test_a_non_approval_still_turns_auto_merge_off(self) -> None:
+        self.assertIn("--disable-auto", step(AUTO_OFF_STEP))
+
+
+class Truncated(Forge):
+    """The review of a diff over the cap: its published body has to say what the job decided."""
+
+    def published(self, comment: str) -> str:
+        script = step(REVIEW_STEP)
+        block = script[script.index("# hold-begin") : script.index("# hold-end")]
+        (self.root / "review.json").write_text(json.dumps({"verdict": "approve", "findings": [], "comment": comment}))
+        (self.root / "block.sh").write_text("write_outputs() { :; }\ndiff_truncated=true\n" + block)
+        done = self.execute(["bash", "-e", str(self.root / "block.sh")], state())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        body = json.loads((self.root / "review.json").read_text())["comment"]
+        return f"{body}\n\n<sub>commit {HEAD} · modo comment</sub>\n"
+
+    def test_an_approve_of_a_cut_diff_is_refused_by_the_gate_and_by_the_verdict(self) -> None:
+        """#116/AC-2: the runtime's header said approve and auto_merge, and both scripts read only the body."""
+        real = ci()["body"].split("\n\n<sub>commit")[0]
+        for name, comment in {"with the marker": real, "without the marker": real.removeprefix("<!-- ahrena-review -->\n")}.items():
+            with self.subTest(name):
+                body = self.published(comment)
+                self.assertIn("**Verdict:** `comment`", body)
+                self.assertIn("**Decisor:** `hold_for_human", body)
+                self.assertNotIn("`approve`", body)
+                self.assertIn("🔴 **0** bloqueantes", body)
+                done = self.execute([sys.executable, "-I", str(GATE)], state(comments=[{**ci(), "body": body}]))
+                self.assertTrue(done.stdout.startswith("wait "), done.stdout)
+                review = argos_verdict.Review(body, "2026-12-21T10:12:00Z", trusted=True)
+                self.assertTrue(argos_verdict.readable(review))
+                pull = argos_verdict.PullRequest(draft=False, held=False, head=HEAD, review=review, hold_event=None, argos_result="success")
+                self.assertFalse(argos_verdict.decide(pull).passed)
+
+
+class Publish(Forge):
+    """The step that publishes the opinion."""
+
+    def publish(self, **env: str) -> subprocess.CompletedProcess[str]:
+        (self.root / "review.json").write_text(json.dumps({"comment": "<!-- ahrena-review -->\nopinion"}))
+        script = self.root / "publish.sh"
+        script.write_text(step(PUBLISH_STEP))
+        given = {"AUTHOR": "github-actions[bot]", "MODE": "comment", "VERDICT": "request_changes", "FOLLOWUPS": "", **env}
+        return self.execute(["bash", "-e", str(script)], state(comments=[]), **given)
+
+    def test_an_app_without_a_token_publishes_nothing_and_fails(self) -> None:
+        """#116/AC-2: under another author the app's older approve of the head would still be the one read."""
+        done = self.publish(APP_ID="1", APP_TOKEN="")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("::error::", done.stdout)
+        self.assertNotIn("comment", self.log.read_text())
+
+    def test_with_the_token_or_without_the_app_the_opinion_goes_out(self) -> None:
+        for name, env in {"token": {"APP_ID": "1", "APP_TOKEN": "app"}, "no app": {"APP_ID": "", "APP_TOKEN": ""}}.items():
+            with self.subTest(name):
+                done = self.publish(**env)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("gh pr comment 5 ", self.log.read_text())
+
+    def test_the_step_is_told_about_the_app(self) -> None:
+        at = TEXT[TEXT.index(PUBLISH_STEP) :]
+        env = at[: at.index("        run: |")]
+        self.assertIn("          APP_ID: ${{ vars.ARGOS_APP_ID }}\n", env)
+        self.assertIn("          APP_TOKEN: ${{ steps.app.outputs.token }}\n", env)
+
+
+class Herald(Forge):
+    """The step of auto-merge.yml."""
+
+    def sweep(self, given: Json, author: str = "writer") -> tuple[list[str], str]:
+        given = copy.deepcopy(given)
+        pull = given["pull"]
+        given["list"] = [{
+            "number": 5, "isDraft": pull["draft"], "isCrossRepository": False, "author": {"login": author},
+            "autoMergeRequest": {} if given["auto"] else None, "mergeStateStatus": given.get("merge_state", "BLOCKED"),
+            "labels": pull["labels"], "headRefOid": given.get("listed_head", HEAD), "baseRefName": pull["base"]["ref"],
+        }]
+        at = HERALD[HERALD.index(HERALD_STEP) :]
+        lines = at[at.index("        run: |\n") + len("        run: |\n") :].splitlines()
+        script = self.root / "herald.sh"
+        script.write_text("\n".join(line[10:] for line in lines) + "\n")
+        done = self.execute(["bash", "-e", str(script)], given, OWNER="o", **self.git_env)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return self.writes(), done.stdout
+
+    MERGE = f"gh pr merge 5 -R o/r --auto --squash --match-head-commit {HEAD} [token=job]"
+    DISABLE = "gh pr merge 5 -R o/r --disable-auto [token=job]"
+
+    def assertRefused(self, given: Json, why: str) -> None:
+        """Never enabled, and turned off when it was on, whoever turned it on."""
+        writes, out = self.sweep(given)
+        self.assertEqual(writes, [], out)
+        self.assertIn(why, out)
+        for auto in ENABLERS:
+            with self.subTest(auto=auto):
+                writes, out = self.sweep({**given, "auto": auto})
+                self.assertEqual(writes, [self.DISABLE], out)
+
+    def assertPersonsStays(self, given: Json, why: str) -> None:
+        """Never enabled; left on when a person turned it on, and off otherwise."""
+        self.assertEqual(self.sweep(given)[0], [])
+        writes, out = self.sweep({**given, "auto": "User"})
+        self.assertEqual(writes, [], out)
+        self.assertIn(why, out)
+        self.assertIn("ligado por uma pessoa", out)
+        for auto in ("Bot", True):
+            with self.subTest(auto=auto):
+                writes, out = self.sweep({**given, "auto": auto})
+                self.assertEqual(writes, [self.DISABLE], out)
+
+    def test_a_clean_approve_on_the_default_branch_is_enabled(self) -> None:
+        """#168/AC-3 #116/AC-1: with the verdict job, and for a caller pinned to a version without it."""
+        self.assertEqual(self.sweep(state())[0], [self.MERGE])
+        self.assertEqual(self.sweep(state(runs=[run(verdict=None)]))[0], [self.MERGE])
+
+    def test_an_approve_already_enabled_is_left_alone_and_a_branch_behind_is_updated(self) -> None:
+        self.assertEqual(self.sweep(state(auto=True))[0], [])
+        self.assertEqual(self.sweep(state(auto=True, merge_state="BEHIND"))[0], ["gh pr update-branch 5 -R o/r [token=job]"])
+
+    def test_a_run_still_in_progress_is_waited_for(self) -> None:
+        """#116/AC-2: infra#673 was merged 7 s before its Argos run finished."""
+        self.assertPersonsStays(state(runs=[run(status="in_progress", verdict=None)]), "still running")
+        self.assertPersonsStays(state(runs=[run(status="in_progress", verdict=None)], comments=[ci(decision=HOLD_FOR_HUMAN)]), "still running")
+
+    def test_a_push_without_a_verdict_yet_turns_auto_merge_off(self) -> None:
+        """#56, #116/AC-2: whoever turned it on, as before: nothing was said about this head."""
+        going = [run(status="in_progress", argos=None, verdict=None)]
+        self.assertRefused(state(comments=[], runs=going), "no CI Argos comment")
+        self.assertRefused(state(comments=[ci(commit=OLD)], runs=going), "approve")
+
+    def test_a_failed_verdict_is_refused(self) -> None:
+        """#116/AC-2"""
+        self.assertRefused(state(runs=[run(verdict="failure")]), "verdict")
+
+    def test_infra_665_is_refused(self) -> None:
+        """#116/AC-2"""
+        self.assertRefused(state(comments=[session("request-changes"), ci()]), "request_changes")
+
+    LABEL = "gh api repos/o/r/issues/5/labels -f labels[]=argos:second-review [token=job]"
+
+    def test_a_risk_the_decisor_saw_is_recorded_before_the_merge(self) -> None:
+        """#116/AC-1: also when auto-merge is already on. With auto_merge, or with the label there, none is added."""
+        for decision in RISKS:
+            given = state(comments=[ci(decision=decision)])
+            with self.subTest(decision=decision):
+                self.assertEqual(self.sweep(given)[0], [self.LABEL, self.MERGE])
+                for auto in ENABLERS:
+                    self.assertEqual(self.sweep({**given, "auto": auto})[0], [self.LABEL])
+        self.assertEqual(self.sweep(state(comments=[ci(decision=HOLD_FOR_HUMAN)], pull=recorded()))[0], [self.MERGE])
+        self.assertEqual(self.sweep(state(pull=recorded()))[0], [self.MERGE])
+
+    def test_a_risk_that_cannot_be_recorded_is_not_merged(self) -> None:
+        """#116/AC-1: a bot's auto-merge is turned off, and the one a person turned on stays."""
+        given = state(comments=[ci(decision=HOLD_FOR_HUMAN)], deny=["issues/5/labels"], merge_state="BEHIND")
+        for auto, then in ((False, []), ("User", []), ("Bot", [self.DISABLE]), (True, [self.DISABLE])):
+            with self.subTest(auto=auto):
+                writes, out = self.sweep({**given, "auto": auto})
+                self.assertEqual(writes, [self.LABEL, *then], out)
+                self.assertIn("::warning::", out)
+
+    def test_an_unreadable_decision_is_refused(self) -> None:
+        """#116/AC-1"""
+        self.assertRefused(state(comments=[ci(decision=None)]), "Decisor")
+
+    def test_a_hold_is_refused_whatever_the_decisor_said(self) -> None:
+        """#116/AC-1 #116/AC-3: auto-merge on a held pull request used to stay on."""
+        self.assertRefused(state(pull=held()), "argos:hold")
+        self.assertRefused(state(pull=held(), comments=[ci(decision=HOLD_FOR_HUMAN)]), "argos:hold")
+        self.assertRefused(state(comments=[session("request-changes"), ci(decision=HOLD_FOR_HUMAN)]), "request_changes")
+
+    def test_a_stacked_layer_is_refused(self) -> None:
+        """#168/AC-1 #168/AC-2 #168/AC-5"""
+        self.assertRefused(state(pull=based_on("feat/parent")), "stacked layer")
+
+    def test_a_head_that_moved_after_the_listing_is_refused(self) -> None:
+        self.assertRefused(state(listed_head=OLD), "head moved")
+
+    def test_dependabot_keeps_the_auto_merge_its_own_workflow_turned_on(self) -> None:
+        """The Argos never reviews Dependabot: the herald neither enables nor disables."""
+        for auto in (False, "Bot"):
+            writes, out = self.sweep({**dependabot(bump()), "auto": auto}, author="app/dependabot")
+            self.assertEqual(writes, [], out)
+
+    def test_a_dependabot_head_a_review_refused_has_auto_merge_turned_off(self) -> None:
+        """#116/AC-2"""
+        for name, comments in DEPENDABOT_REFUSED.items():
+            with self.subTest(name):
+                writes, out = self.sweep({**dependabot(bump()), "comments": comments, "auto": "Bot"}, author="app/dependabot")
+                self.assertEqual(writes, [self.DISABLE], out)
+
+    def test_a_dependabot_pull_request_with_anything_else_in_it_has_auto_merge_turned_off(self) -> None:
+        """#116/AC-2: a writer's commit on a Dependabot branch is reviewed by no one."""
+        for name, given in NOT_ONLY_DEPENDABOT.items():
+            with self.subTest(name):
+                writes, out = self.sweep({**given, "auto": "Bot"}, author="app/dependabot")
+                self.assertEqual(writes, [self.DISABLE], out)
+
+    def test_a_session_on_an_update_between_the_approve_and_the_head_counts(self) -> None:
+        """#116/AC-2: it was skipped when a second update of the branch came after it."""
+        given, approved, first = self.updated_twice()
+        self.assertEqual(self.sweep(given)[0], [self.MERGE.replace(HEAD, given["listed_head"])])
+        for commit in (approved, first, given["listed_head"]):
+            with self.subTest(commit=commit[:7]):
+                self.assertRefused({**given, "comments": [ci(commit=approved), session("request-changes", commit=commit[:7])]}, "request_changes")
+
+    def test_a_session_on_a_commit_the_head_carries_over_counts_with_an_approve_of_the_head(self) -> None:
+        """#116/AC-2: the head only merges the base, and the CI Argos reviewed it again, or reviewed the update before it."""
+        given, approved, first = self.updated_twice()
+        head = given["listed_head"]
+        self.assertEqual(self.sweep({**given, "comments": [ci(commit=head)]})[0], [self.MERGE.replace(HEAD, head)])
+        for said, reviewed in ((approved, head), (first, head), (approved, first)):
+            with self.subTest(said=said[:7], reviewed=reviewed[:7]):
+                comments = [session("request-changes", commit=said[:7]), ci(commit=reviewed)]
+                self.assertRefused({**given, "comments": comments}, "request_changes")
+
+    def test_a_merge_changed_by_hand_carries_nothing_over(self) -> None:
+        """The approve of the head stands alone, and one of an earlier commit does not reach it."""
+        given, approved, first = self.updated_twice(resolved=True)
+        head = given["listed_head"]
+        comments = [session("request-changes", commit=first[:7]), ci(commit=head)]
+        self.assertEqual(self.sweep({**given, "comments": comments})[0], [self.MERGE.replace(HEAD, head)])
+        self.assertRefused({**given, "comments": [ci(commit=approved)]}, "approve")
+
+    def test_a_head_whose_first_parent_is_the_base_carries_over_the_second(self) -> None:
+        """#116/AC-2: the branch was merged into the base's commit, and not the other way round."""
+        for merges in (("reversed",), ("update", "reversed"), ("reversed", "update")):
+            with self.subTest(merges=merges):
+                shutil.rmtree(self.root / "origin", ignore_errors=True)
+                given, said = self.imported(*merges)
+                self.assertEqual(self.sweep(given)[0], [self.MERGE.replace(HEAD, given["listed_head"])])
+                comments = [session("request-changes", commit=said[:7]), *given["comments"]]
+                self.assertRefused({**given, "comments": comments}, "request_changes")
+
+    def test_a_reversed_merge_changed_by_hand_carries_nothing_over(self) -> None:
+        given, said = self.imported("reversed by hand")
+        comments = [session("request-changes", commit=said[:7]), *given["comments"]]
+        self.assertEqual(self.sweep({**given, "comments": comments})[0], [self.MERGE.replace(HEAD, given["listed_head"])])
+
+    def test_a_head_that_carries_over_more_than_100_commits_is_refused(self) -> None:
+        """#116/AC-2: the walk ends, and what it did not read is not taken for silence."""
+        given, _ = self.imported(*["update"] * 100)
+        self.assertEqual(self.sweep(given)[0], [self.MERGE.replace(HEAD, given["listed_head"])])
+        shutil.rmtree(self.root / "origin")
+        given, _ = self.imported(*["update"] * 101)
+        writes, out = self.sweep({**given, "auto": "User"})
+        self.assertEqual(writes, [self.DISABLE], out)
+        self.assertIn("more than 100", out)
+
+    def test_a_head_that_cannot_be_read_is_refused(self) -> None:
+        """#116/AC-2: without its parents or its history, a session on an earlier commit may be missed."""
+        self.assertRefused(state(deny=["r/commits/"]), "could not")
+        self.fetch_from(self.root / "missing")
+        self.assertRefused(state(parents=2), "could not")
+
+    def test_an_inherited_approve_needs_a_head_that_only_merges_the_base(self) -> None:
+        """An approve of an older commit, on a head that is no merge, is not carried over."""
+        self.assertRefused(state(comments=[ci(commit=OLD)]), "approve")
+
+    def test_the_header_no_longer_says_github_refuses_a_stacked_layer(self) -> None:
+        """#168/AC-4"""
+        self.assertNotIn("não aceita auto-merge no GitHub", HERALD)
+        self.assertIn("stacked layer", HERALD)
+
+
+if __name__ == "__main__":
+    unittest.main()

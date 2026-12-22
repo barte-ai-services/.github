@@ -1,6 +1,6 @@
 """The alert of a red ontology bump pull request (barte-ai-services/.github#130, parent #128; ADR-0060 of the platform-ontology).
 
-Offline: the forge is a fake injected into the script. The selection rule of the herald (argos-verdict.jq) is run for real.
+Offline: the forge is a fake injected into the script. The selection rule of the herald (argos_merge_gate.py) is run for real.
 
     python3 -m unittest discover -s .github/scripts -p ontology_bump_alert_test.py -v
 """
@@ -18,6 +18,7 @@ import unittest
 import urllib.error
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 # Test doubles carry whatever JSON the forge would return, so the shape is only known where a test reads it (#130).
 Value = Any
@@ -27,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 
+import argos_merge_gate  # noqa: E402  (after the path insert)
 import ontology_bump_alert as ab  # noqa: E402  (after the path insert)
 import ontology_bump_forge as bf  # noqa: E402
 
@@ -36,7 +38,6 @@ PIN_BUMP = (REPO / ".github" / "workflows" / "ontology-pin-bump.yml").read_text(
 SCRIPTS_TEST = (REPO / ".github" / "workflows" / "scripts-test.yml").read_text(encoding="utf-8")
 DOC = (REPO / "docs" / "ontology-pin-bump.md").read_text(encoding="utf-8")
 CASES = HERE / "argos-verdict-cases"
-VERDICT = HERE / "argos-verdict.jq"
 
 REPOSITORY = "barte-ai-services/brain"
 HEAD = "a" * 40
@@ -444,28 +445,39 @@ def selection_input(name: str) -> Json:
 
 
 def selects(case: Json) -> str:
-    result = subprocess.run(["jq", "-r", "-f", str(VERDICT)], input=json.dumps(case), capture_output=True, text=True, check=True)
-    return result.stdout.strip()
+    pull = {
+        "state": "open", "draft": False, "user": {"login": f"{SLUG}[bot]"},
+        "labels": [{"name": name} for name in case["labels"]],
+        "head": {"sha": case["head"], "repo": {"full_name": REPOSITORY}},
+        "base": {"ref": "main", "repo": {"default_branch": "main"}},
+    }
+    comments = [{"node_id": "N", **comment} for comment in case["comments"]]
+    with (
+        mock.patch.object(argos_merge_gate, "gh", return_value=pull),
+        mock.patch.object(argos_merge_gate, "pages", return_value=comments),
+        mock.patch.object(argos_merge_gate, "trusted", return_value=True),
+    ):
+        return argos_merge_gate.gate(REPOSITORY, str(case["pr"]), [case["head"]], False)
 
 
 class BumpPullRequestSelection(unittest.TestCase):
-    """#130/AC-1: the herald (auto-merge.yml) chooses the bump pull request, by the rule of argos-verdict.jq, on real comments."""
+    """#130/AC-1: the herald (auto-merge.yml) chooses the bump pull request, by the rule of argos_merge_gate.py, on real comments."""
 
     def test_a_bump_pr_with_the_ci_argos_approve_on_its_head_is_chosen(self) -> None:
         # guild#393, for #130: author argos-by-ahrena[bot], branch ci/ontology-pin-bump; the comment is the one the CI Argos published
         case = selection_input("bump-pr-ci-approve-on-head")
         self.assertEqual([c["user"]["login"] for c in case["comments"]], [BOT])
         self.assertTrue(case["comments"][0]["body"].startswith("<!-- ahrena-review -->\n"))
-        self.assertTrue(selects(case).startswith("approve CI no head 174847c"))
+        self.assertTrue(selects(case).startswith("approve the Argos released 174847c"))
 
     def test_the_red_alert_of_this_plan_does_not_take_the_approve_away(self) -> None:
         case = selection_input("bump-pr-alert-comment-and-red-label-keep-the-approve")
         self.assertIn(ab.LABEL, case["labels"])
-        self.assertTrue(selects(case).startswith("approve CI"))
+        self.assertTrue(selects(case).startswith("approve "))
 
     def test_a_bump_pr_the_ci_argos_asked_changes_on_is_not_chosen(self) -> None:
         # tessera#600, for #130
-        self.assertTrue(selects(selection_input("bump-pr-ci-request-changes-on-head")).startswith("wait request_changes"))
+        self.assertTrue(selects(selection_input("bump-pr-ci-request-changes-on-head")).startswith("wait the CI Argos has not approved"))
 
     def test_a_push_after_the_approve_is_not_chosen_unless_it_only_merges_the_base(self) -> None:
         self.assertTrue(selects(selection_input("bump-pr-new-head-after-approve")).startswith("stale 174847c"))
@@ -473,7 +485,7 @@ class BumpPullRequestSelection(unittest.TestCase):
     def test_an_alert_comment_alone_is_not_an_approve(self) -> None:
         case = selection_input("bump-pr-ci-approve-on-head")
         case["comments"] = [{"user": {"login": BOT}, "body": ab.render_comment(ab.Plan("green", True, 393, case["head"], "guild", "0.71.0", PR_URL, None, ())), "created_at": "2026-12-10T14:00:00Z", "updated_at": "2026-12-10T14:00:00Z"}]
-        self.assertTrue(selects(case).startswith("wait sem veredito"))
+        self.assertTrue(selects(case).startswith("wait no CI Argos comment"))
 
     def test_the_reusable_and_its_scripts_never_enable_auto_merge_themselves(self) -> None:
         # #130/AC-1: the herald enables it and disables it on a PR without the approve, so a merge of our own would be undone and would skip #56
@@ -548,7 +560,7 @@ class WorkflowContract(unittest.TestCase):
 class DocContract(unittest.TestCase):
     def test_the_doc_says_what_the_caller_must_turn_on(self) -> None:
         # #130/AC-1 and AC-2
-        for needle in ("allow_auto_merge", "checks: read", "statuses: read", "*/10 * * * *", ab.LABEL, "ontology-bump-alert.yml", "ontology-bump-issue.yml", "ontology_auto_merge_report.py", "argos-verdict.jq"):
+        for needle in ("allow_auto_merge", "checks: read", "statuses: read", "*/10 * * * *", ab.LABEL, "ontology-bump-alert.yml", "ontology-bump-issue.yml", "ontology_auto_merge_report.py", "argos_merge_gate.py"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, DOC)
 

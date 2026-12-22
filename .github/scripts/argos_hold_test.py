@@ -1,8 +1,8 @@
-"""The Argos reusable holds a PR only with a published opinion (#100, plan #102).
+"""The Argos reusable turns auto-merge off only with a published opinion (#100, plan #102).
 
-No published opinion, no hold: when the Argos step fails or is skipped, or the opinion is not
-published, the hold step does not run, and the job fails so that it can be re-run. Reads the steps
-of .github/workflows/argos.yml as text and runs the hold script against a fake `gh`, standard
+The step held the PR with argos:hold until #116 made it a person's label; its condition is the same. When the Argos step fails or is skipped, or the opinion is not
+published, the step does not run, and the job fails so that it can be re-run. Reads the steps
+of .github/workflows/argos.yml as text and runs the script against a fake `gh`, standard
 library only. Needs bash and jq on the PATH.
 
     python3 -m unittest discover -s .github/scripts -p argos_hold_test.py -v
@@ -10,13 +10,14 @@ library only. Needs bash and jq on the PATH.
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from test_argos_release import TEXT, Run, condition, step
 
-HOLD = "- name: o argos:hold, quando o Argos não libera o merge"
+HOLD = "- name: Turns auto-merge off when the Argos does not release the pull request"
 PUBLISH = "- name: o parecer, no PR"
 ARGOS = "- name: o Argos lê o PR"
 INHERIT = "- name: o parecer herdado, quando o head só mescla a base"
@@ -79,12 +80,12 @@ class NoOpinionNoHold(unittest.TestCase):
         """#100/AC-3: the condition lets a published opinion through."""
         self.assertTrue(self.runs())
 
-    def test_an_inherited_opinion_leaves_the_label_alone(self) -> None:
-        """#100/AC-3: an inherited opinion keeps the earlier hold, held or lifted (it stays as is)."""
+    def test_an_inherited_opinion_leaves_auto_merge_alone(self) -> None:
+        """#100/AC-3: an inherited opinion leaves auto-merge as it is."""
         self.assertFalse(evaluate(self.cond, {"argos": "success", "publish": "success"}, "true"))
 
-    def test_a_hold_already_on_the_pr_is_left_alone_by_a_run_without_opinion(self) -> None:
-        """#100/AC-5: with no opinion the hold step is skipped, so the label stays; and its script never removes it."""
+    def test_a_run_without_opinion_changes_nothing(self) -> None:
+        """#100/AC-5: with no opinion the step is skipped, and its script stops before it reads anything."""
         for outcomes in ({"argos": "failure", "publish": "skipped"}, {"argos": "skipped", "publish": "skipped"}):
             self.assertFalse(evaluate(self.cond, outcomes))
         self.assertIn("exit 1", step(HOLD).split("approve")[0])
@@ -124,30 +125,37 @@ class HoldScript(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def hold(self, verdict: str, blocking: str, **env: str):
+    def hold(self, verdict: str, blocking: str, **env: str) -> subprocess.CompletedProcess[str]:
         return self.run_step(
             self.script, GH_TOKEN="app", VERDICT=verdict, BLOCKING=blocking, FIXED="false",
             DECISION="auto_merge: risco=low", AUTOMERGE="true", **env,
         )
 
-    def test_a_published_opinion_that_holds_adds_the_label_and_turns_auto_merge_off(self) -> None:
-        """#100/AC-3 #100/AC-7: with a blocker, with request_changes, with comment: hold."""
+    def test_a_published_opinion_that_does_not_release_turns_auto_merge_off_and_leaves_the_label(self) -> None:
+        """#100/AC-3 #100/AC-7 #116/AC-3: with a blocker, with request_changes, with comment."""
         for verdict, blocking in (("approve", "1"), ("request_changes", "1"), ("comment", "0")):
             with self.subTest(verdict=verdict, blocking=blocking):
                 self.run_step.log.write_text("")
                 done = self.hold(verdict, blocking)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 calls = self.run_step.calls()
-                self.assertTrue(any("--add-label argos:hold" in c for c in calls))
                 self.assertTrue(any("--disable-auto" in c for c in calls))
+                self.assertFalse(any("label" in c for c in calls))
 
-    def test_an_approve_with_no_blocker_removes_the_label(self) -> None:
-        """#100/AC-3"""
+    def test_an_approve_with_no_blocker_leaves_the_label(self) -> None:
+        """#116/AC-3: infra#665, where the approve took off a hold someone else had put."""
         done = self.hold("approve", "0")
         self.assertEqual(done.returncode, 0, done.stderr)
-        calls = self.run_step.calls()
-        self.assertTrue(any("--remove-label argos:hold" in c for c in calls))
-        self.assertFalse(any("--add-label" in c or "--disable-auto" in c for c in calls))
+        self.assertEqual(self.run_step.calls(), [])
+
+    def test_an_approve_the_decisor_did_not_release_leaves_auto_merge_on(self) -> None:
+        """#116/AC-1"""
+        done = self.run_step(
+            self.script, GH_TOKEN="app", VERDICT="approve", BLOCKING="0", FIXED="false",
+            DECISION="hold_for_human: risco=medium", AUTOMERGE="true",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.run_step.calls(), [])
 
     def test_an_empty_verdict_adds_no_label_and_fails(self) -> None:
         """#100/AC-4 #100/AC-5: the script, called with no VERDICT, touches neither label nor auto-merge."""
