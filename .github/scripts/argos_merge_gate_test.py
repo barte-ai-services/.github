@@ -13,6 +13,7 @@ import copy
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ Json = dict[str, Any]
 HERE = Path(__file__).resolve().parent
 GATE = HERE / "argos_merge_gate.py"
 CASES = HERE / "argos-verdict-cases"
-# <name>.expected is the answer of argos-verdict.jq. The gate says more on these: the Decisor saw a risk to record, or
+# <name>.expected is the answer of argos-verdict.jq. The gate says more on these: the Decisor did not answer auto_merge, or
 # only a session approved.
 STRICTER = {
     "ac3-ci-approve-on-head": "approve-with-risk", "ac3-session-approve-full-sha": "wait", "ac3-session-approve-on-head": "wait",
@@ -78,6 +79,11 @@ def run(number: int = 1, status: str = "completed", argos: str | None = "success
         "run_started_at": f"2026-12-21T10:{number:02d}:00Z",
         "jobs": [{"name": n, "conclusion": c, "status": "completed"} for n, c in names.items() if c is not None],
     }
+
+
+def empty(number: int, conclusion: str) -> Json:
+    """A run that ended before any job was created."""
+    return {**run(number, argos=None, verdict=None), "conclusion": conclusion}
 
 
 # Any: each change replaces one JSON value of the fake state, of any shape.
@@ -209,6 +215,40 @@ class Forge(unittest.TestCase):
         given = state(pull={"head": {"sha": merges[1], "repo": {"full_name": "o/r"}}}, comments=[ci(commit=approved)], listed_head=merges[1])
         given["graph"] = {merges[1]: {"sha": merges[1], "parents": [{"sha": merges[0]}, {"sha": base}]}}
         return given, approved, merges[0]
+
+    def imported(self, *merges: str) -> tuple[Json, str]:
+        """A real history made in one go: A changes a file, and each merge adds the base to what came before it.
+
+        A merge is `update` (the base is the second parent), `reversed` (it is the first), or `reversed by hand` (and a
+        file differs from what git makes). The state, with the CI Argos's approve on the last merge, and A.
+        """
+        origin = self.root / "origin"
+        self.fetch_from(origin)
+
+        def commit(ref: str, mark: int, parents: list[int], **files: str) -> str:
+            lines = [f"commit refs/heads/{ref}", f"mark :{mark}", "committer t <t@example.com> 0 +0000", "data 1", "c"]
+            lines += [f"{word} :{parent}" for word, parent in zip(("from", "merge"), parents)]
+            for name, text in files.items():
+                lines += [f"M 100644 inline {name}", f"data {len(text)}", text]
+            return "\n".join(lines) + "\n\n"
+
+        stream = commit("main", 1, [], base="base") + commit("feat", 2, [1], change="change") + commit("main", 3, [1], one="one")
+        last = 2
+        for mark, kind in enumerate(merges, start=4):
+            change = "by hand" if kind == "reversed by hand" else "change"
+            stream += commit("head", mark, [last, 3] if kind == "update" else [3, last], change=change, one="one")
+            last = mark
+
+        def git(*args: str, given: str = "") -> str:
+            command = ["git", "-C", str(origin), *args]
+            return subprocess.run(command, input=given, env={**os.environ, **self.git_env}, capture_output=True, text=True, check=True).stdout.strip()
+
+        origin.mkdir()
+        git("init", "-q", "-b", "main")
+        git("fast-import", "--quiet", given=stream)
+        head = git("rev-parse", "refs/heads/head")
+        given = state(pull={"head": {"sha": head, "repo": {"full_name": "o/r"}}}, comments=[ci(commit=head)], listed_head=head, parents=2)
+        return given, git("rev-parse", "refs/heads/feat")
 
 
 class Gate(Forge):
@@ -392,6 +432,10 @@ class Gate(Forge):
             "a newer label event failed the verdict": [run(1), run(2, argos="skipped", verdict="failure")],
             "a newer run is queued": [run(1), run(2, status="queued", argos=None, verdict=None)],
             "the newest run has no job": [run(1), run(2, argos=None, verdict=None)],
+            "the newest run failed to start": [run(1), empty(2, "startup_failure")],
+            "cancelled before any job, after a failed review": [run(1, argos="failure", verdict="failure"), empty(2, "cancelled")],
+            "cancelled before any job, after a failed verdict": [run(1, verdict="failure"), empty(2, "cancelled")],
+            "cancelled with a job": [run(1), {**run(2, argos="cancelled", verdict=None), "conclusion": "cancelled"}],
         }
         for name, runs in refused.items():
             with self.subTest(name):
@@ -401,10 +445,19 @@ class Gate(Forge):
             "an older failure": [run(1, argos="failure", verdict="failure"), run(2)],
             "a later label event": [run(1, verdict="failure"), run(2, argos="skipped")],
             "an old pin with a later skipped run": [run(1, verdict=None), run(2, argos="skipped", verdict=None)],
+            "cancelled before any job, after a good review": [run(1), empty(2, "cancelled"), empty(3, "cancelled")],
+            "cancelled before any job, between a good review and a label event": [run(1), empty(2, "cancelled"), run(3, argos="skipped")],
         }
         for name, runs in allowed.items():
             with self.subTest(name):
                 self.allowed(state(runs=runs), REQUIRE_RUN="true")
+
+    def test_a_head_whose_only_runs_were_cancelled_before_any_job_has_no_review(self) -> None:
+        """#116/AC-2: and while a run is still going, it is waited for."""
+        cancelled = [empty(1, "cancelled"), empty(2, "cancelled")]
+        self.assertAnswer("wait", state(runs=cancelled), "no Argos review ran", REQUIRE_RUN="true")
+        going = run(3, status="in_progress", argos=None, verdict=None)
+        self.assertAnswer("running", state(runs=[*cancelled, going]), "still running", REQUIRE_RUN="true")
 
     def test_the_job_names_the_callers_use_are_known(self) -> None:
         """platform-ontology publishes argos/verdict from its own job, next to a skipped job named `argos`."""
@@ -822,6 +875,31 @@ class Herald(Forge):
         comments = [session("request-changes", commit=first[:7]), ci(commit=head)]
         self.assertEqual(self.sweep({**given, "comments": comments})[0], [self.MERGE.replace(HEAD, head)])
         self.assertRefused({**given, "comments": [ci(commit=approved)]}, "approve")
+
+    def test_a_head_whose_first_parent_is_the_base_carries_over_the_second(self) -> None:
+        """#116/AC-2: the branch was merged into the base's commit, and not the other way round."""
+        for merges in (("reversed",), ("update", "reversed"), ("reversed", "update")):
+            with self.subTest(merges=merges):
+                shutil.rmtree(self.root / "origin", ignore_errors=True)
+                given, said = self.imported(*merges)
+                self.assertEqual(self.sweep(given)[0], [self.MERGE.replace(HEAD, given["listed_head"])])
+                comments = [session("request-changes", commit=said[:7]), *given["comments"]]
+                self.assertRefused({**given, "comments": comments}, "request_changes")
+
+    def test_a_reversed_merge_changed_by_hand_carries_nothing_over(self) -> None:
+        given, said = self.imported("reversed by hand")
+        comments = [session("request-changes", commit=said[:7]), *given["comments"]]
+        self.assertEqual(self.sweep({**given, "comments": comments})[0], [self.MERGE.replace(HEAD, given["listed_head"])])
+
+    def test_a_head_that_carries_over_more_than_100_commits_is_refused(self) -> None:
+        """#116/AC-2: the walk ends, and what it did not read is not taken for silence."""
+        given, _ = self.imported(*["update"] * 100)
+        self.assertEqual(self.sweep(given)[0], [self.MERGE.replace(HEAD, given["listed_head"])])
+        shutil.rmtree(self.root / "origin")
+        given, _ = self.imported(*["update"] * 101)
+        writes, out = self.sweep({**given, "auto": "User"})
+        self.assertEqual(writes, [self.DISABLE], out)
+        self.assertIn("more than 100", out)
 
     def test_a_head_that_cannot_be_read_is_refused(self) -> None:
         """#116/AC-2: without its parents or its history, a session on an earlier commit may be missed."""
