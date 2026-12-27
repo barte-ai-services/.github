@@ -358,8 +358,6 @@ jobs:
       contents: read
       # The opinion comment and turning auto-merge off when the org has no app, and the Argos's reads (#112).
       pull-requests: write
-      # No step of this job opens an issue any more, the follow-ups job does; kept until the runtime is known not to use it.
-      issues: write
       # The caller's ci run and its jobs, which the Argos waits for before the opinion (#62, #112).
       actions: read
       # The result of the head's other checks, which the Argos reads when there is no ci run to wait for (#112).
@@ -969,8 +967,8 @@ jobs:
 
           # Antes de um achado virar parecer
 
-          - Um achado sobre o comportamento de uma nuvem ou de uma biblioteca (um limite, um default, uma permissão, uma API que mudou) só vira achado depois de você o conferir contra a documentação oficial que consegue ler (o código ou a doc da biblioteca no repositório, ou a página oficial citada no próprio PR), e no achado cite a fonte. Sem fonte que você consiga ler, ele não é bloqueante nem warning: registre-o com `kind` `não verificado`.
-          - Uma ferramenta da revisão que não pôde rodar (um hook, um script, um linter) não é achado sobre o código: registre-a com `kind` `não verificado`. Ela sai no parecer como não verificada e não abre issue.
+          - Um achado sobre o comportamento de uma nuvem ou de uma biblioteca (um limite, um default, uma permissão, uma API que mudou) só vira achado depois de você o conferir contra a documentação oficial que consegue ler (o código ou a doc da biblioteca no repositório, ou a página oficial citada no próprio PR), e no achado cite a fonte. Sem fonte que você consiga ler, ele não é bloqueante: registre-o com `severity` `warning` e `kind` `não verificado`.
+          - Uma ferramenta da revisão que não pôde rodar (um hook, um script, um linter) não é achado sobre o código: registre-a com `severity` `warning` e `kind` `não verificado`. Ela sai no parecer como não verificada e não abre issue.
           - Em cada achado, preencha `rule` com o identificador da regra ou da condição que ele aponta (o id da condição, como `PIPE-5` ou `TS-4`), e nunca com o título: o follow-up de um warning é achado pelo arquivo e por esse identificador, e o mesmo achado com outro título não abre outra issue.
           MANAGEDMD
           chmod a+r "$managed_md"
@@ -1069,7 +1067,7 @@ jobs:
       # Approve with 0 blockers releases the merge, and every warning left is kept for after it: listed in the
       # opinion, and written at its end in a block the follow-ups job reads once the PR merged on main. Nothing is
       # opened here, while the PR is open or while the second review runs. A warning that only reports a tool of
-      # the review that could not run is listed as not verified and is not kept. Each warning is keyed by its file
+      # the review that could not run (by its kind) is listed as not verified and is not kept. Each warning is keyed by its file
       # and its rule or condition id, so a new title for the same finding is the same follow-up; the title's key
       # goes along, for the issues opened under it before. A warning with no id at all falls back to its title.
       - name: os follow-ups, guardados para depois do merge, quando o Argos aprova com warnings
@@ -1089,10 +1087,9 @@ jobs:
           # Model text goes into the opinion and, later, an issue: one line, no HTML comment marker, and no @mention
           # that notifies anyone.
           plain() { tr '\r\n' '  ' | sed -e ':a' -e 's/<!--//g;s/-->//g;ta' -e 's/@\(\xe2\x80\x8b\)*/@\xe2\x80\x8b/g' -e 's/ *$//'; }
-          # A tool of the review that could not run: by the kind the instructions ask for, or by a title that says
-          # only that. A finding about code that does not run says something else, and stays a warning.
+          # Not verified: only by the kind the instructions ask for. A title is the model's wording, and a finding
+          # about code that does not run reads like a tool that could not run.
           unverified='^(n[aã]o[ -]verificad[oa]|unverified|not verified)$'
-          could_not_run='(could not|couldn.t|cannot|can.t|can not|unable to|failed to) (be )?(run|execute)|(did not|didn.t|was not|wasn.t) (be )?run|n[aã]o (foi poss[ií]vel|p[oô]de|conseguiu|consegui) (rodar|executar)|n[aã]o (rodou|executou)'
           : > "$RUNNER_TEMP/kept.jsonl"
           : > "$RUNNER_TEMP/kept.md"
           : > "$RUNNER_TEMP/unverified.md"
@@ -1105,8 +1102,7 @@ jobs:
             rule="$(jq -r '.rule // ""' <<<"$w" | plain)"
             ident="$(jq -r '.rule // .condition // ""' <<<"$w" | plain)"
             where="${file:+\`$file${line:+:$line}\`}"
-            if jq -e --arg k "$kind" --arg t "$title" --arg u "$unverified" --arg c "$could_not_run" \
-              -n '($k | test($u; "i")) or ($t | test($c; "i"))' >/dev/null; then
+            if jq -e --arg k "$kind" --arg u "$unverified" -n '$k | test($u; "i")' >/dev/null; then
               echo "- $title ${where}" >> "$RUNNER_TEMP/unverified.md"
               continue
             fi
@@ -1137,7 +1133,13 @@ jobs:
               echo "Uma ferramenta da revisão não pôde rodar: o que ela olharia não foi verificado, e não abre issue."; echo
               cat "$RUNNER_TEMP/unverified.md"; echo; } >> "$out"
           fi
-          echo "<!-- argos-follow-ups-kept $(jq -sc '.[:20]' "$RUNNER_TEMP/kept.jsonl" | base64 -w0) -->" >> "$out"
+          # Bound to this run and this head: the follow-ups job opens it only for the run of this workflow that
+          # reviewed the head that merged.
+          if ! [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sem o id da run ou o sha do head, os follow-ups não foram guardados"
+            exit 1
+          fi
+          echo "<!-- argos-follow-ups-kept run=$GITHUB_RUN_ID head=$HEAD $(jq -sc '.[:20]' "$RUNNER_TEMP/kept.jsonl" | base64 -w0) -->" >> "$out"
           echo "list=$out" >> "$GITHUB_OUTPUT"
 
       # Um comentário só por PR, editado a cada push: o marcador <!-- ahrena-review --> do runtime o acha.
@@ -1609,9 +1611,12 @@ jobs:
           fi
 
   # Opens the warnings an approve kept as follow-up issues, once, after the PR merged on main: never while it is open,
-  # and never while the second review runs. It reads the last opinion the Argos published on the PR, only from the
-  # author the publish step uses and only if nobody else edited it, and opens each kept warning that has no issue yet
-  # for this PR, open or closed, by its key.
+  # and never while the second review runs. It reads the last opinion of the Argos's app when the PR has one, and the
+  # github-actions[bot] one only when it has none; it refuses an opinion another account edited, and opens a kept block
+  # only when it names the run of this same workflow that reviewed the head that merged. Any workflow of the
+  # repository can post as github-actions[bot], one that runs for a fork's PR included: such a comment is never read
+  # beside the app's opinion, and without the app its block still has to name the review run of the merged head.
+  # It opens each kept warning that has no follow-up yet for this PR, open or closed, by its key.
   # Only on `closed` with the merge into the default branch. A caller that does not send `closed` runs no such job.
   follow-ups:
     name: argos follow-ups
@@ -1627,10 +1632,11 @@ jobs:
     concurrency:
       group: argos-follow-ups-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: false
-    # Within what every caller gives: the issues it opens, and the PR's comments and labels it reads.
+    # Within what every caller gives: the issues it opens, the PR's comments and labels, and the review run it checks.
     permissions:
       issues: write
       pull-requests: read
+      actions: read
     steps:
       # A follow-up that could not be opened makes the job red and is listed in its summary; the merge is done,
       # and a re-run opens only what is still missing.
@@ -1642,34 +1648,63 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_CREATED: ${{ github.event.pull_request.created_at }}
           MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-          # The author the publish step uses: the app when the org has it (it fails without the app's token).
-          AUTHOR: ${{ vars.ARGOS_APP_ID != '' && 'argos-by-ahrena[bot]' || 'github-actions[bot]' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -uo pipefail
           summary="$GITHUB_STEP_SUMMARY"
-          # The opinion: the last comment of the Argos's author that starts with its marker.
           if ! gh api --paginate --slurp "repos/$REPO/issues/$PR/comments" > "$RUNNER_TEMP/pr-comments.json"; then
             echo "::error::não deu para ler os comentários do PR: os follow-ups não foram abertos; rode o job de novo"
             exit 1
           fi
-          jq '[.[][]? | select(.user.login == env.AUTHOR and ((.body // "") | startswith("<!-- ahrena-review -->")))]
-            | last // {}' "$RUNNER_TEMP/pr-comments.json" > "$RUNNER_TEMP/opinion.json"
+          # The author: the app when it published an opinion on this PR; github-actions[bot] only when it did not.
+          opinions() { jq --arg a "$1" '[.[][]? | select(.user.login == $a and ((.body // "") | startswith("<!-- ahrena-review -->")))]' \
+            "$RUNNER_TEMP/pr-comments.json"; }
+          if [ "$(opinions 'argos-by-ahrena[bot]' | jq length)" -gt 0 ]; then
+            opinions 'argos-by-ahrena[bot]' | jq 'last' > "$RUNNER_TEMP/opinion.json"
+          else
+            opinions 'github-actions[bot]' | jq 'last // {}' > "$RUNNER_TEMP/opinion.json"
+          fi
           opinion="$(jq -r '.body // ""' "$RUNNER_TEMP/opinion.json")"
-          block="$(grep -oE '<!-- argos-follow-ups-kept [A-Za-z0-9+/=]* -->' <<<"$opinion" | tail -n1 \
-            | sed -E 's/^<!-- argos-follow-ups-kept ([A-Za-z0-9+/=]*) -->$/\1/' || true)"
-          if [ -z "$block" ]; then
+          kept="$(grep -oE '^<!-- argos-follow-ups-kept run=[0-9]+ head=[0-9a-f]{40} [A-Za-z0-9+/=]* -->$' <<<"$opinion" | tail -n1 || true)"
+          if [ -z "$kept" ]; then
             echo "Sem follow-ups guardados no parecer do Argos." >> "$summary"
             exit 0
           fi
+          kept_run="$(sed -E 's/^.* run=([0-9]+) .*$/\1/' <<<"$kept")"
+          kept_head="$(sed -E 's/^.* head=([0-9a-f]{40}) .*$/\1/' <<<"$kept")"
+          block="$(sed -E 's/^.* ([A-Za-z0-9+/=]*) -->$/\1/' <<<"$kept")"
           # The login says who created the comment, not who wrote what it says now: anyone with write can edit it.
-          if ! edited="$(gh api graphql -f id="$(jq -r '.node_id // ""' "$RUNNER_TEMP/opinion.json")" \
-            -f query='query($id: ID!) { node(id: $id) { ... on IssueComment { author { login } lastEditedAt editor { login } } } }' \
-            --jq '.data.node | if . == null then "gone" elif .lastEditedAt == null or .editor.login == .author.login then "no" else "yes" end')"; then
+          # Every edit, page by page, has to be the author's; a node that does not come back is an edit.
+          node="$(jq -r '.node_id // ""' "$RUNNER_TEMP/opinion.json")"
+          if ! edited="$(gh api graphql --paginate --slurp -f id="$node" -f query='
+            query($id: ID!, $endCursor: String) { node(id: $id) { ... on IssueComment {
+              author { login }
+              userContentEdits(first: 100, after: $endCursor) {
+                pageInfo { hasNextPage endCursor } nodes { editor { login } } } } } }' \
+            | jq '[.[].data.node] | if length == 0 or any(. == null) then true
+                else [.[] as $n | $n.userContentEdits.nodes[] | .editor.login != $n.author.login] | any end')"; then
             echo "::error::não deu para ler quem editou o parecer: os follow-ups não foram abertos; rode o job de novo"
             exit 1
           fi
-          if [ "$edited" != no ]; then
+          if [ "$edited" != false ]; then
             echo "::error::o parecer foi editado por outra conta ou sumiu: nada dele foi aberto"
+            exit 1
+          fi
+          # The block names the review that kept it. A head that is not the one that merged was not the reviewed one:
+          # a later push merged without a new opinion, and nothing of the older one opens.
+          if [ "$kept_head" != "$HEAD_SHA" ]; then
+            echo "O parecer com follow-ups é de outro head que não o que entrou na main: nada dele foi aberto." >> "$summary"
+            exit 0
+          fi
+          # The run has to be of this repository, of this same workflow, on a pull request, at that head.
+          if ! this="$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq '.workflow_id')" \
+            || ! that="$(gh api "repos/$REPO/actions/runs/$kept_run" --jq '[.workflow_id, .head_sha, .event, .repository.full_name] | @tsv')"; then
+            echo "::error::não deu para ler a run da revisão que guardou os follow-ups: nada foi aberto"
+            exit 1
+          fi
+          if [ "$that" != "$this"$'\t'"$HEAD_SHA"$'\tpull_request\t'"$REPO" ] \
+            && [ "$that" != "$this"$'\t'"$HEAD_SHA"$'\tpull_request_target\t'"$REPO" ]; then
+            echo "::error::o bloco de follow-ups não vem da revisão deste workflow no head que entrou na main: nada foi aberto"
             exit 1
           fi
           if ! base64 -d <<<"$block" 2>/dev/null \
@@ -1699,10 +1734,12 @@ jobs:
           labels="$(gh pr view "$PR" -R "$REPO" --json labels \
             --jq '[.labels[].name | select(test("^(size/|status: |argos:)") | not)] | join(",")' 2>/dev/null || true)"
           # Every issue of this repository that names this PR in a follow-up marker, open or closed (closed as not
-          # planned too). Only issues touched since the PR was opened: a follow-up of this PR is never older than it.
+          # planned too), and opened by the Argos: this job's token, or the app's before it. Anyone may open an issue
+          # whose first line is the marker. Only issues touched since the PR was opened: a follow-up of this PR is
+          # never older than it.
           : > "$RUNNER_TEMP/existing.tsv"
           if ! gh api --paginate "repos/$REPO/issues?state=all&per_page=100&since=$PR_CREATED" \
-            --jq ".[] | select(.pull_request == null) | select(.body // \"\" | test(\"^<!-- argos-follow-up pr=$PR \")) | [.number, ((.body | capture(\"key=(?<k>[0-9a-f]{12})\") | .k) // \"\")] | @tsv" \
+            --jq ".[] | select(.pull_request == null) | select(.user.login == \"github-actions[bot]\" or .user.login == \"argos-by-ahrena[bot]\") | select(.body // \"\" | test(\"^<!-- argos-follow-up pr=$PR \")) | [.number, ((.body | capture(\"key=(?<k>[0-9a-f]{12})\") | .k) // \"\")] | @tsv" \
             > "$RUNNER_TEMP/lookup.tsv" 2>/dev/null; then
             echo "::error::não deu para ler as issues do repositório: os follow-ups não foram abertos, para não abrir duplicados"
             exit 1

@@ -31,13 +31,16 @@ LABEL = "argos:follow-up"
 
 # Answers by the call, and logs each one. COMMENTS is the file the comments call prints; KNOWN, lines of
 # number<TAB>key the lookup prints, or ISSUES, a file the lookup's own filter reads; NODE is what GraphQL says about
-# the opinion comment; LABEL_MISSING makes the label read fail; DENY_CREATE fails every issue creation.
+# the opinion comment, as the one page of every edit; RUN_<id> is the run that id names, which the call's own filter
+# reads, and an unset one is a run that is not found; LABEL_MISSING makes the label read fail; DENY_CREATE fails every
+# issue creation.
 FAKE_GH = r"""
 gh() {
   echo "gh $*" >> "$LOG"
   case "$*" in
     "api --paginate --slurp repos/o/r/issues/5/comments"*) cat "$COMMENTS";;
-    "api graphql"*) jq -r "${!#}" <<<"{\"data\":{\"node\":$NODE}}";;
+    "api graphql"*) printf '[{"data":{"node":%s}}]\n' "$NODE";;
+    "api repos/o/r/actions/runs/"*) v="RUN_${2##*/}"; [ -n "${!v:-}" ] || return 1; jq -r "${!#}" <<<"${!v}";;
     "pr view"*"--json labels"*) echo "enhancement,ci";;
     "api repos/o/r/labels/"*) [ -n "${LABEL_MISSING:-}" ] && return 1;;
     "api --paginate repos/o/r/issues"*)
@@ -57,21 +60,38 @@ TOOL = {
     "severity": "warning",
     "title": "check-exposure.py could not run, and nothing was found",
     "file": "infra/main.tf",
-    "kind": "oque",
+    "kind": "nao-verificado",
     "rule": "exposure",
 }
 UNVERIFIED_KIND = {"severity": "warning", "title": "o hook não rodou aqui", "file": "x.sh", "kind": "não verificado"}
 
 
-def node(edited_by: str | None = None) -> str:
-    """The opinion comment as GraphQL answers it, edited last by this login, or never."""
+def node(*editors: str) -> str:
+    """The opinion comment as GraphQL answers it, with one edit by each of these logins, or none."""
     return json.dumps(
         {
             "author": {"login": "argos-by-ahrena"},
-            "lastEditedAt": "2026-11-02T00:00:00Z" if edited_by else None,
-            "editor": {"login": edited_by} if edited_by else None,
+            "userContentEdits": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [{"editor": {"login": e}} for e in editors],
+            },
         }
     )
+
+
+REVIEW_RUN = "100"
+THIS_RUN = "200"
+
+
+def run(workflow: int = 9, head: str = "a" * 40, event: str = "pull_request", repo: str = "o/r") -> str:
+    """A run as the runs API answers it."""
+    return json.dumps({"workflow_id": workflow, "head_sha": head, "event": event, "repository": {"full_name": repo}})
+
+
+def block(entries: list[dict[str, Any]], run_id: str = REVIEW_RUN, head: str = "a" * 40) -> str:
+    """The kept block, as the keep step writes it."""
+    encoded = base64.b64encode(json.dumps(entries).encode()).decode()
+    return f"<!-- argos-follow-ups-kept run={run_id} head={head} {encoded} -->"
 
 
 def key(file: str, ident: str) -> str:
@@ -109,7 +129,10 @@ class Steps(unittest.TestCase):
             "PR_URL": "https://github.com/o/r/pull/5",
             "PR_CREATED": "2026-11-01T00:00:00Z",
             "MERGE_SHA": "c" * 40,
-            "AUTHOR": "argos-by-ahrena[bot]",
+            "HEAD_SHA": "a" * 40,
+            "GITHUB_RUN_ID": THIS_RUN,
+            f"RUN_{REVIEW_RUN}": run(),
+            f"RUN_{THIS_RUN}": run(),
             "NODE": node(),
         }
         return subprocess.run(["bash", "-e", str(path)], env={**base, **env}, capture_output=True, text=True)
@@ -123,20 +146,20 @@ class Steps(unittest.TestCase):
     def keep(self, *findings: dict[str, Any]) -> str:
         """Runs the keep step on these findings and returns what it adds to the opinion."""
         (self.root / "review.json").write_text(json.dumps({"findings": list(findings)}))
-        done = self.run_script(KEEP)
+        done = self.run_script(KEEP, GITHUB_RUN_ID=REVIEW_RUN)
         self.assertEqual(done.returncode, 0, done.stderr)
         listed = self.root / "followups.md"
         return listed.read_text() if listed.exists() else ""
 
     def kept(self, opinion: str) -> list[dict[str, Any]]:
-        [block] = re.findall(r"<!-- argos-follow-ups-kept ([A-Za-z0-9+/=]*) -->", opinion)
-        parsed: list[dict[str, Any]] = json.loads(base64.b64decode(block))
+        [found] = re.findall(rf"<!-- argos-follow-ups-kept run={REVIEW_RUN} head={'a' * 40} ([A-Za-z0-9+/=]*) -->", opinion)
+        parsed: list[dict[str, Any]] = json.loads(base64.b64decode(found))
         return parsed
 
     def opinion(self, *findings: dict[str, Any], author: str = "argos-by-ahrena[bot]", model: str = "") -> None:
         """The pull request's comments, with the opinion the keep step wrote for these findings."""
         body = "<!-- ahrena-review -->\n**Verdict:** `approve`\n" + model + "\n" + self.keep(*findings)
-        others = {"user": {"login": "someone"}, "body": "<!-- ahrena-review -->\n<!-- argos-follow-ups-kept W10= -->"}
+        others = {"user": {"login": "someone"}, "body": "<!-- ahrena-review -->\n" + block([dict(OTHER, key="0" * 12)])}
         (self.root / "comments.json").write_text(json.dumps([[others, {"user": {"login": author}, "body": body}]]))
         self.log.write_text("")
 
@@ -227,12 +250,19 @@ class NothingOpensWhileThePullRequestIsOpen(Steps):
         self.assertIn("needs: review", job("second"))
 
     def test_the_follow_ups_job_asks_no_more_than_callers_grant(self) -> None:
-        """#223/AC-2: issues: write and pull-requests are in every caller's set; no checks: write, no app."""
+        """#223/AC-2: issues: write, pull-requests and actions: read are in every caller's set; no checks: write, no
+        app."""
         follow_ups = job("follow-ups")
         scopes = dict(re.findall(r"^      ([a-z-]+): (read|write)$", follow_ups, re.M))
-        self.assertEqual(scopes, {"issues": "write", "pull-requests": "read"})
+        self.assertEqual(scopes, {"issues": "write", "pull-requests": "read", "actions": "read"})
         self.assertNotIn("secrets.", follow_ups)
         self.assertIn("timeout-minutes:", follow_ups)
+
+    def test_the_review_job_no_longer_asks_for_issues(self) -> None:
+        """#223/AC-2: no step of it, and not the runtime it calls, uses the issues API."""
+        scopes = dict(re.findall(r"^      ([a-z-]+): (read|write)$", job("review"), re.M))
+        self.assertNotIn("issues", scopes)
+        self.assertEqual(scopes["pull-requests"], "write")
 
     def test_the_header_says_a_caller_without_closed_opens_nothing(self) -> None:
         """#223/AC-2"""
@@ -280,29 +310,31 @@ class OpenedOnceAfterTheMerge(Steps):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.creates(), [])
 
-    def test_an_org_without_the_app_reads_the_github_actions_opinion(self) -> None:
-        """#223/AC-3"""
-        self.opinion(WARNING, author="github-actions[bot]")
-        self.open_kept(AUTHOR="github-actions[bot]")
-        self.assertEqual(len(self.creates()), 1)
-
-    def test_an_org_with_the_app_does_not_read_a_github_actions_opinion(self) -> None:
-        """#223/AC-3: any workflow of the repository can post as github-actions[bot]."""
+    def test_without_an_opinion_of_the_app_the_github_actions_one_is_read(self) -> None:
+        """#223/AC-3: an org without the app publishes as github-actions[bot]."""
         self.opinion(WARNING, author="github-actions[bot]")
         done = self.open_kept()
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(self.creates(), [])
+        self.assertEqual(len(self.creates()), 1)
 
-    def test_the_author_is_the_one_the_publish_step_uses(self) -> None:
-        """#223/AC-3"""
-        self.assertIn(
-            "AUTHOR: ${{ vars.ARGOS_APP_ID != '' && 'argos-by-ahrena[bot]' || 'github-actions[bot]' }}",
-            job("follow-ups"),
-        )
+    def test_beside_an_opinion_of_the_app_a_github_actions_comment_is_not_read(self) -> None:
+        """#223/AC-3: any workflow of the repository can post as github-actions[bot], later than the app."""
+        self.opinion(WARNING)
+        [comments] = json.loads((self.root / "comments.json").read_text())
+        later = {"user": {"login": "github-actions[bot]"}, "body": "<!-- ahrena-review -->\n" + block([dict(OTHER, key="0" * 12)])}
+        (self.root / "comments.json").write_text(json.dumps([comments + [later]]))
+        done = self.open_kept()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        [create] = self.creates()
+        self.assertIn("nome pouco claro", create)
+
+    def test_the_author_is_read_from_the_comments_and_not_from_a_variable(self) -> None:
+        """#223/AC-3: a caller may set ARGOS_APP_ID only in the environment the review job runs in."""
+        self.assertNotIn("vars.ARGOS_APP_ID", job("follow-ups"))
 
     def test_an_opinion_someone_else_edited_opens_nothing(self) -> None:
-        """#223/AC-3"""
-        for answer in (node("someone"), "null"):
+        """#223/AC-3: every edit is read, page by page, and a node that does not come back is an edit."""
+        for answer in (node("someone"), node("argos-by-ahrena", "someone"), node("someone", "argos-by-ahrena"), "null"):
             with self.subTest(node=answer):
                 self.opinion(WARNING)
                 done = self.open_kept(NODE=answer)
@@ -317,10 +349,9 @@ class OpenedOnceAfterTheMerge(Steps):
         self.assertEqual(len(self.creates()), 1)
 
     # Any: a finding is JSON with fields of several types.
-    def forged(self, *entries: dict[str, Any]) -> None:
+    def forged(self, *entries: dict[str, Any], run_id: str = REVIEW_RUN, head: str = "a" * 40) -> None:
         """An opinion whose kept block did not go through the keep step."""
-        block = base64.b64encode(json.dumps(list(entries)).encode()).decode()
-        body = f"<!-- ahrena-review -->\n<!-- argos-follow-ups-kept {block} -->"
+        body = "<!-- ahrena-review -->\n" + block(list(entries), run_id, head)
         (self.root / "comments.json").write_text(
             json.dumps([[{"user": {"login": "argos-by-ahrena[bot]"}, "body": body}]])
         )
@@ -351,7 +382,18 @@ class OpenedOnceAfterTheMerge(Steps):
         issues = self.root / "issues.json"
         for text, opened in ((f"another PR's follow-up\n{marker}", 1), (f"{marker}\nbody", 0)):
             with self.subTest(body=text):
-                issues.write_text(json.dumps([{"number": 7, "body": text}]))
+                issues.write_text(json.dumps([{"number": 7, "user": {"login": "github-actions[bot]"}, "body": text}]))
+                self.opinion(WARNING)
+                self.open_kept(ISSUES=str(issues))
+                self.assertEqual(len(self.creates()), opened)
+
+    def test_only_an_issue_the_argos_opened_counts_as_opened(self) -> None:
+        """#223/AC-3: anyone may open an issue whose first line is the marker, and the key is predictable."""
+        marker = f"<!-- argos-follow-up pr=5 key={key('src/x.ts', 'naming-1')} -->"
+        issues = self.root / "issues.json"
+        for author, opened in (("someone", 1), ("github-actions[bot]", 0), ("argos-by-ahrena[bot]", 0)):
+            with self.subTest(author=author):
+                issues.write_text(json.dumps([{"number": 7, "user": {"login": author}, "body": f"{marker}\nbody"}]))
                 self.opinion(WARNING)
                 self.open_kept(ISSUES=str(issues))
                 self.assertEqual(len(self.creates()), opened)
@@ -410,6 +452,53 @@ class OpenedOnceAfterTheMerge(Steps):
         self.assertTrue(any("-f type=Task" in c for c in self.calls()))
 
 
+class TheBlockIsTheReviewOfTheMergedHead(Steps):
+    """#223/AC-3: the kept block names the run that kept it and the head it reviewed."""
+
+    def test_the_keep_step_writes_the_run_and_the_head(self) -> None:
+        """#223/AC-3"""
+        self.assertEqual(len(self.kept(self.keep(WARNING))), 1)
+
+    def test_an_opinion_of_another_head_opens_nothing_and_is_not_an_error(self) -> None:
+        """#223/AC-3: a later push merged without a new opinion."""
+        self.opinion(WARNING)
+        done = self.open_kept(HEAD_SHA="b" * 40)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.creates(), [])
+        self.assertIn("outro head", (self.root / "summary").read_text())
+
+    def test_a_run_that_is_not_the_review_of_this_workflow_at_that_head_opens_nothing(self) -> None:
+        """#223/AC-3"""
+        for name, answer in (
+            ("another workflow", run(workflow=8)),
+            ("another head", run(head="b" * 40)),
+            ("another event", run(event="push")),
+            ("another repository", run(repo="x/y")),
+            ("not found", ""),
+        ):
+            with self.subTest(name):
+                self.opinion(WARNING)
+                done = self.open_kept(**{f"RUN_{REVIEW_RUN}": answer})
+                self.assertNotEqual(done.returncode, 0)
+                self.assertEqual(self.creates(), [])
+
+    def test_a_review_on_pull_request_target_counts(self) -> None:
+        """#223/AC-3"""
+        self.opinion(WARNING)
+        done = self.open_kept(**{f"RUN_{REVIEW_RUN}": run(event="pull_request_target")})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(self.creates()), 1)
+
+    def test_a_block_with_no_run_and_head_opens_nothing(self) -> None:
+        """#223/AC-3: a block from before this change, or written by hand."""
+        encoded = base64.b64encode(json.dumps([dict(WARNING, key="0" * 12)]).encode()).decode()
+        body = f"<!-- ahrena-review -->\n<!-- argos-follow-ups-kept {encoded} -->"
+        (self.root / "comments.json").write_text(json.dumps([[{"user": {"login": "argos-by-ahrena[bot]"}, "body": body}]]))
+        done = self.open_kept()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.creates(), [])
+
+
 class AToolThatCouldNotRunIsNotVerified(Steps):
     """#223/AC-4"""
 
@@ -428,12 +517,18 @@ class AToolThatCouldNotRunIsNotVerified(Steps):
         self.open_kept()
         self.assertEqual(self.creates(), [])
 
-    def test_the_wording_in_portuguese_counts_too(self) -> None:
-        """#223/AC-4"""
-        for title in ("não foi possível rodar o tflint", "o trivy não rodou", "não consegui executar o script"):
+    def test_only_the_kind_decides_and_never_the_title(self) -> None:
+        """#223/AC-4: findings about code that does not run read like a tool that could not run."""
+        for title in (
+            "the deploy job cannot run on a fork",
+            "a migração não executou o backfill",
+            "the cleanup step did not run after a failure",
+            "check-exposure.py could not run",
+        ):
             with self.subTest(title=title):
-                opinion = self.keep({"severity": "warning", "title": title, "file": "f"})
-                self.assertEqual(self.kept(opinion), [])
+                opinion = self.keep({"severity": "warning", "title": title, "file": "f", "kind": "oque", "rule": "r"})
+                self.assertEqual([k["title"] for k in self.kept(opinion)], [title])
+                self.assertNotIn("### Não verificado", opinion)
 
     def test_a_finding_about_code_that_does_not_run_is_still_a_follow_up(self) -> None:
         """#223/AC-4: only a tool of the review that could not run is not verified."""
@@ -460,6 +555,13 @@ class TheInstructionsAskForTheOfficialDocumentation(unittest.TestCase):
         text = self.managed()
         self.assertIn("`kind` `não verificado`", text)
         self.assertIn("`rule`", text)
+
+    def test_a_claim_with_no_source_is_a_warning_the_keep_step_reads(self) -> None:
+        """#223/AC-4 and AC-5: the keep step reads only `severity` `warning`."""
+        text = self.managed()
+        self.assertIn("registre-o com `severity` `warning` e `kind` `não verificado`", text)
+        self.assertIn("registre-a com `severity` `warning` e `kind` `não verificado`", text)
+        self.assertNotIn("não é bloqueante nem warning", text)
 
 
 class TheKeyIsTheFileAndTheRule(Steps):
