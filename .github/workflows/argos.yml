@@ -524,11 +524,19 @@ jobs:
           # Any other failure of the API is passing: the next poll tries again, until the deadline.
           run=""
           while :; do
-            # Only a run of this repository: a fork's PR can run the ci on the same head SHA.
+            # Only a run of this repository: a fork's PR can run the ci on the same head SHA. A page that holds none of
+            # this repository's runs but not every run of the head may hide its own: `{"truncated":true}`, which waits.
             if found="$(gh api "$runs" 2> "$RUNNER_TEMP/ci.err" | jq -c --arg repo "$REPO" --argjson since "$since" \
-                '[.workflow_runs[] | select(.head_repository.full_name == $repo and (.created_at | fromdate) >= $since)]
-                | sort_by(.created_at) | last // empty | {id, status, conclusion}')"; then
+                '[.workflow_runs[] | select(.head_repository.full_name == $repo)] as $own
+                | if ($own | length) == 0 and (.total_count // 0) > (.workflow_runs | length) then {truncated: true}
+                  else $own | map(select((.created_at | fromdate) >= $since)) | sort_by(.created_at) | last // empty
+                  | {id, status, conclusion} end')"; then
               run="${found:-$run}"
+              if [ "$run" = '{"truncated":true}' ]; then
+                echo "::warning::the page of $CI_WORKFLOW runs read for $HEAD holds none of this repository's: the Argos waits for a green ci and does not review"
+                echo "review=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
               if [ -n "$run" ] && [ "$(jq -r .status <<<"$run")" = completed ]; then break; fi
             elif denied; then
               echo "::warning::the job cannot read the runs of $CI_WORKFLOW (the caller gives no actions: read, or the workflow does not exist): the Argos reviews without the ci"

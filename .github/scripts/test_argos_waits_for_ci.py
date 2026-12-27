@@ -365,6 +365,15 @@ class OnlyAGreenCiLetsTheArgosReview(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stderr + again.stdout)
         self.assertEqual(self.outputs()["review"], "true")
 
+    def test_a_page_of_fork_runs_that_hides_this_repository_s_waits_for_a_green_ci(self) -> None:
+        """#183/AC-1: 50 fork runs on the head, newer than this repository's, fill the one page read: fail closed."""
+        forks = [ci_run(100 + n, "completed", "success", f"2026-11-29T10:01:{n:02d}Z", repo="fork/r") for n in range(50)]
+        (self.fixtures / "runs.0.json").write_text(json.dumps({"total_count": 51, "workflow_runs": forks}))
+        done = self.run_step(START_SECONDS="0")
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertEqual(self.outputs()["review"], "false")
+        self.assertIn("waits for a green ci", done.stdout)
+
 
 def job(name: str) -> str:
     """The text of one job of argos.yml, up to the next job."""
@@ -634,6 +643,16 @@ class TheVerdictReadsTheHeadsCi(unittest.TestCase):
         self.calls.clear()
         self.assertEqual(self.decide(REVIEWED, [], ARGOS_RESULT="success", WAITS_FOR_CI="false", CI_WORKFLOW="")[0], 0)
         self.assertFalse([c for c in self.calls if "/actions/workflows/" in c[-1]])
+
+    def test_a_page_of_fork_runs_that_hides_this_repository_s_waits(self) -> None:
+        """#183/AC-2: 50 fork runs on the head, newer than this repository's, fill the one page read: fail closed.
+        Every run on the page and none of this repository's is still no wait (#183/AC-4)."""
+        forks = [ci_run(100 + n, "completed", "success", f"2026-12-27T10:02:{n:02d}Z", repo="fork/r") for n in range(50)]
+        self.ci = {"total_count": 51, "workflow_runs": forks}
+        self.assertEqual(self.inherited()[0], 2)
+        self.assertEqual(self.label_event()[0], 2)
+        self.ci = {"total_count": 50, "workflow_runs": forks}
+        self.assertEqual(self.inherited()[0], 0)
 
     def test_another_failure_to_read_the_ci_fails_the_verdict(self) -> None:
         """#183/AC-2: a rate limit or a server error is not read as no ci, which would let an old opinion release."""

@@ -553,6 +553,7 @@ def head_ci_waits(repo: str, workflow: str, head: str) -> bool:
     The same run the review job's `ci` step reads and waits for, read here too because the review job does not run on a
     label event. No workflow named, none to read or no run of the head is
     no wait, as in the review job. Any other failure raises, which fails the check: an unread red ci is not green.
+    A page that holds none of this repository's runs but not every run of the head may hide its own: that waits.
     """
     if not workflow:
         return False
@@ -566,7 +567,7 @@ def head_ci_waits(repo: str, workflow: str, head: str) -> bool:
     # Only a run of this repository: a fork's PR can run the ci on the same head SHA.
     own = [r for r in listed["workflow_runs"] if (r.get("head_repository") or {}).get("full_name") == repo]
     if not own:
-        return False
+        return int(listed.get("total_count", 0)) > len(listed["workflow_runs"])
     newest = max(own, key=lambda r: str(r["created_at"]))
     return not (newest["status"] == "completed" and newest["conclusion"] == "success")
 
