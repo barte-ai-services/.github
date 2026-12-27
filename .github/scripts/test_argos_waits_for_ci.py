@@ -1,4 +1,5 @@
-"""The Argos reviews a finished ci and takes its jobs to the Decisor (barte-ai-services/.github#62).
+"""The Argos reviews a finished ci and takes its jobs to the Decisor (barte-ai-services/.github#62), and reviews
+only when that ci ended green (barte-ai-services/.github#183).
 
 Runs the `ci` step of .github/workflows/argos.yml with bash and jq against a fake `gh` that answers the Actions
 API from fixtures, and reads what the file says about the step.
@@ -10,12 +11,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import argos_verdict
+from argos_hold_test import evaluate
+from argos_verdict_test import APPROVED, pr, unlabeled
+from argos_verdict_test import HEAD as VERDICT_HEAD
 from test_argos_hardening import TEXT, step_script
+from test_argos_release import condition
 
 HEAD = "b" * 40
 JOBS = [
@@ -106,12 +114,17 @@ class WaitsForTheCi(unittest.TestCase):
             timeout=30,
         )
 
-    def checks(self) -> list[dict[str, str]]:
+    def outputs(self) -> dict[str, str]:
+        """Each `key=value` line the step wrote, once each (#183)."""
         lines = self.output.read_text().splitlines()
-        self.assertEqual(len(lines), 1, lines)
-        key, value = lines[0].split("=", 1)
-        self.assertEqual(key, "checks")
-        parsed: list[dict[str, str]] = json.loads(value)
+        written = dict(line.split("=", 1) for line in lines)
+        self.assertEqual(len(written), len(lines), lines)
+        return written
+
+    def checks(self) -> list[dict[str, str]]:
+        written = self.outputs()
+        self.assertEqual(set(written) - {"review"}, {"checks"}, written)
+        parsed: list[dict[str, str]] = json.loads(written["checks"])
         return parsed
 
     def test_it_waits_until_the_run_completes_and_hands_over_its_jobs(self) -> None:
@@ -268,6 +281,196 @@ class TheStepInTheWorkflow(unittest.TestCase):
             if scope != "checks":
                 self.assertIn(f"\n  {scope}: read", template)
         self.assertIn("\n  checks: write", template)  # the reusable's verdict job creates the argos/verdict check (#108)
+
+
+class OnlyAGreenCiLetsTheArgosReview(unittest.TestCase):
+    """#183/AC-1, AC-3 to AC-5: the `ci` step says whether the Argos may review the head."""
+
+    # The same harness as WaitsForTheCi, without running its tests a second time.
+    setUp = WaitsForTheCi.setUp
+    tearDown = WaitsForTheCi.tearDown
+    runs = WaitsForTheCi.runs
+    run_step = WaitsForTheCi.run_step
+    outputs = WaitsForTheCi.outputs
+    checks = WaitsForTheCi.checks
+
+    def test_a_ci_that_did_not_end_green_does_not_let_the_argos_review(self) -> None:
+        """#183/AC-1"""
+        for conclusion in ("failure", "cancelled", "timed_out", "action_required", "skipped"):
+            with self.subTest(conclusion=conclusion):
+                (self.fixtures / "count").unlink(missing_ok=True)
+                self.runs([ci_run(7, "completed", conclusion, "2026-11-29T10:00:10Z")])
+                done = self.run_step()
+                self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+                self.assertEqual(self.outputs()["review"], "false")
+                self.assertIn("waits for a green ci", done.stdout)
+
+    def test_a_ci_that_does_not_end_inside_the_wait_does_not_let_the_argos_review(self) -> None:
+        """#183/AC-1"""
+        self.runs([ci_run(7, "in_progress", None, "2026-11-29T10:00:10Z")])
+        done = self.run_step(WAIT_SECONDS="0")
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertEqual(self.outputs()["review"], "false")
+
+    def test_the_run_s_conclusion_decides_even_without_its_jobs(self) -> None:
+        """#183/AC-1: the jobs call failing does not turn a red run into a review."""
+        (self.fixtures / "jobs-error").write_text("")
+        self.runs([ci_run(7, "completed", "failure", "2026-11-29T10:00:10Z")])
+        done = self.run_step()
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertEqual(self.outputs()["review"], "false")
+
+    def test_a_green_ci_lets_the_argos_review_with_its_jobs(self) -> None:
+        """#183/AC-3"""
+        (self.fixtures / "jobs.json").write_text(json.dumps({"jobs": [JOBS[0]]}))
+        self.runs([ci_run(7, "completed", "success", "2026-11-29T10:00:10Z")])
+        done = self.run_step()
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertEqual(self.outputs()["review"], "true")
+        self.assertEqual(self.checks(), [{"name": "lint", "conclusion": "success", "url": JOBS[0]["html_url"]}])
+
+    def test_without_a_ci_to_read_the_argos_reviews_as_before(self) -> None:
+        """#183/AC-4: no actions: read, no such workflow, or no run of the head: no `review=false`."""
+        for error in ("gh: Resource not accessible by integration (HTTP 403)", "gh: Not Found (HTTP 404)"):
+            with self.subTest(error=error):
+                (self.fixtures / "error").write_text(error)
+                done = self.run_step()
+                self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+                self.assertNotIn("review", self.outputs())
+        (self.fixtures / "error").unlink()
+        self.runs([])
+        done = self.run_step(START_SECONDS="0")
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertNotIn("review", self.outputs())
+
+    def test_running_the_argos_again_after_the_ci_was_re_run_green_reviews(self) -> None:
+        """#183/AC-5: a re-run keeps the run's id and creation time, and the step reads its new conclusion."""
+        self.runs([ci_run(7, "completed", "failure", "2026-11-29T10:00:10Z")])
+        first = self.run_step()
+        self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
+        self.assertEqual(self.outputs()["review"], "false")
+        (self.fixtures / "count").unlink()
+        self.runs([ci_run(7, "completed", "success", "2026-11-29T10:00:10Z")])
+        again = self.run_step()
+        self.assertEqual(again.returncode, 0, again.stderr + again.stdout)
+        self.assertEqual(self.outputs()["review"], "true")
+
+
+def job(name: str) -> str:
+    """The text of one job of argos.yml, up to the next job."""
+    at = TEXT[TEXT.index(f"\n  {name}:\n") + 1 :]
+    end = re.search(r"\n  [a-z-]+:\n", at)
+    return at if end is None else at[: end.start() + 1]
+
+
+def step_block(marker: str) -> str:
+    """The whole step whose header contains the marker, up to the next step or the end of its job."""
+    at = TEXT[TEXT.index(marker) :]
+    ends = [m.start() for m in re.finditer(r"\n      - name:|\n\n  [#a-z]", at[1:])]
+    return at if not ends else at[: ends[0] + 1]
+
+
+def step_condition(marker: str) -> str:
+    """The `if:` of a step, on one line, whether it is written inline or folded."""
+    [line] = [l.strip() for l in step_block(marker).splitlines() if l.strip().startswith("if:")]
+    return condition(marker) if line == "if: >-" else line.removeprefix("if:").strip()
+
+
+GATE = "steps.ci.outputs.review != 'false'"
+
+
+class TheReviewWaitsForAGreenCi(unittest.TestCase):
+    """#183/AC-1 to AC-4: what argos.yml does with the `ci` step's answer."""
+
+    def test_the_model_step_runs_only_when_the_ci_lets_it(self) -> None:
+        """#183/AC-1"""
+        self.assertEqual(step_condition("- name: o Argos lê o PR"), GATE)
+
+    def test_no_opinion_is_published_or_edited_without_the_model_step(self) -> None:
+        """#183/AC-1: the publish step reads the model step's outcome, which is skipped."""
+        cond = step_condition("- name: o parecer, no PR")
+        self.assertFalse(evaluate(cond, {"ci": "success", "argos": "skipped"}))
+        self.assertTrue(evaluate(cond, {"ci": "success", "argos": "success"}))
+        self.assertIn("steps.argos.outputs.verdict == 'approve'", step_condition("- name: os follow-ups"))
+        self.assertIn("steps.argos.outcome == 'success'", step_condition("- name: Turns auto-merge off"))
+
+    def test_the_review_job_does_not_end_red_while_it_waits(self) -> None:
+        """#183/AC-1: in block mode an empty blocking count is not a failure."""
+        self.assertIn("steps.argos.outcome == 'success'", step_condition("- name: o check\n"))
+
+    def test_the_review_job_tells_the_verdict_that_it_waits(self) -> None:
+        """#183/AC-2"""
+        self.assertIn("      waits-for-ci: ${{ steps.ci.outputs.review == 'false' }}\n", job("review"))
+        self.assertIn("          WAITS_FOR_CI: ${{ needs.review.outputs.waits-for-ci }}\n", job("verdict"))
+
+    def test_the_merge_reads_a_verdict_and_an_approve_a_waiting_review_never_gives(self) -> None:
+        """#183/AC-2: the merge refuses a pending verdict, and the skipped model gives no approve."""
+        merge = job("merge")
+        self.assertIn("needs.verdict.outputs.pending != 'true'", merge)
+        self.assertIn("needs.review.outputs.verdict == 'approve'", merge)
+        self.assertIn("      verdict: ${{ steps.argos.outputs.verdict }}\n", job("review"))
+
+    def test_a_caller_that_passes_its_checks_or_no_ci_workflow_is_reviewed_as_before(self) -> None:
+        """#183/AC-4: the `ci` step does not run, so its answer is empty and is not `false`."""
+        ci = step_condition("- name: o ci do head, antes da review")
+        self.assertEqual(ci, "inputs.checks == '' && inputs.ci-workflow != '' && steps.inherit.outputs.inherited != 'true'")
+        self.assertIn("!contains(fromJSON('[\"failure\", \"cancelled\"]'), inputs.pipeline-result)", job("review"))
+
+    def test_the_header_says_a_red_ci_is_not_reviewed(self) -> None:
+        """#183/AC-1"""
+        header = TEXT[: TEXT.index("\non:")]
+        self.assertNotIn("reaches the Argos as a red check", header)
+        self.assertIn("#183", header)
+
+
+class TheVerdictWaitsForAGreenCi(unittest.TestCase):
+    """#183/AC-2 and AC-3: argos/verdict is pending while the review waits for the ci."""
+
+    def test_the_verdict_is_pending_and_says_why(self) -> None:
+        """#183/AC-2"""
+        verdict = argos_verdict.decide(pr(waits_for_ci=True))
+        self.assertEqual((verdict.pending, verdict.passed), (True, False))
+        self.assertIn("waits for a green `ci`", verdict.reason)
+
+    def test_an_older_opinion_does_not_release_the_head(self) -> None:
+        """#183/AC-2: an approve of this head, of a commit it only merges the base into, or an admin's lift."""
+        for waiting in (
+            pr(waits_for_ci=True, review=APPROVED),
+            pr(waits_for_ci=True, same_diff=True),
+            pr(waits_for_ci=True, review=None, hold_event=unlabeled()),
+        ):
+            verdict = argos_verdict.decide(waiting)
+            self.assertEqual((verdict.pending, verdict.passed), (True, False))
+
+    def test_with_a_green_ci_the_verdict_is_as_before(self) -> None:
+        """#183/AC-3"""
+        self.assertTrue(argos_verdict.decide(pr()).passed)
+        self.assertFalse(argos_verdict.decide(pr()).pending)
+
+    def test_the_script_reads_the_wait_from_its_environment(self) -> None:
+        """#183/AC-2: and an absent or other value is no wait (#183/AC-4)."""
+        env = {
+            "REPO": "o/r",
+            "PR": "7",
+            "BASE": "0" * 40,
+            "HEAD": VERDICT_HEAD,
+            "ARGOS_RESULT": "success",
+            "SECOND_RESULT": "skipped",
+        }
+        for value, pending in (("true", True), ("false", False), (None, False)):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "out"
+                more = {"GITHUB_OUTPUT": str(out)} | ({} if value is None else {"WAITS_FOR_CI": value})
+                seen: list[argos_verdict.Run] = []
+
+                def load(repo: str, number: str, run: argos_verdict.Run) -> argos_verdict.PullRequest:
+                    seen.append(run)
+                    return pr(waits_for_ci=run.waits_for_ci)
+
+                with mock.patch.dict(os.environ, env | more, clear=True), mock.patch("argos_verdict.load", load):
+                    self.assertEqual(argos_verdict.main(), 0)
+                self.assertEqual(seen[0].waits_for_ci, pending)
+                self.assertEqual("pending=true" in (out.read_text() if out.exists() else ""), pending)
 
 
 if __name__ == "__main__":

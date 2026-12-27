@@ -42,7 +42,8 @@ gets the label back.
 Run by the verdict job of the reusable .github/workflows/argos.yml (barte-ai-services/.github#108),
 from the commit of that workflow and never from the pull request, with GH_TOKEN, REPO, PR, BASE,
 HEAD, ARGOS_RESULT and SECOND_RESULT in the environment, in a checkout of the head with its history. It exits 1
-when the check fails. A draft or argos:hold is a wait and not a failure (#177): it exits 0 and says `pending=true` in
+when the check fails. A draft or argos:hold is a wait and not a failure (#177), and so is a head whose ci did not end
+green, which WAITS_FOR_CI=true says (#183): no earlier opinion releases it. A wait exits 0 and says `pending=true` in
 GITHUB_OUTPUT, and the workflow publishes a check run in progress, which a ruleset does not let merge. When VERDICT_REASON_FILE is set, the reason is written there too, for the
 step that publishes it in the argos/verdict check run.
 """
@@ -142,6 +143,8 @@ class PullRequest:
     # When someone else last edited or deleted a comment of the CI Argos, and when the base last changed: "" is never. (#173)
     altered_at: str = ""
     rebased_at: str = ""
+    # The head's ci did not end green, so the review job did not review it (#183).
+    waits_for_ci: bool = False
 
 
 @dataclass(frozen=True)
@@ -299,6 +302,14 @@ def decide(pr: PullRequest) -> Verdict:
         return Verdict(False, "the pull request is a draft, and the CI Argos does not read drafts", pending=True)
     if pr.argos_result not in ("success", "skipped"):
         return Verdict(False, f"the CI Argos job ended {pr.argos_result}")
+    # Before any opinion or lift is read: an earlier one is about a head the ci has not cleared (#183).
+    if pr.waits_for_ci:
+        return Verdict(
+            False,
+            "the review waits for a green `ci`: the ci of the head did not end in success; "
+            "re-run it, and once it is green, re-run the Argos",
+            pending=True,
+        )
     if pr.held:
         return Verdict(False, f"{HOLD} is on: a person releases the pull request", pending=True)
     if approved and second_failed(pr):
@@ -538,6 +549,8 @@ class Run:
     base: str
     argos_result: str
     second_result: str
+    # The review job waited for a green ci and did not review (#183).
+    waits_for_ci: bool = False
 
 
 def load(repo: str, number: str, run: Run) -> PullRequest:
@@ -563,13 +576,16 @@ def load(repo: str, number: str, run: Run) -> PullRequest:
         other_base=other_base,
         altered_at=said.altered_at,
         rebased_at=said.rebased_at,
+        waits_for_ci=run.waits_for_ci,
     )
 
 
 def main() -> int:
     env = os.environ
     repo, number = env["REPO"], env["PR"]
-    run = Run(env["HEAD"], env["BASE"], env["ARGOS_RESULT"], env["SECOND_RESULT"])
+    run = Run(
+        env["HEAD"], env["BASE"], env["ARGOS_RESULT"], env["SECOND_RESULT"], env.get("WAITS_FOR_CI") == "true"
+    )
     verdict = decide(load(repo, number, run))
     if verdict.restore_hold:
         gh("-X", "POST", f"repos/{repo}/issues/{number}/labels", "-f", f"labels[]={HOLD}")
