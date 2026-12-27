@@ -1,4 +1,4 @@
-# A repository whose marketplaces were declared before the pin: --apply moves each ref to the source's.
+# A repository whose marketplaces were declared on other refs: --apply moves each ref to the source's.
 model = "gpt-5"
 
 [mcp_servers.docs]
@@ -9,7 +9,7 @@ ref = "keep-me"
 # the line below is the one that moves
 source_type = "git"
 source = "https://github.com/ahrenatechnology/ahrena-framework.git"
-ref = "main"   # follows the branch
+ref = "b68b90f292a491f504ab79354c8d2924ff753ad4"   # the previous pin
 
 [marketplaces.barte]
 source_type = "git"

@@ -9,13 +9,14 @@ name: claude-settings-check
 #
 # The check fails when a file is missing or invalid, when a marketplace is missing or points to another repository or
 # ref, when a plugin of the minimum set is missing or disabled, and when the directive is absent or stale (the
-# `install.py --check` of the installer of ahrena-framework at its pin, #118). Extra plugins and extra keys pass. Each problem is
+# `install.py --check` of the installer of ahrena-framework main). Extra plugins and extra keys pass. Each problem is
 # one `::error` line. The fix is claude_settings_check.py --apply, then the installer.
 #
-# #118: the `ahrena` catalog (marketplace.json) and this installer are pinned to one commit, the one agents/claude-settings.json
-# #118: and agents/codex-config.toml declare; a test keeps them equal. The plugin code is not pinned: the catalog's entries
-# #118: are `git-subdir` and follow main with no `sha`, so it tracks ahrena-framework main (docs/claude-settings.md). Move the pin
-# #118: by hand, in every place at once; the doc says how.
+# #181: the Ahrena is never pinned: the `ahrena` catalog, this installer and the plugin code follow ahrena-framework main,
+# #181: because it is ours and a pin keeps its improvements out (docs/claude-settings.md).
+# #184: during the switch from the previous pin b68b90f2 (#118), the script also accepts `ahrena` on that commit and the
+# #184: directive its installer wrote, each with a `::warning`, so no caller turns red before its own pull request.
+# #184: Stage 2 (#185) drops the previous installer and the commit.
 #
 # The script and the sources come from this repository's `ref` (main by default), by a second checkout, so a fix
 # to the minimum set reaches every caller without a pin to move. This repository's own ci.yml passes its own commit as
@@ -71,8 +72,17 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: ahrenatechnology/ahrena-framework
-          ref: b68b90f292a491f504ab79354c8d2924ff753ad4 # main 2026-12-08, #402
+          ref: main
           path: .ahrena-framework
+          sparse-checkout: engineering/development/skills/installing-the-agency
+          sparse-checkout-cone-mode: true
+          persist-credentials: false
+      - name: Checkout the previous installer of the agency
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ahrenatechnology/ahrena-framework
+          ref: b68b90f292a491f504ab79354c8d2924ff753ad4 # the previous pin, only during the switch to main (#181, #184)
+          path: .ahrena-framework-previous
           sparse-checkout: engineering/development/skills/installing-the-agency
           sparse-checkout-cone-mode: true
           persist-credentials: false
@@ -87,4 +97,7 @@ jobs:
       - name: The Athena directive is current
         run: |
           set -euo pipefail
-          python3 -I .ahrena-framework/engineering/development/skills/installing-the-agency/scripts/install.py --check .
+          git -C .ahrena-framework log -1 --format='installer: ahrena-framework %H'
+          python3 .claude-settings-check/.github/scripts/claude_settings_check.py --root . \
+            --directive .ahrena-framework/engineering/development/skills/installing-the-agency/scripts/install.py \
+            --directive .ahrena-framework-previous/engineering/development/skills/installing-the-agency/scripts/install.py

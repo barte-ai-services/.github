@@ -11,10 +11,15 @@ Stdlib only (Python 3.11+ for tomllib). A repository carries four things, one se
 
     claude_settings_check.py [--root .] [--source-dir agents]            check, one `::error` line per problem
     claude_settings_check.py --apply [--root .] [--source-dir agents]    add what is missing, then run the installer
+    claude_settings_check.py [--root .] --directive MAIN --directive PREVIOUS    the Athena directive, by the installers
 
 A marketplace of the source must be declared with the same source, repo and ref, and every plugin the source enables
-must be enabled. The ref is whatever the source declares: the `ahrena` catalog is pinned to a commit there
-(barte-ai-services/.github#117; the plugin code is not, it follows ahrena-framework main) and `barte` is on main, and the script knows neither; a bump is a change to the source.
+must be enabled. The ref is whatever the source declares: `ahrena` and `barte` are both on main, because the Ahrena is
+never pinned (barte-ai-services/.github#181). During the switch from the old pin (plan #184), `ahrena` on
+PREVIOUS_AHRENA_REF also passes, with a `::warning` that `--apply` moves it; stage 2 (#185) removes that.
+`--directive` runs `install.py --check` of each installer given, in order: the first (ahrena-framework main) decides, and
+a later one (the previous pin) is asked only when the first finds the directive stale or absent, and then passes with a
+`::warning`. An installer error (exit 2) is not a stale directive and is not retried.
 Extra plugins, extra tables and extra keys pass. `--apply` is idempotent: it never flips a disabled plugin, keeps every
 other key and its order, and appends the missing Codex tables as text after the existing ones. The one entry it rewrites is
 the `ref` of a marketplace of the source that has the same repository (Codex: the same source_type and source): a missing
@@ -31,6 +36,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 import tomllib
 from collections.abc import Sequence
@@ -46,10 +52,27 @@ CODEX_CONFIG = Path(".codex") / "config.toml"
 INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")
 CLAUDE_MARKET_FIELDS = ("source", "repo", "ref")
 CODEX_MARKET_FIELDS = ("source_type", "source", "ref")
+# `#184`: the commit the `ahrena` marketplace and the installer were pinned to (`#118`). It passes only while the org moves to
+# main (`#181`), so no repository turns red before its own pull request; stage 2 (`#185`) deletes it.
+PREVIOUS_AHRENA_REF = "b68b90f292a491f504ab79354c8d2924ff753ad4"
+SWITCHING = {"ahrena": PREVIOUS_AHRENA_REF}
 
 
 def error(file: str, message: str) -> str:
     return f"::error file={file}::{message}"
+
+
+def warning(file: str, message: str) -> str:
+    return f"::warning file={file}::{message}"
+
+
+def ref_problem(name: str, market: str, have: object, expected: object) -> str | None:
+    """None when the ref is the source's; a warning for the previous pin during the switch; else an error."""
+    if have == expected:
+        return None
+    if expected == "main" and SWITCHING.get(market) == have:
+        return warning(name, f"marketplace `{market}`: ref is the previous pin {have!r}, accepted during the switch to 'main' (barte-ai-services/.github#181); run claude_settings_check.py --apply to move it.")
+    return error(name, f"marketplace `{market}`: ref is {have!r}, expected {expected!r}.")
 
 
 def section(document: Doc, key: str) -> Doc:
@@ -84,7 +107,10 @@ def claude_problems(name: str, settings: Doc, source: Doc) -> list[str]:
         have_source = section(have, "source")
         for field in CLAUDE_MARKET_FIELDS:
             expected = section(wanted, "source").get(field)
-            if have_source.get(field) != expected:
+            if field == "ref":
+                problem = ref_problem(name, market, have_source.get(field), expected)
+                found += [problem] if problem else []
+            elif have_source.get(field) != expected:
                 found.append(error(name, f"marketplace `{market}`: source.{field} is {have_source.get(field)!r}, expected {expected!r}."))
     enabled = section(settings, "enabledPlugins")
     for plugin in minimum(source, section(source, "enabledPlugins"), ""):
@@ -104,7 +130,10 @@ def codex_problems(name: str, config: Doc, source: Doc) -> list[str]:
             found.append(error(name, f"marketplace `{market}` is missing from [marketplaces]; run claude_settings_check.py --apply."))
             continue
         for field in CODEX_MARKET_FIELDS:
-            if have.get(field) != wanted.get(field):
+            if field == "ref":
+                problem = ref_problem(name, market, have.get(field), wanted.get(field))
+                found += [problem] if problem else []
+            elif have.get(field) != wanted.get(field):
                 found.append(error(name, f"marketplace `{market}`: {field} is {have.get(field)!r}, expected {wanted.get(field)!r}."))
     plugins = section(config, "plugins")
     for plugin in minimum(source, section(source, "plugins"), "enabled"):
@@ -139,6 +168,25 @@ def check(root: Path, settings_rel: str, claude_source: Doc, codex_source: Doc) 
         if not (root / filename).is_file():
             found.append(error(filename, f"{filename} does not exist. Run the Ahrena installer (installing-the-agency/scripts/install.py) to write it with the Athena directive."))
     return found
+
+
+def check_directive(root: Path, installers: Sequence[Path]) -> int:
+    """`install.py --check` of each installer in order; the first decides, a later one passes only during the switch (#184)."""
+    for index, installer in enumerate(installers):
+        if not installer.is_file():
+            print(error(str(installer), f"the installer {installer} does not exist."))
+            return 2
+        done = subprocess.run([sys.executable, "-I", str(installer), "--check", str(root)], capture_output=True, text=True, check=False)
+        print(done.stdout + done.stderr, end="")
+        if done.returncode == 0:
+            if index:
+                print(warning("AGENTS.md", f"the Athena directive is the one of the previous Ahrena installer ({installer}), accepted during the switch to main (barte-ai-services/.github#181); run the installer of ahrena-framework main to refresh it."))
+            return 0
+        if done.returncode != 1:
+            print(error("AGENTS.md", f"the installer {installer} failed with exit {done.returncode}; the report is above."))
+            return done.returncode
+    print(error("AGENTS.md", "the Athena directive is not current for the installer of ahrena-framework main; run it to refresh CLAUDE.md and AGENTS.md."))
+    return 1
 
 
 def align_claude_market(market: str, have: object, wanted: Doc) -> list[str]:
@@ -296,7 +344,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--source-dir", type=Path, default=Path("agents"), help="the folder with claude-settings.json and codex-config.toml")
     parser.add_argument("--settings", default=".claude/settings.json", help="the Claude settings file, relative to the root")
     parser.add_argument("--apply", action="store_true", help="add what is missing instead of reporting it")
+    parser.add_argument("--directive", type=Path, action="append", default=[], help="an install.py whose --check judges the directive; main first, then the previous pin")
     args = parser.parse_args(argv)
+
+    if args.directive:
+        return check_directive(args.root, args.directive)
 
     try:
         claude_source = read_json(args.source_dir / CLAUDE_SOURCE)
@@ -311,9 +363,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     found = check(args.root, args.settings, claude_source, codex_source)
     for line in found:
         print(line)
-    if not found:
+    failed = any(line.startswith("::error") for line in found)
+    if not failed:
         print("The repository carries the minimum Claude Code and Codex set.")
-    return 1 if found else 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
