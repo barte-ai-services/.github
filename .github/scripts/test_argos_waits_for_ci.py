@@ -20,7 +20,7 @@ from unittest import mock
 
 import argos_verdict
 from argos_hold_test import evaluate
-from argos_verdict_test import APPROVED, pr, unlabeled
+from argos_verdict_test import APPROVED, body, pr, unlabeled
 from argos_verdict_test import HEAD as VERDICT_HEAD
 from test_argos_hardening import TEXT, step_script
 from test_argos_release import condition
@@ -471,6 +471,187 @@ class TheVerdictWaitsForAGreenCi(unittest.TestCase):
                     self.assertEqual(argos_verdict.main(), 0)
                 self.assertEqual(seen[0].waits_for_ci, pending)
                 self.assertEqual("pending=true" in (out.read_text() if out.exists() else ""), pending)
+
+
+VERDICT_BASE = "0" * 40
+REVIEWED = "c" * 40
+ADMIN = "an-admin"
+
+
+def comment(reviewed: str) -> dict[str, object]:
+    """The CI Argos's opinion comment, approving `reviewed` with 0 blockers and auto_merge."""
+    return {
+        "user": {"login": argos_verdict.ARGOS},
+        "node_id": "IC_1",
+        "updated_at": "2026-12-27T10:00:00Z",
+        "body": body("approve", "auto_merge: risco=low", reviewed),
+    }
+
+
+def unlabel_by_admin() -> dict[str, object]:
+    return {
+        "event": "unlabeled",
+        "label": {"name": argos_verdict.HOLD},
+        "actor": {"login": ADMIN},
+        "created_at": "2026-12-27T10:05:00Z",
+    }
+
+
+class TheVerdictReadsTheHeadsCi(unittest.TestCase):
+    """#183/AC-2: the verdict job reads the head's ci itself, so no earlier opinion turns argos/verdict green over a
+    ci that is red or not finished, also where the review job did not read it: an inherited opinion, and a label
+    event, on which the whole review job is skipped. #183/AC-3 and AC-4: green, or with no ci to read, as before."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.calls: list[tuple[str, ...]] = []
+        self.ci: object = {"workflow_runs": []}
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def gh(self, *args: str) -> object:
+        """Answers the REST calls of argos_verdict.gh; the ci answer is `self.ci`, raised when it is an error."""
+        self.calls.append(args)
+        path = args[-1]
+        if "/actions/workflows/" in path:
+            if isinstance(self.ci, BaseException):
+                raise self.ci
+            return self.ci
+        if re.fullmatch(r"repos/o/r/pulls/7", path):
+            return {"draft": False, "labels": [], "base": {"ref": "main"}}
+        if "/compare/" in path:
+            return {"merge_base_commit": {"sha": VERDICT_BASE}}
+        if path == f"repos/o/r/collaborators/{ADMIN}/permission":
+            return {"permission": "admin"}
+        raise AssertionError(f"unexpected gh call {args}")
+
+    def decide(self, reviewed: str, timeline: list[dict[str, object]], **env: str) -> tuple[int, str]:
+        """Runs main() as the decide step does, with everything but the head's ci answered by fakes."""
+        reason = Path(self.tmp.name) / "reason"
+        output = Path(self.tmp.name) / "output"
+        output.write_text("")
+        base_env = {
+            "REPO": "o/r",
+            "PR": "7",
+            "BASE": VERDICT_BASE,
+            "HEAD": VERDICT_HEAD,
+            "SECOND_RESULT": "skipped",
+            "CI_WORKFLOW": "ci.yml",
+            "GITHUB_OUTPUT": str(output),
+            "VERDICT_REASON_FILE": str(reason),
+        }
+
+        def pages(path: str) -> list[object]:
+            if path.endswith("/comments"):
+                return [comment(reviewed)]
+            if path.endswith("/timeline"):
+                return timeline
+            raise AssertionError(f"unexpected pages call {path}")
+
+        with mock.patch.dict(os.environ, base_env | env, clear=True), \
+                mock.patch("argos_verdict.gh", self.gh), mock.patch("argos_verdict.pages", pages), \
+                mock.patch("argos_verdict.events", return_value=[]), \
+                mock.patch("argos_verdict.trusted", return_value=True), \
+                mock.patch("argos_verdict.same_diff", return_value=reviewed != VERDICT_HEAD):
+            code = argos_verdict.main()
+        pending = "pending=true" in output.read_text()
+        return (2 if pending else code), reason.read_text()
+
+    def inherited(self) -> tuple[int, str]:
+        """Path (a): the head only merges the base into the approved commit, so the review job skipped its ci step
+        and its `waits-for-ci` is false."""
+        return self.decide(REVIEWED, [], ARGOS_RESULT="success", WAITS_FOR_CI="false")
+
+    def label_event(self) -> tuple[int, str]:
+        """Path (b): an admin removed argos:hold, so the whole review job was skipped and wrote no output."""
+        return self.decide(VERDICT_HEAD, [unlabel_by_admin()], ARGOS_RESULT="skipped", WAITS_FOR_CI="")
+
+    def test_an_inherited_opinion_waits_for_a_red_or_unfinished_ci(self) -> None:
+        """#183/AC-2: path (a)"""
+        for status, conclusion in (("completed", "failure"), ("completed", "cancelled"), ("in_progress", None)):
+            with self.subTest(status=status, conclusion=conclusion):
+                self.ci = {"workflow_runs": [ci_run(9, status, conclusion, "2026-12-27T10:01:00Z")]}
+                code, reason = self.inherited()
+                self.assertEqual(code, 2, reason)
+                self.assertIn("waits for a green `ci`", reason)
+
+    def test_a_label_event_waits_for_a_red_or_unfinished_ci(self) -> None:
+        """#183/AC-2: path (b)"""
+        for status, conclusion in (("completed", "failure"), ("queued", None)):
+            with self.subTest(status=status, conclusion=conclusion):
+                self.ci = {"workflow_runs": [ci_run(9, status, conclusion, "2026-12-27T10:01:00Z")]}
+                code, reason = self.label_event()
+                self.assertEqual(code, 2, reason)
+                self.assertIn("waits for a green `ci`", reason)
+
+    def test_the_newest_run_of_this_repository_decides(self) -> None:
+        """#183/AC-2 #183/AC-5: an older green run, or a fork's green run on the same head, does not release it."""
+        self.ci = {"workflow_runs": [
+            ci_run(8, "completed", "success", "2026-12-27T09:00:00Z"),
+            ci_run(9, "completed", "failure", "2026-12-27T10:01:00Z"),
+            ci_run(10, "completed", "success", "2026-12-27T10:02:00Z", repo="fork/r"),
+        ]}
+        self.assertEqual(self.inherited()[0], 2)
+        self.ci = {"workflow_runs": [
+            ci_run(9, "completed", "success", "2026-12-27T10:01:00Z"),
+            ci_run(8, "completed", "failure", "2026-12-27T09:00:00Z"),
+        ]}
+        self.assertEqual(self.inherited()[0], 0)
+
+    def test_with_a_green_ci_both_paths_release_as_before(self) -> None:
+        """#183/AC-3"""
+        self.ci = {"workflow_runs": [ci_run(9, "completed", "success", "2026-12-27T10:01:00Z")]}
+        self.assertEqual(self.inherited()[0], 0)
+        self.assertEqual(self.label_event()[0], 0)
+        [ci_call] = [c for c in self.calls if "/actions/workflows/" in c[-1]][:1]
+        self.assertEqual(
+            ci_call[-1], f"repos/o/r/actions/workflows/ci.yml/runs?head_sha={VERDICT_HEAD}&event=pull_request&per_page=50"
+        )
+
+    def test_without_a_ci_to_read_both_paths_release_as_before(self) -> None:
+        """#183/AC-4: no run of the head, no such workflow or no actions: read, or no ci-workflow."""
+        failures = (
+            subprocess.CalledProcessError(1, "gh", stderr="gh: Not Found (HTTP 404)"),
+            subprocess.CalledProcessError(1, "gh", stderr="gh: Resource not accessible by integration (HTTP 403)"),
+        )
+        for answer in ({"workflow_runs": []}, *failures):
+            with self.subTest(answer=answer):
+                self.ci = answer
+                self.assertEqual(self.inherited()[0], 0)
+                self.assertEqual(self.label_event()[0], 0)
+        self.ci = {"workflow_runs": [ci_run(9, "completed", "failure", "2026-12-27T10:01:00Z")]}
+        self.calls.clear()
+        self.assertEqual(self.decide(REVIEWED, [], ARGOS_RESULT="success", WAITS_FOR_CI="false", CI_WORKFLOW="")[0], 0)
+        self.assertFalse([c for c in self.calls if "/actions/workflows/" in c[-1]])
+
+    def test_another_failure_to_read_the_ci_fails_the_verdict(self) -> None:
+        """#183/AC-2: a rate limit or a server error is not read as no ci, which would let an old opinion release."""
+        for stderr in ("gh: API rate limit exceeded for installation (HTTP 403)", "gh: Server Error (HTTP 502)"):
+            with self.subTest(stderr=stderr):
+                self.ci = subprocess.CalledProcessError(1, "gh", stderr=stderr)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.inherited()
+
+
+class TheVerdictJobReadsTheCi(unittest.TestCase):
+    """#183/AC-2 and AC-4: what argos.yml gives the verdict job to read the head's ci."""
+
+    def test_the_decide_step_gets_the_ci_workflow_unless_the_caller_passes_its_checks(self) -> None:
+        """#183/AC-4: the same condition as the review job's `ci` step, so `checks` and `ci-workflow: ''` read none."""
+        decide = step_block("- name: Decides the verdict")
+        self.assertIn("          CI_WORKFLOW: ${{ inputs.checks == '' && inputs.ci-workflow || '' }}\n", decide)
+
+    def test_the_verdict_job_reads_actions_and_asks_nothing_the_caller_does_not_give(self) -> None:
+        """#183/AC-2: `actions: read`, which every caller already grants for the review job."""
+        verdict = job("verdict")
+        self.assertIn("      actions: read\n", verdict)
+        permissions = verdict[verdict.index("    permissions:\n") : verdict.index("    steps:\n")]
+        granted = {line.strip() for line in permissions.splitlines() if re.fullmatch(r"      [a-z-]+: \w+", line)}
+        self.assertEqual(granted, {"contents: read", "pull-requests: write", "checks: write", "actions: read"})
+        template = (Path(__file__).resolve().parents[2] / "workflow-templates" / "argos.yml").read_text(encoding="utf-8")
+        self.assertIn("\n  actions: read", template)
+        self.assertIn("      actions: read\n", job("review"))
 
 
 if __name__ == "__main__":

@@ -10,7 +10,9 @@ name: argos
 # reviews only a ci that ended `success`: a red, cancelled or timed-out ci, or one that does not finish in
 # 40 min, skips the model, publishes and edits no opinion, skips the second review and the merge, and leaves the
 # review job green; the `verdict` job publishes `argos/verdict` pending, saying the review waits for a green `ci`,
-# and no earlier opinion releases the head. Re-running the Argos after the ci was re-run green reads the new
+# and no earlier opinion releases the head. The `verdict` job reads the head's newest ci run itself, so an
+# inherited opinion (the review job skips its ci step) and a label event (the review job does not run) wait for a
+# green ci too. Re-running the Argos after the ci was re-run green reads the new
 # result and reviews. The job reads the runs with the github.token, so the
 # caller gives `actions: read` (the Argos app has no Actions permission); a caller that does not grant it makes the
 # workflow fail to start. Without the ci workflow, or with no run of the head in 5 min, the step warns and the
@@ -1345,6 +1347,9 @@ jobs:
       pull-requests: write
       # Creates the check run argos/verdict.
       checks: write
+      # The head's ci run, which argos/verdict waits for when the review job did not read it (#183). Callers already
+      # grant it for the review job.
+      actions: read
     steps:
       - name: Fails for a fork
         if: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
@@ -1394,6 +1399,9 @@ jobs:
           SECOND_RESULT: ${{ needs.second.result }}
           # The review waited for a green ci and did not run: pending, whatever an older opinion says.
           WAITS_FOR_CI: ${{ needs.review.outputs.waits-for-ci }}
+          # The script reads the head's ci itself: an inherited opinion and a label event wait for it too (#183).
+          # Empty, as for the review job's `ci` step, when the caller passes `checks` or `ci-workflow: ''`.
+          CI_WORKFLOW: ${{ inputs.checks == '' && inputs.ci-workflow || '' }}
           VERDICT_REASON_FILE: ${{ runner.temp }}/argos-verdict-reason.txt
         run: python3 -I "$RUNNER_TEMP/argos-verdict-bin/argos_verdict.py"
       # The check the ruleset requires, named exactly argos/verdict (a reusable job would show up as

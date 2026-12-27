@@ -43,7 +43,9 @@ Run by the verdict job of the reusable .github/workflows/argos.yml (barte-ai-ser
 from the commit of that workflow and never from the pull request, with GH_TOKEN, REPO, PR, BASE,
 HEAD, ARGOS_RESULT and SECOND_RESULT in the environment, in a checkout of the head with its history. It exits 1
 when the check fails. A draft or argos:hold is a wait and not a failure (#177), and so is a head whose ci did not end
-green, which WAITS_FOR_CI=true says (#183): no earlier opinion releases it. A wait exits 0 and says `pending=true` in
+green, which WAITS_FOR_CI=true says (#183): no earlier opinion releases it. The script also reads the head's newest run
+of CI_WORKFLOW itself, because the review job does not read it on an inherited opinion and does not run on a label
+event; with CI_WORKFLOW empty, or no run, workflow or permission to read, it reads nothing and waits for nothing. A wait exits 0 and says `pending=true` in
 GITHUB_OUTPUT, and the workflow publishes a check run in progress, which a ruleset does not let merge. When VERDICT_REASON_FILE is set, the reason is written there too, for the
 step that publishes it in the argos/verdict check run.
 """
@@ -541,6 +543,34 @@ def last_hold_event(repo: str, number: str) -> HoldEvent | None:
     return HoldEvent(found[-1]["event"], found[-1]["created_at"], is_admin(repo, actor), actor == REUSABLE)
 
 
+# The REST API's answers when the token cannot read the runs: no `actions: read`, or no such workflow. (#183)
+NO_CI = ("HTTP 404", "Resource not accessible by integration")
+
+
+def head_ci_waits(repo: str, workflow: str, head: str) -> bool:
+    """The head's newest pull_request run of `workflow`, of this repository, has not ended in success. (#183)
+
+    The same run the review job's `ci` step reads, read here too because that step does not run on an inherited
+    opinion and the review job does not run on a label event. No workflow named, none to read or no run of the head is
+    no wait, as in the review job. Any other failure raises, which fails the check: an unread red ci is not green.
+    """
+    if not workflow:
+        return False
+    path = f"repos/{repo}/actions/workflows/{quote(workflow, safe='')}/runs?head_sha={head}&event=pull_request&per_page=50"
+    try:
+        listed = gh(path)
+    except subprocess.CalledProcessError as error:
+        if any(answer in error.stderr for answer in NO_CI) and "rate limit" not in error.stderr.lower():
+            return False
+        raise
+    # Only a run of this repository: a fork's PR can run the ci on the same head SHA.
+    own = [r for r in listed["workflow_runs"] if (r.get("head_repository") or {}).get("full_name") == repo]
+    if not own:
+        return False
+    newest = max(own, key=lambda r: str(r["created_at"]))
+    return not (newest["status"] == "completed" and newest["conclusion"] == "success")
+
+
 @dataclass(frozen=True)
 class Run:
     """What the workflow run gives this check: the commits of the event, and how the two reviews ended. (#173)"""
@@ -551,6 +581,8 @@ class Run:
     second_result: str
     # The review job waited for a green ci and did not review.
     waits_for_ci: bool = False
+    # The caller's ci workflow, which this check reads on the head; "" reads none. (#183)
+    ci_workflow: str = ""
 
 
 def load(repo: str, number: str, run: Run) -> PullRequest:
@@ -576,7 +608,7 @@ def load(repo: str, number: str, run: Run) -> PullRequest:
         other_base=other_base,
         altered_at=said.altered_at,
         rebased_at=said.rebased_at,
-        waits_for_ci=run.waits_for_ci,
+        waits_for_ci=run.waits_for_ci or head_ci_waits(repo, run.ci_workflow, run.head),
     )
 
 
@@ -584,7 +616,12 @@ def main() -> int:
     env = os.environ
     repo, number = env["REPO"], env["PR"]
     run = Run(
-        env["HEAD"], env["BASE"], env["ARGOS_RESULT"], env["SECOND_RESULT"], env.get("WAITS_FOR_CI") == "true"
+        env["HEAD"],
+        env["BASE"],
+        env["ARGOS_RESULT"],
+        env["SECOND_RESULT"],
+        env.get("WAITS_FOR_CI") == "true",
+        env.get("CI_WORKFLOW", ""),
     )
     verdict = decide(load(repo, number, run))
     if verdict.restore_hold:
