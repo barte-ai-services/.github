@@ -1702,23 +1702,29 @@ jobs:
           # was just before the merge, the merge commit's first parent.
           only_base_merges() {
             local bin="$RUNNER_TEMP/argos-follow-ups-bin" git_dir="$RUNNER_TEMP/argos-follow-ups.git" basic base
-            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ && "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || return 1
+            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ && "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || return 2
             mkdir -p "$bin"
             gh api "repos/barte-ai-services/.github/contents/.github/scripts/only-base-merges.sh?ref=$WORKFLOW_SHA" \
-              -H 'Accept: application/vnd.github.raw' > "$bin/only-base-merges.sh" || return 1
-            git init -q --bare "$git_dir" || return 1
+              -H 'Accept: application/vnd.github.raw' > "$bin/only-base-merges.sh" || return 2
+            git init -q --bare "$git_dir" || return 2
             # The credential goes in the git environment, never on the command line.
             basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
             echo "::add-mask::$basic"
             GIT_DIR="$git_dir" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
-              timeout 120 git fetch -q --no-tags "$GITHUB_SERVER_URL/$REPO" "$HEAD_SHA" "$MERGE_SHA" 2>/dev/null || return 1
-            base="$(GIT_DIR="$git_dir" git rev-parse --verify --quiet "$MERGE_SHA^1")" || return 1
+              timeout 120 git fetch -q --no-tags "$GITHUB_SERVER_URL/$REPO" "$HEAD_SHA" "$MERGE_SHA" 2>/dev/null || return 2
+            base="$(GIT_DIR="$git_dir" git rev-parse --verify --quiet "$MERGE_SHA^1")" || return 2
             bash "$bin/only-base-merges.sh" "$git_dir" "$kept_head" "$HEAD_SHA" "$base" 2>/dev/null
           }
           # The block names the review that kept it. A merged head that adds anything else to the reviewed one was
           # never reviewed: a later push merged without a new opinion, and nothing of the older one opens.
-          if [ "$kept_head" != "$HEAD_SHA" ] && ! only_base_merges; then
+          # 2 from only_base_merges is "could not decide", not "no": the job fails, so a re-run opens what was kept.
+          rc=0; [ "$kept_head" = "$HEAD_SHA" ] || only_base_merges || rc=$?
+          if [ "$rc" -eq 2 ]; then
+            echo "::error::não deu para conferir se o head que entrou só mesclou a main no revisado: nada foi aberto; rode o job de novo"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
             echo "O parecer com follow-ups é de outro head que não o que entrou na main: nada dele foi aberto." >> "$summary"
             exit 0
           fi

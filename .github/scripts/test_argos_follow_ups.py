@@ -470,8 +470,16 @@ class TheBlockIsTheReviewOfTheMergedHead(Steps):
     def test_an_opinion_of_another_head_opens_nothing_and_is_not_an_error(self) -> None:
         """#223/AC-3: a later push merged without a new opinion."""
         self.opinion(WARNING)
-        done = self.open_kept(HEAD_SHA="b" * 40)
-        self.assertEqual(done.returncode, 0, done.stderr)
+        # A history that can be fetched, so that it is the rule that says no.
+        repo = self.root / "server" / "o" / "r"
+        repo.mkdir(parents=True)
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        commit = [*git, "commit", "-q", "--allow-empty", "-m", "c"]
+        for command in ([*git, "init", "-q"], commit, commit):
+            subprocess.run(command, check=True, capture_output=True)
+        head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        done = self.open_kept(HEAD_SHA=head, MERGE_SHA=head)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(self.creates(), [])
         self.assertIn("outro head", (self.root / "summary").read_text())
 
@@ -573,6 +581,19 @@ class AnUpdateOfTheBranchAfterTheReview(Steps):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.creates(), [])
         self.assertIn("outro head", (self.root / "summary").read_text())
+
+    def test_a_history_that_could_not_be_fetched_fails_the_job_and_opens_nothing(self) -> None:
+        """#223/AC-3: not able to decide is not the rule saying no; a re-run opens what was kept."""
+        self.opinion(WARNING, head=self.reviewed)
+        done = self.open_kept(
+            HEAD_SHA=self.updated,
+            MERGE_SHA=self.squash(self.updated),
+            GITHUB_SERVER_URL=f"file://{self.root}/missing",
+            **{f"RUN_{REVIEW_RUN}": run(head=self.reviewed)},
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(self.creates(), [])
+        self.assertIn("rode o job de novo", done.stdout)
 
     def test_the_run_is_checked_against_the_reviewed_head_and_not_the_merged_one(self) -> None:
         """#223/AC-3"""
