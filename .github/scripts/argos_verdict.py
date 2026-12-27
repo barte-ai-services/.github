@@ -291,23 +291,8 @@ def lifted_by_admin(pr: PullRequest) -> bool:
     )
 
 
-def decide(pr: PullRequest) -> Verdict:
-    event = pr.hold_event
-    # The reusable lifts the hold only when the Argos approves the head with 0 blockers, so (#108)
-    # a removal under the app's identity counts only when the comment says exactly that. (#108)
-    approved = approves(pr.review, pr.head, pr.same_diff)
-    lifted_by_reusable = event is not None and event.by_reusable and approved
-    if (
-        event is not None
-        and event.action == "unlabeled"
-        and not (event.by_admin or lifted_by_reusable)
-        and not pr.held
-    ):
-        return Verdict(False, f"only an admin lifts {HOLD}; the label is back", restore_hold=True)
-    if pr.draft:
-        return Verdict(False, "the pull request is a draft, and the CI Argos does not read drafts", pending=True)
-    if pr.argos_result not in ("success", "skipped"):
-        return Verdict(False, f"the CI Argos job ended {pr.argos_result}")
+def waiting(pr: PullRequest) -> Verdict | None:
+    """The pending verdict of a head the review job did not review, or None."""
     # Before the ci's wait and any opinion or lift: updating the branch with main makes a new head, which runs the
     # ci and the Argos again.
     if pr.merge_conflict:
@@ -325,6 +310,29 @@ def decide(pr: PullRequest) -> Verdict:
             "re-run it, and once it is green, re-run the Argos",
             pending=True,
         )
+    return None
+
+
+def decide(pr: PullRequest) -> Verdict:
+    event = pr.hold_event
+    # The reusable lifts the hold only when the Argos approves the head with 0 blockers, so (#108)
+    # a removal under the app's identity counts only when the comment says exactly that. (#108)
+    approved = approves(pr.review, pr.head, pr.same_diff)
+    lifted_by_reusable = event is not None and event.by_reusable and approved
+    if (
+        event is not None
+        and event.action == "unlabeled"
+        and not (event.by_admin or lifted_by_reusable)
+        and not pr.held
+    ):
+        return Verdict(False, f"only an admin lifts {HOLD}; the label is back", restore_hold=True)
+    if pr.draft:
+        return Verdict(False, "the pull request is a draft, and the CI Argos does not read drafts", pending=True)
+    if pr.argos_result not in ("success", "skipped"):
+        return Verdict(False, f"the CI Argos job ended {pr.argos_result}")
+    wait = waiting(pr)
+    if wait is not None:
+        return wait
     if pr.held:
         return Verdict(False, f"{HOLD} is on: a person releases the pull request", pending=True)
     if approved and second_failed(pr):
@@ -601,6 +609,7 @@ class Run:
     merge_conflict: bool = False
 
 
+# Any: the pull request as gh api returns it, JSON of the GitHub API's shape.
 def conflicted(pull: Mapping[str, Any]) -> bool:
     """The pull request says it does not merge into its base. Null is no answer: the review job, which asks
     again, gates it, and this check does not wait."""

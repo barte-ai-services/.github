@@ -14,7 +14,6 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
 from unittest import mock
 
 import argos_verdict
@@ -31,7 +30,7 @@ CONFLICT = "merge conflict with main"
 class TheStepAsksWhetherThePullRequestMerges(unittest.TestCase):
     """#220/AC-1, AC-3, AC-4: the `ci` step reads `mergeable` and says whether the Argos may review."""
 
-    # The harness of #62 and #183, imported as a module so its tests are not collected here a second time.
+    # The harness of the ci-wait tests, imported as a module so its tests are not collected here a second time.
     setUp = waits.WaitsForTheCi.setUp
     tearDown = waits.WaitsForTheCi.tearDown
     runs = waits.WaitsForTheCi.runs
@@ -39,7 +38,7 @@ class TheStepAsksWhetherThePullRequestMerges(unittest.TestCase):
     outputs = waits.WaitsForTheCi.outputs
     checks = waits.WaitsForTheCi.checks
 
-    def pulls(self, *sequence: Any) -> None:
+    def pulls(self, *sequence: bool | None) -> None:
         """The pull request's `mergeable`, one answer per call; the last one repeats."""
         for old in [*self.fixtures.glob("pull.*.json"), self.fixtures / "pull-count"]:
             old.unlink(missing_ok=True)
