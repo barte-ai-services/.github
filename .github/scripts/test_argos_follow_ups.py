@@ -32,7 +32,8 @@ LABEL = "argos:follow-up"
 # Answers by the call, and logs each one. COMMENTS is the file the comments call prints; KNOWN, lines of
 # number<TAB>key the lookup prints, or ISSUES, a file the lookup's own filter reads; NODE is what GraphQL says about
 # the opinion comment, as the one page of every edit; RUN_<id> is the run that id names, which the call's own filter
-# reads, and an unset one is a run that is not found; LABEL_MISSING makes the label read fail; DENY_CREATE fails every
+# reads, and an unset one is a run that is not found; ONLY_BASE_MERGES is the script this reusable's commit serves;
+# LABEL_MISSING makes the label read fail; DENY_CREATE fails every
 # issue creation.
 FAKE_GH = r"""
 gh() {
@@ -40,6 +41,7 @@ gh() {
   case "$*" in
     "api --paginate --slurp repos/o/r/issues/5/comments"*) cat "$COMMENTS";;
     "api graphql"*) printf '[{"data":{"node":%s}}]\n' "$NODE";;
+    "api repos/barte-ai-services/.github/contents/.github/scripts/only-base-merges.sh"*) cat "$ONLY_BASE_MERGES";;
     "api repos/o/r/actions/runs/"*) v="RUN_${2##*/}"; [ -n "${!v:-}" ] || return 1; jq -r "${!#}" <<<"${!v}";;
     "pr view"*"--json labels"*) echo "enhancement,ci";;
     "api repos/o/r/labels/"*) [ -n "${LABEL_MISSING:-}" ] && return 1;;
@@ -130,6 +132,10 @@ class Steps(unittest.TestCase):
             "PR_CREATED": "2026-11-01T00:00:00Z",
             "MERGE_SHA": "c" * 40,
             "HEAD_SHA": "a" * 40,
+            "GH_TOKEN": "token",
+            "WORKFLOW_SHA": "d" * 40,
+            "GITHUB_SERVER_URL": f"file://{self.root}/server",
+            "ONLY_BASE_MERGES": str(Path(__file__).resolve().parent / "only-base-merges.sh"),
             "GITHUB_RUN_ID": THIS_RUN,
             f"RUN_{REVIEW_RUN}": run(),
             f"RUN_{THIS_RUN}": run(),
@@ -143,10 +149,10 @@ class Steps(unittest.TestCase):
     def creates(self) -> list[str]:
         return [c for c in self.calls() if c.startswith("gh api repos/o/r/issues -f")]
 
-    def keep(self, *findings: dict[str, Any]) -> str:
-        """Runs the keep step on these findings and returns what it adds to the opinion."""
+    def keep(self, *findings: dict[str, Any], head: str = "a" * 40) -> str:
+        """Runs the keep step on these findings, in the review of this head, and returns what it adds to the opinion."""
         (self.root / "review.json").write_text(json.dumps({"findings": list(findings)}))
-        done = self.run_script(KEEP, GITHUB_RUN_ID=REVIEW_RUN)
+        done = self.run_script(KEEP, GITHUB_RUN_ID=REVIEW_RUN, HEAD=head)
         self.assertEqual(done.returncode, 0, done.stderr)
         listed = self.root / "followups.md"
         return listed.read_text() if listed.exists() else ""
@@ -156,9 +162,11 @@ class Steps(unittest.TestCase):
         parsed: list[dict[str, Any]] = json.loads(base64.b64decode(found))
         return parsed
 
-    def opinion(self, *findings: dict[str, Any], author: str = "argos-by-ahrena[bot]", model: str = "") -> None:
-        """The pull request's comments, with the opinion the keep step wrote for these findings."""
-        body = "<!-- ahrena-review -->\n**Verdict:** `approve`\n" + model + "\n" + self.keep(*findings)
+    def opinion(
+        self, *findings: dict[str, Any], author: str = "argos-by-ahrena[bot]", model: str = "", head: str = "a" * 40
+    ) -> None:
+        """The pull request's comments, with the opinion the keep step wrote for these findings at this head."""
+        body = "<!-- ahrena-review -->\n**Verdict:** `approve`\n" + model + "\n" + self.keep(*findings, head=head)
         others = {"user": {"login": "someone"}, "body": "<!-- ahrena-review -->\n" + block([dict(OTHER, key="0" * 12)])}
         (self.root / "comments.json").write_text(json.dumps([[others, {"user": {"login": author}, "body": body}]]))
         self.log.write_text("")
@@ -254,7 +262,7 @@ class NothingOpensWhileThePullRequestIsOpen(Steps):
         app."""
         follow_ups = job("follow-ups")
         scopes = dict(re.findall(r"^      ([a-z-]+): (read|write)$", follow_ups, re.M))
-        self.assertEqual(scopes, {"issues": "write", "pull-requests": "read", "actions": "read"})
+        self.assertEqual(scopes, {"issues": "write", "pull-requests": "read", "actions": "read", "contents": "read"})
         self.assertNotIn("secrets.", follow_ups)
         self.assertIn("timeout-minutes:", follow_ups)
 
@@ -497,6 +505,91 @@ class TheBlockIsTheReviewOfTheMergedHead(Steps):
         done = self.open_kept()
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.creates(), [])
+
+
+def git_merge_tree_writes_trees() -> bool:
+    """only-base-merges.sh needs `git merge-tree --write-tree`, from git 2.38; the runner has it."""
+    done = subprocess.run(["git", "merge-tree", "-h"], capture_output=True, text=True)
+    return "--write-tree" in done.stdout + done.stderr
+
+
+class AnUpdateOfTheBranchAfterTheReview(Steps):
+    """#223/AC-3: the review inherited the opinion on a head that only merged the base, and left its block as it was."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        repo = self.root / "server" / "o" / "r"
+        repo.mkdir(parents=True)
+        self.repo = repo
+
+        def git(*args: str) -> str:
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+            done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env, check=True)
+            return done.stdout.strip()
+
+        def commit(name: str, text: str) -> str:
+            (repo / name).write_text(text)
+            git("add", name)
+            git("commit", "-q", "-m", name)
+            return git("rev-parse", "HEAD")
+
+        git("init", "-q", "-b", "main")
+        commit("base0", "0")
+        git("checkout", "-q", "-b", "pr")
+        self.reviewed = commit("feature", "f")
+        git("checkout", "-q", "main")
+        commit("base1", "1")
+        git("checkout", "-q", "pr")
+        git("merge", "-q", "--no-edit", "main")
+        self.updated = git("rev-parse", "HEAD")
+        self.extra = commit("feature", "f and more")
+
+        def squash(head: str) -> str:
+            """The squash of this head on main, as the merge makes it: one commit whose parent is main."""
+            git("checkout", "-q", "main")
+            tree = git("rev-parse", f"{head}^{{tree}}")
+            merged = git("commit-tree", tree, "-p", "main", "-m", "squash")
+            return merged
+
+        self.squash = squash
+
+    def opened_after(self, merged_head: str) -> subprocess.CompletedProcess[str]:
+        self.opinion(WARNING, head=self.reviewed)
+        return self.open_kept(
+            HEAD_SHA=merged_head, MERGE_SHA=self.squash(merged_head), **{f"RUN_{REVIEW_RUN}": run(head=self.reviewed)}
+        )
+
+    @unittest.skipUnless(git_merge_tree_writes_trees(), "git without merge-tree --write-tree (before 2.38)")
+    def test_a_head_that_only_merged_the_base_opens_the_kept_follow_ups(self) -> None:
+        """#223/AC-3"""
+        done = self.opened_after(self.updated)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(self.creates()), 1)
+
+    def test_a_head_with_a_new_commit_after_the_review_opens_nothing(self) -> None:
+        """#223/AC-3"""
+        done = self.opened_after(self.extra)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.creates(), [])
+        self.assertIn("outro head", (self.root / "summary").read_text())
+
+    def test_the_run_is_checked_against_the_reviewed_head_and_not_the_merged_one(self) -> None:
+        """#223/AC-3"""
+        self.opinion(WARNING, head=self.reviewed)
+        done = self.open_kept(
+            HEAD_SHA=self.updated, MERGE_SHA=self.squash(self.updated), **{f"RUN_{REVIEW_RUN}": run(head=self.updated)}
+        )
+        self.assertEqual(self.creates(), [])
+        if git_merge_tree_writes_trees():
+            self.assertNotEqual(done.returncode, 0)
+
+    def test_the_rule_is_the_script_of_this_reusable_s_commit(self) -> None:
+        """#223/AC-3: the same rule as the merge gate, never a copy from the PR."""
+        text = job("follow-ups")
+        self.assertIn("only-base-merges.sh?ref=$WORKFLOW_SHA", text)
+        self.assertIn("WORKFLOW_SHA: ${{ job.workflow_sha }}", text)
+        self.assertIn('"$MERGE_SHA^1"', text)
 
 
 class AToolThatCouldNotRunIsNotVerified(Steps):

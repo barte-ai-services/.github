@@ -1615,9 +1615,10 @@ jobs:
   # Opens the warnings an approve kept as follow-up issues, once, after the PR merged on main: never while it is open,
   # and never while the second review runs. It reads the last opinion of the Argos's app when the PR has one, and the
   # github-actions[bot] one only when it has none; it refuses an opinion another account edited, and opens a kept block
-  # only when it names the run of this same workflow that reviewed the head that merged. Any workflow of the
-  # repository can post as github-actions[bot], one that runs for a fork's PR included: such a comment is never read
-  # beside the app's opinion, and without the app its block still has to name the review run of the merged head.
+  # only when it names the run of this same workflow that reviewed the head that merged, or a head the merged one
+  # only adds clean merges of the base to. Any workflow of the repository can post as github-actions[bot], one that
+  # runs for a fork's PR included: such a comment is never read beside the app's opinion, and without the app its
+  # block still has to name that review run.
   # It opens each kept warning that has no follow-up yet for this PR, open or closed, by its key.
   # Only on `closed` with the merge into the default branch. A caller that does not send `closed` runs no such job.
   follow-ups:
@@ -1629,16 +1630,18 @@ jobs:
       && github.event.pull_request.base.ref == github.event.repository.default_branch
       && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     # One run per PR at a time, and none cancelled: a cancelled run may have opened half of them.
     concurrency:
       group: argos-follow-ups-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: false
-    # Within what every caller gives: the issues it opens, the PR's comments and labels, and the review run it checks.
+    # Within what every caller gives: the issues it opens, the PR's comments and labels, the review run it checks, and
+    # the history it reads when the merged head only merged the base after the review.
     permissions:
       issues: write
       pull-requests: read
       actions: read
+      contents: read
     steps:
       # A follow-up that could not be opened makes the job red and is listed in its summary; the merge is done,
       # and a re-run opens only what is still missing.
@@ -1651,6 +1654,7 @@ jobs:
           PR_CREATED: ${{ github.event.pull_request.created_at }}
           MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
         run: |
           set -uo pipefail
           summary="$GITHUB_STEP_SUMMARY"
@@ -1692,21 +1696,41 @@ jobs:
             echo "::error::o parecer foi editado por outra conta ou sumiu: nada dele foi aberto"
             exit 1
           fi
-          # The block names the review that kept it. A head that is not the one that merged was not the reviewed one:
-          # a later push merged without a new opinion, and nothing of the older one opens.
-          if [ "$kept_head" != "$HEAD_SHA" ]; then
+          # Whether the merged head adds to the reviewed one only clean merges of the base, as "update branch" does:
+          # the review job then inherited the opinion and left the comment, and its block, as they were. The rule is
+          # only-base-merges.sh, from this reusable's commit, over the history up to the merge; the base is main as it
+          # was just before the merge, the merge commit's first parent.
+          only_base_merges() {
+            local bin="$RUNNER_TEMP/argos-follow-ups-bin" git_dir="$RUNNER_TEMP/argos-follow-ups.git" basic base
+            [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ && "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || return 1
+            mkdir -p "$bin"
+            gh api "repos/barte-ai-services/.github/contents/.github/scripts/only-base-merges.sh?ref=$WORKFLOW_SHA" \
+              -H 'Accept: application/vnd.github.raw' > "$bin/only-base-merges.sh" || return 1
+            git init -q --bare "$git_dir" || return 1
+            # The credential goes in the git environment, never on the command line.
+            basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            echo "::add-mask::$basic"
+            GIT_DIR="$git_dir" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
+              timeout 120 git fetch -q --no-tags "$GITHUB_SERVER_URL/$REPO" "$HEAD_SHA" "$MERGE_SHA" 2>/dev/null || return 1
+            base="$(GIT_DIR="$git_dir" git rev-parse --verify --quiet "$MERGE_SHA^1")" || return 1
+            bash "$bin/only-base-merges.sh" "$git_dir" "$kept_head" "$HEAD_SHA" "$base" 2>/dev/null
+          }
+          # The block names the review that kept it. A merged head that adds anything else to the reviewed one was
+          # never reviewed: a later push merged without a new opinion, and nothing of the older one opens.
+          if [ "$kept_head" != "$HEAD_SHA" ] && ! only_base_merges; then
             echo "O parecer com follow-ups é de outro head que não o que entrou na main: nada dele foi aberto." >> "$summary"
             exit 0
           fi
-          # The run has to be of this repository, of this same workflow, on a pull request, at that head.
+          # The run has to be of this repository, of this same workflow, on a pull request, at the reviewed head.
           if ! this="$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq '.workflow_id')" \
             || ! that="$(gh api "repos/$REPO/actions/runs/$kept_run" --jq '[.workflow_id, .head_sha, .event, .repository.full_name] | @tsv')"; then
             echo "::error::não deu para ler a run da revisão que guardou os follow-ups: nada foi aberto"
             exit 1
           fi
-          if [ "$that" != "$this"$'\t'"$HEAD_SHA"$'\tpull_request\t'"$REPO" ] \
-            && [ "$that" != "$this"$'\t'"$HEAD_SHA"$'\tpull_request_target\t'"$REPO" ]; then
-            echo "::error::o bloco de follow-ups não vem da revisão deste workflow no head que entrou na main: nada foi aberto"
+          if [ "$that" != "$this"$'\t'"$kept_head"$'\tpull_request\t'"$REPO" ] \
+            && [ "$that" != "$this"$'\t'"$kept_head"$'\tpull_request_target\t'"$REPO" ]; then
+            echo "::error::o bloco de follow-ups não vem da revisão deste workflow no head revisado: nada foi aberto"
             exit 1
           fi
           if ! base64 -d <<<"$block" 2>/dev/null \
