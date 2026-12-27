@@ -809,15 +809,17 @@ jobs:
             sk-ant-api*) export ANTHROPIC_API_KEY="$CLAUDE_KEY" ;;
             *) export CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_KEY" ;;
           esac
-          # The head's own Claude Code configuration does not bind the container (#50). It is kept out of the
-          # copy below, and the runner also writes managed settings, which win over the project's, as defence in (#50)
-          # depth: the container mounts them read-only where Claude Code reads them on Linux (2.1.296, the one in (#50)
-          # the pinned image). Each key was run against a head whose .claude/settings.json and .mcp.json try the (#50)
-          # thing it closes. Not here on purpose: allowManagedPermissionRulesOnly would drop the Edit and Write (#50)
-          # grants the Erodos runs with. The deny rules win over any allow; the runtime grants no Bash (no (#50)
-          # ARGOS_EXEC_COMMANDS is set), no WebFetch and no WebSearch, so denying them cuts nothing. An empty (#50)
-          # string overrides the head's helper and leaves the key as unset, so the login by (#50)
-          # CLAUDE_CODE_OAUTH_TOKEN goes on. (#50)
+          # The head's own Claude Code configuration does not bind the container. It is kept out of the copy below,
+          # and the runner also writes managed settings, which win over the project's, as defence in depth: the
+          # container mounts them read-only where Claude Code reads them on Linux. Each key was run against a head
+          # whose .claude/settings.json and .mcp.json try the thing it closes. That containment was verified on Claude
+          # Code 2.1.296, in the image with digest
+          # sha256:6b6a1ae9a6fa50a1f845314df324acba9ff4af5bce839314ecf560c6690bdfaf (ahrena-agents v1.7.0). The job
+          # runs `latest` and no longer pins the image, so each new `latest` is to be checked again; the `image` step
+          # logs the digest that ran. Not here on purpose: allowManagedPermissionRulesOnly would drop the Edit and
+          # Write grants the Erodos runs with. The deny rules win over any allow; the runtime grants no Bash (no
+          # ARGOS_EXEC_COMMANDS is set), no WebFetch and no WebSearch, so denying them cuts nothing. An empty string
+          # overrides the head's helper and leaves the key as unset, so the login by CLAUDE_CODE_OAUTH_TOKEN goes on.
           managed="$RUNNER_TEMP/managed-settings.json"
           cat > "$managed" <<'MANAGED'
           {
@@ -914,8 +916,11 @@ jobs:
           # ripgrep answers "binary file matches" and hides the lines of a file that carries them, and lines are folded
           # at 1900 bytes (`fold`), because the model's Read cuts a line past ~2000 characters and would hide the tail. A cut is a review that did not read
           # everything: `diff_truncated` makes the verdict below a comment, and the PR is held for a person.
-          # The managed CLAUDE.md below, loaded by Claude Code as organization policy (2.1.296, the one in the
-          # pinned image), tells the model where the files are. Nothing else changes: no Bash, no write, no token.
+          # The managed CLAUDE.md below, loaded by Claude Code as organization policy, tells the model where the files
+          # are. Nothing else changes: no Bash, no write, no token. That load was verified on Claude Code 2.1.296, in
+          # the image with digest sha256:6b6a1ae9a6fa50a1f845314df324acba9ff4af5bce839314ecf560c6690bdfaf
+          # (ahrena-agents v1.7.0); each new `latest` is to be checked again, and the `image` step logs the digest
+          # that ran.
           # diff-begin
           diff_file="$RUNNER_TEMP/argos-pr.diff"
           stat_file="$RUNNER_TEMP/argos-pr.stat"
