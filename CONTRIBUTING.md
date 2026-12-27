@@ -6,7 +6,7 @@ Todo repositório da `barte-ai-services` segue o [Barte AI Services Handbook](ht
 - **Branch** `<type>/<issue>-<slug>`, no próprio repositório, sem fork.
 - **Commits pequenos, em Conventional Commits e em inglês** (`feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert`), cabeçalho até 100 caracteres, sem ponto final.
 - **Só squash: o título do PR é o commit da `main`.** O `conventional-pr` confere o título e os commits do PR; o squash assinado pelo GitHub basta como assinatura.
-- **O `ci` é obrigatório, e o `argos/verdict` passa a ser, em rollout**: ligue o auto-merge ao abrir o PR; a review é automática. Até o repositório exigir o `argos/verdict`, ponha `argos:hold` antes do `gh pr ready`.
+- **O `ci` é obrigatório, e o `argos/verdict` passa a ser, em rollout**: ligue o auto-merge ao abrir o PR; a review é automática. Até o repositório exigir o `argos/verdict`, ponha `argos:hold` ao abrir o PR.
 - **A documentação vai no PR.**
 - **Bastidores em inglês, pt-BR na tela.**
 - **Auditoria de dependências** igual em todo componente: o workflow `dependency-audit.yml` e o `make check` rodam o mesmo script; veja [docs/dependency-audit.md](docs/dependency-audit.md).

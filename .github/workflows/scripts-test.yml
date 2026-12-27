@@ -9,7 +9,8 @@ name: scripts-test
 #   - actions/trivy, backstage#2353 and #2354: the script and the action's contract, offline, against a fake docker;
 #   - ontology-check.yml, platform-ontology#69: the script and the workflow's contract, offline, against a fake reader;
 #   - agents-block-check.yml and agents-sync.yml, #77: the managed blocks of AGENTS.md and the contract of the two workflows;
-#   - handbook-check.yml, #71: the handbook block points to the /docs zone of the Backstage and to the MCP `docs`;
+#   - handbook-check.yml, #71: the handbook block points to the /docs zone of the Backstage and to the MCP `docs`; #187: the
+#     default source is main, and this repository's ci.yml reads the block of its own commit (the step against a fake curl);
 #   - ontology-conformance.yml, #80: the script, the cases and the workflow's contract, offline;
 #   - ontology-pin-bump.yml, #91: the script (registry and forge fakes, temporary git repositories) and the workflow's contract, offline;
 #     #129: the wheel, the lock (the real uv, offline) and the mentions of the version, with their unit tests in ontology_wheels_test.py;
