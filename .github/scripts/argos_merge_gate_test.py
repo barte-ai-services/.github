@@ -22,6 +22,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+import argos_merge_gate
 import argos_verdict
 from argos_permissions_test import jobs, permissions
 from test_argos_release import TEXT, step
@@ -726,6 +727,31 @@ class Gate(Forge):
         own["jobs"][2]["conclusion"] = "failure"
         self.refused(state(runs=[own]), "verdict", REQUIRE_RUN="true")
 
+    def test_a_verdict_that_only_waits_releases_nothing(self) -> None:
+        """#177/AC-4: the job is green on a draft or a hold, and its steps tell it from a pass."""
+        for conclusion, allowed in (("success", False), ("failure", False), (None, False), ("skipped", True)):
+            with self.subTest(conclusion):
+                ran = run()
+                ran["jobs"][2]["steps"] = [
+                    {"name": "Decides the verdict", "conclusion": "success"},
+                    {"name": argos_merge_gate.PENDING_STEP, "conclusion": conclusion},
+                ]
+                given = state(runs=[ran])
+                if allowed:
+                    self.allowed(given, REQUIRE_RUN="true")
+                else:
+                    self.refused(given, "verdict", REQUIRE_RUN="true")
+
+    def test_the_step_that_waits_has_the_name_the_gate_reads(self) -> None:
+        """#177/AC-4"""
+        self.assertEqual(TEXT.count(f"      - name: {argos_merge_gate.PENDING_STEP}\n"), 1)
+
+    def test_the_skipped_verdict_of_a_draft_releases_nothing(self) -> None:
+        """#177/AC-1: the run after the draft decides."""
+        draft = run(1, argos="skipped", verdict="skipped")
+        self.refused(state(runs=[draft]), "verdict", REQUIRE_RUN="true")
+        self.allowed(state(runs=[draft, run(2)]), REQUIRE_RUN="true")
+
     def test_the_real_comments_in_the_cases(self) -> None:
         """#56, #130: argos-verdict-cases/<name>.json, and the first word of the answer in <name>.expected."""
         inputs = sorted(CASES.glob("*.json"))
@@ -844,7 +870,7 @@ class ReusableMerge(Forge):
         self.assertIn("    needs: [review, verdict]\n", self.job())
         good = {
             "inputs.auto-merge": True, "needs.review.result": "success", "needs.verdict.result": "success",
-            "needs.review.outputs.inherited": "", "needs.review.outputs.verdict": "approve",
+            "needs.verdict.outputs.pending": "", "needs.review.outputs.inherited": "", "needs.review.outputs.verdict": "approve",
             "needs.review.outputs.blocking": "0", "needs.review.outputs.fixed": "false",
         }
         self.assertTrue(condition("merge", good))
@@ -855,7 +881,7 @@ class ReusableMerge(Forge):
             "inputs.auto-merge": [False], "needs.review.result": ["failure", "skipped", "cancelled"],
             "needs.verdict.result": ["failure", "skipped", "cancelled"], "needs.review.outputs.inherited": ["true"],
             "needs.review.outputs.verdict": ["request_changes", "comment", ""], "needs.review.outputs.blocking": ["1", ""],
-            "needs.review.outputs.fixed": ["true"],
+            "needs.review.outputs.fixed": ["true"], "needs.verdict.outputs.pending": ["true"],
         }
         for name, values in blocked.items():
             for value in values:

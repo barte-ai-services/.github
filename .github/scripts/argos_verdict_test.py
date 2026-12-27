@@ -287,6 +287,18 @@ class Verdict(unittest.TestCase):
         """#108/AC-2 #168/AC-2 #167/AC-2"""
         self.assertFalse(decide(pr(held=True)).passed)
 
+    def test_a_draft_and_a_hold_are_pending_and_not_failures(self) -> None:
+        """#177/AC-2 #177/AC-3 #135/AC-2: they wait for a person."""
+        for waiting in (pr(draft=True), pr(held=True), pr(review=HELD, held=True), pr(draft=True, held=True)):
+            self.assertEqual((decide(waiting).pending, decide(waiting).passed), (True, False))
+        for other in (pr(), pr(review=HELD), pr(review=None)):
+            self.assertFalse(decide(other).pending)
+
+    def test_a_failed_argos_job_is_red_under_a_hold(self) -> None:
+        """#177/AC-3: the hold does not hide a job that failed."""
+        verdict = decide(pr(held=True, argos_result="failure"))
+        self.assertEqual((verdict.pending, verdict.passed), (False, False))
+
     def test_fails_on_a_draft(self) -> None:
         """#108/AC-2 #168/AC-2"""
         self.assertFalse(decide(pr(draft=True)).passed)
@@ -468,8 +480,8 @@ class SameDiff(unittest.TestCase):
 class ReasonFile(unittest.TestCase):
     """#108/AC-1: the script hands its reason to the step that publishes the check run."""
 
-    def run_main(self, loaded: PullRequest, reason_file: str | None) -> int:
-        env = {"REPO": "o/r", "PR": "7", "BASE": OTHER, "HEAD": HEAD, "ARGOS_RESULT": "success", "SECOND_RESULT": "skipped"}
+    def run_main(self, loaded: PullRequest, reason_file: str | None, **more: str) -> int:
+        env = {"REPO": "o/r", "PR": "7", "BASE": OTHER, "HEAD": HEAD, "ARGOS_RESULT": "success", "SECOND_RESULT": "skipped", **more}
         if reason_file is not None:
             env["VERDICT_REASON_FILE"] = reason_file
         with mock.patch.dict(os.environ, env, clear=True):
@@ -482,8 +494,22 @@ class ReasonFile(unittest.TestCase):
             target = Path(tmp) / "reason.txt"
             self.assertEqual(self.run_main(pr(), str(target)), 0)
             self.assertIn("approved", target.read_text())
-            self.assertEqual(self.run_main(pr(held=True), str(target)), 1)
-            self.assertIn("argos:hold", target.read_text())
+            self.assertEqual(self.run_main(pr(review=HELD), str(target)), 1)
+            self.assertIn("has not approved", target.read_text())
+
+    def test_only_a_wait_says_it_is_pending(self) -> None:
+        """#177/AC-2 #177/AC-3 #177/AC-4: it ends well, and tells the workflow that it released nothing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, loaded, code, said in (
+                ("hold", pr(held=True), 0, "pending=true\n"), ("draft", pr(draft=True), 0, "pending=true\n"),
+                ("pass", pr(), 0, ""), ("fail", pr(review=HELD), 1, ""),
+            ):
+                with self.subTest(name):
+                    output, reason = Path(tmp) / f"{name}.out", Path(tmp) / f"{name}.txt"
+                    output.touch()
+                    self.assertEqual(self.run_main(loaded, str(reason), GITHUB_OUTPUT=str(output)), code)
+                    self.assertEqual(output.read_text(), said)
+                    self.assertTrue(reason.read_text().strip())
 
     def test_runs_without_the_file(self) -> None:
         """#108/AC-1: the file is optional."""
@@ -515,10 +541,29 @@ class Workflow(unittest.TestCase):
     def test_the_reusable_has_the_verdict_job_after_the_review(self) -> None:
         """#108/AC-1"""
         self.assertIn("needs: [review, second]", self.verdict)
-        self.assertIn("if: ${{ always() }}", self.verdict)
+        self.assertIn("if: ${{ always() && (", self.verdict)
         self.assertIn("timeout-minutes: 5", self.verdict)
         self.assertRegex(self.verdict, r"checks: write")
         self.assertRegex(self.verdict, r"pull-requests: write")
+
+    def test_the_verdict_of_a_draft_runs_only_on_a_label(self) -> None:
+        """#177/AC-1 #177/AC-2"""
+        condition = re.search(r"\n    if: \$\{\{ (.*) \}\}\n", self.verdict)
+        assert condition is not None
+        self.assertEqual(
+            condition.group(1),
+            "always() && (!github.event.pull_request.draft || github.event.action == 'labeled'"
+            " || github.event.action == 'unlabeled')",
+        )
+
+    def test_one_step_or_the_other_publishes(self) -> None:
+        """#177/AC-3: a wait is not published as a success too."""
+        pending, other = self.verdict.split("- name: Publishes argos/verdict\n")
+        self.assertIn("if: ${{ steps.decide.outputs.pending == 'true' }}", pending)
+        self.assertIn("if: ${{ always() && steps.waits.outcome != 'success' && ", other)
+        self.assertIn("- name: Publishes argos/verdict as pending\n        id: waits\n", pending)
+        self.assertIn("pending: ${{ steps.decide.outputs.pending }}", pending)
+        self.assertIn("PENDING: ${{ steps.decide.outputs.pending }}", other)
 
     def test_the_script_comes_from_the_reusable_commit_and_never_from_the_pr(self) -> None:
         """#108/AC-1: job.workflow_sha, 40 hex, downloaded to RUNNER_TEMP, run isolated."""
@@ -589,11 +634,12 @@ class CheckRun(unittest.TestCase):
         # A shell function stands in for gh, so the test needs no executable file (a temp dir may be noexec). (#108)
         fake_gh = 'gh() { printf \'%s\\n\' "$*" >> "$FAKE_GH_CALLS"; }\n'
         self.script = fake_gh + step_script(WORKFLOW.read_text(), "Publishes argos/verdict")
+        self.waiting = fake_gh + step_script(WORKFLOW.read_text(), "Publishes argos/verdict as pending")
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def publish(self, outcome: str, reason: str | None) -> str:
+    def publish(self, outcome: str, reason: str | None, waiting: bool = False, pending: str = "") -> str:
         if reason is not None:
             self.reason.write_text(reason + "\n")
         env = {
@@ -603,10 +649,11 @@ class CheckRun(unittest.TestCase):
             "REPO": "o/r",
             "HEAD": HEAD,
             "DECIDE_OUTCOME": outcome,
+            "PENDING": pending,
             "REASON_FILE": str(self.reason),
         }
         script = Path(self.tmp.name) / "publish.sh"
-        script.write_text(self.script)
+        script.write_text(self.waiting if waiting else self.script)
         subprocess.run(["bash", str(script)], env=env, check=True, capture_output=True)
         return self.calls.read_text()
 
@@ -621,10 +668,24 @@ class CheckRun(unittest.TestCase):
         self.assertIn("approved x", call)
 
     def test_a_failing_verdict_creates_a_failure_check_run(self) -> None:
-        """#108/AC-2: argos:hold turns the check red."""
-        call = self.publish("failure", "the CI Argos holds the pull request (argos:hold)")
+        """#108/AC-2"""
+        call = self.publish("failure", "the CI Argos has not approved x")
         self.assertIn("conclusion=failure", call)
-        self.assertIn("argos:hold", call)
+        self.assertIn("has not approved x", call)
+
+    def test_a_wait_creates_a_check_run_in_progress(self) -> None:
+        """#177/AC-2 #177/AC-3 #135/AC-2 #135/AC-3: no conclusion, so a ruleset that requires it does not merge."""
+        call = self.publish("success", "argos:hold is on: a person releases the pull request", waiting=True)
+        for part in ("name=argos/verdict", f"head_sha={HEAD}", "status=in_progress", "argos:hold is on"):
+            self.assertIn(part, call)
+        for part in ("conclusion", "completed"):
+            self.assertNotIn(part, call)
+
+    def test_a_wait_that_was_not_published_is_a_failure(self) -> None:
+        """#177/AC-4: cancelled or failed before it was published, a hold does not leave or make a green check."""
+        call = self.publish("success", "argos:hold is on: a person releases the pull request", pending="true")
+        self.assertIn("conclusion=failure", call)
+        self.assertNotIn("conclusion=success", call)
 
     def test_a_script_that_never_ran_fails_closed(self) -> None:
         """#108/AC-2: skipped, cancelled or no reason file: failure, never success."""

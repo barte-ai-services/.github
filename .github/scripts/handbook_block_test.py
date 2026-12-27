@@ -37,6 +37,13 @@ class HandbookBlock(unittest.TestCase):
         self.assertIsNotNone(found)
         self.assertEqual(found.group(0).rstrip("\n"), self.block.rstrip("\n"))
 
+    def test_the_check_tries_the_download_again(self) -> None:
+        """#177/AC-5"""
+        text = (REPO / ".github" / "workflows" / "handbook-check.yml").read_text(encoding="utf-8")
+        downloads = [line for line in text.splitlines() if line.strip().startswith("curl ")]
+        self.assertEqual(len(downloads), 1)
+        self.assertRegex(downloads[0], r"--retry [1-9]\d* --retry-all-errors --max-time \d+ ")
+
 
 if __name__ == "__main__":
     unittest.main()

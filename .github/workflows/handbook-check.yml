@@ -42,7 +42,8 @@ jobs:
           SOURCE: https://raw.githubusercontent.com/barte-ai-services/.github/main/agents/handbook-block.md
         run: |
           set -euo pipefail
-          curl -fsSL "$SOURCE" -o expected.md
+          # The host answers 503 now and then, and that says nothing about the block (#177).
+          curl -fsSL --retry 5 --retry-all-errors --max-time 20 "$SOURCE" -o expected.md
           if [ ! -f "$FILE" ]; then
             echo "::error file=$FILE::$FILE does not exist. Copy agents/handbook-block.md from barte-ai-services/.github into it."
             exit 1
