@@ -143,7 +143,7 @@ class PullRequest:
     # When someone else last edited or deleted a comment of the CI Argos, and when the base last changed: "" is never. (#173)
     altered_at: str = ""
     rebased_at: str = ""
-    # The head's ci did not end green, so the review job did not review it (#183).
+    # The head's ci did not end green, so the review job did not review it.
     waits_for_ci: bool = False
 
 
@@ -302,7 +302,7 @@ def decide(pr: PullRequest) -> Verdict:
         return Verdict(False, "the pull request is a draft, and the CI Argos does not read drafts", pending=True)
     if pr.argos_result not in ("success", "skipped"):
         return Verdict(False, f"the CI Argos job ended {pr.argos_result}")
-    # Before any opinion or lift is read: an earlier one is about a head the ci has not cleared (#183).
+    # Before any opinion or lift is read: an earlier one is about a head the ci has not cleared.
     if pr.waits_for_ci:
         return Verdict(
             False,
@@ -549,7 +549,7 @@ class Run:
     base: str
     argos_result: str
     second_result: str
-    # The review job waited for a green ci and did not review (#183).
+    # The review job waited for a green ci and did not review.
     waits_for_ci: bool = False
 
 
