@@ -32,12 +32,16 @@ JOBS = [
 ]
 
 # Answers `gh api <path> --jq <filter>` from the fixture the path names, the way gh applies --jq. The runs fixture
-# is a sequence: each call reads the next file, and the last one repeats. A file `error` makes every call fail with
-# its text on stderr, as gh does on an HTTP error.
+# is a sequence: each call reads the next file, and the last one repeats. A file `error` makes every call of the
+# Actions API fail with its text on stderr, as gh does on an HTTP error. The pull request is a sequence of its
+# own, `pull.<n>.json`, clean by default; a file `pull-error` makes its calls fail.
 FAKE_GH = """#!/bin/bash
 path="$2"; filter="${4:-.}"
 echo "$path" >> "$FIXTURES/calls"
-if [ -f "$FIXTURES/error" ]; then cat "$FIXTURES/error" >&2; exit 1; fi
+case "$path" in
+  */actions/*) if [ -f "$FIXTURES/error" ]; then cat "$FIXTURES/error" >&2; exit 1; fi ;;
+  */pulls/*) if [ -f "$FIXTURES/pull-error" ]; then cat "$FIXTURES/pull-error" >&2; exit 1; fi ;;
+esac
 case "$path" in
   */jobs*) if [ -f "$FIXTURES/jobs-error" ]; then echo "gh: Server Error (HTTP 502)" >&2; exit 1; fi ;;
 esac
@@ -48,6 +52,11 @@ case "$path" in
     if [ -f "$file" ]; then echo $((n + 1)) > "$FIXTURES/count"; else file="$FIXTURES/runs.$((n - 1)).json"; fi
     ;;
   */actions/runs/*/jobs*) file="$FIXTURES/jobs.json" ;;
+  repos/*/pulls/*)
+    n=$(cat "$FIXTURES/pull-count" 2>/dev/null || echo 0)
+    file="$FIXTURES/pull.$n.json"
+    if [ -f "$file" ]; then echo $((n + 1)) > "$FIXTURES/pull-count"; else file="$FIXTURES/pull.$((n - 1)).json"; fi
+    ;;
   *) echo "unexpected path $path" >&2; exit 1 ;;
 esac
 jq "$filter" "$file"
@@ -79,6 +88,7 @@ class WaitsForTheCi(unittest.TestCase):
         (bin_dir / "gh").write_text(FAKE_GH)
         (bin_dir / "gh").chmod(0o755)
         (self.fixtures / "jobs.json").write_text(json.dumps({"jobs": JOBS}))
+        (self.fixtures / "pull.0.json").write_text(json.dumps({"number": 7, "mergeable": True}))
         self.output = root / "output"
         self.env = {
             **os.environ,
@@ -88,6 +98,9 @@ class WaitsForTheCi(unittest.TestCase):
             "RUNNER_TEMP": str(root),
             "REPO": "o/r",
             "HEAD": HEAD,
+            "PR": "7",
+            "MERGEABLE_TRIES": "5",
+            "MERGEABLE_SECONDS": "0",
             "CI_WORKFLOW": "ci.yml",
             "ACTION": "synchronize",
             "EVENT_AT": "2026-11-29T10:00:00Z",

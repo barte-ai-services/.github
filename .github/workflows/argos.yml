@@ -13,7 +13,12 @@ name: argos
 # and no earlier opinion releases the head. The review job waits for the ci on an inherited opinion too, and the
 # `verdict` job reads the head's newest ci run itself, so a label event (the review job does not run) waits for a
 # green ci as well. Re-running the Argos after the ci was re-run green reads the new
-# result and reviews. The job reads the runs with the github.token, so the
+# result and reviews. The Argos also reviews only a pull request that merges into main without a conflict:
+# the same step reads the pull request's `mergeable` with the github.token (`pull-requests`, which the caller
+# grants), and asks again, a bounded few seconds, while GitHub answers null. A `mergeable: false`, or no answer at
+# the end, is not ready: no review, no opinion, no round, and `argos/verdict` pending through the same path as a
+# red ci, saying "merge conflict with main"; the verdict also reads `mergeable: false` itself, for a head this
+# step did not gate. The job reads the runs with the github.token, so the
 # caller gives `actions: read` (the Argos app has no Actions permission); a caller that does not grant it makes the
 # workflow fail to start. Without the ci workflow, or with no run of the head in 5 min, the step warns and the
 # Argos reviews as before. A caller that passes
@@ -247,6 +252,7 @@ name: argos
 # A draft and `argos:hold` are waits, and never a red check (#177). On a draft the `verdict` job does not run, except on
 # a label event. There, and with the hold, `argos/verdict` is a check run in progress, which the ruleset does not merge.
 # A head whose ci did not end green is a wait of the same kind: the review job says so in `waits-for-ci`.
+# So is a pull request with a merge conflict with main: the review job says so in `merge-conflict`.
 
 on:
   workflow_call:
@@ -339,6 +345,8 @@ jobs:
       decision: ${{ steps.argos.outputs.decision }}
       # The head's ci did not end green, so the review did not run and argos/verdict waits.
       waits-for-ci: ${{ steps.ci.outputs.review == 'false' }}
+      # The pull request has a merge conflict with main, or GitHub could not say it has none.
+      merge-conflict: ${{ steps.ci.outputs.conflict == 'true' }}
     # #112: only what the steps below use, and never `checks: write`: this token reaches the Argos and Erodos
     # container as GH_TOKEN, and with it the model could publish a green `argos/verdict`. The Erodos's push uses
     # the app's token, which does not depend on these.
@@ -495,6 +503,8 @@ jobs:
       # #62: see the top of this file. Every value comes by env; the API's answers are data, read with jq.
       # `review` says whether the Argos may review: `true` only for a run that ended `success`. When the step
       # finds no ci to read, or does not run, it writes no `review`, and the Argos reviews as before.
+      # Before each answer, the step asks whether the pull request merges into main; a conflict, or no
+      # answer, wins over every other answer with `review=false` and `conflict=true`.
       - name: o ci do head, antes da review
         id: ci
         if: inputs.checks == '' && inputs.ci-workflow != ''
@@ -507,7 +517,28 @@ jobs:
           WAIT_SECONDS: '2400'
           START_SECONDS: '300'
           POLL_SECONDS: '30'
+          # `mergeable` is asked at most 5 times, 3 s apart: 12 s at most.
+          MERGEABLE_TRIES: '5'
+          MERGEABLE_SECONDS: '3'
         run: |
+          # GitHub computes `mergeable` in the background and answers null until it knows, so null is asked
+          # again and never read as clean. A conflict, or no answer after the last ask, is not ready.
+          stop_on_conflict() {
+            local state="" try
+            for try in $(seq "$MERGEABLE_TRIES"); do
+              state="$(gh api "repos/$REPO/pulls/$PR" 2> "$RUNNER_TEMP/pull.err" | jq -r '.mergeable | tostring')" || state=""
+              case "$state" in true | false) break ;; esac
+              if [ "$try" -lt "$MERGEABLE_TRIES" ]; then sleep "$MERGEABLE_SECONDS"; fi
+            done
+            if [ "$state" = true ]; then return 0; fi
+            if [ "$state" = false ]; then
+              echo "::notice::pull request $PR has a merge conflict with main: the Argos waits for no conflict and does not review"
+            else
+              echo "::warning::GitHub did not say whether pull request $PR merges after $MERGEABLE_TRIES asks: read as a merge conflict with main, and the Argos does not review"
+            fi
+            { echo "review=false"; echo "conflict=true"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
           since=0
           case "$ACTION" in
             opened | reopened | synchronize) since=$(( $(jq -rn --arg at "$EVENT_AT" '$at | fromdate') - 120 )) ;;
@@ -533,20 +564,24 @@ jobs:
                   | {id, status, conclusion} end')"; then
               run="${found:-$run}"
               if [ "$run" = '{"truncated":true}' ]; then
+                stop_on_conflict
                 echo "::warning::the page of $CI_WORKFLOW runs read for $HEAD holds none of this repository's: the Argos waits for a green ci and does not review"
                 echo "review=false" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
               if [ -n "$run" ] && [ "$(jq -r .status <<<"$run")" = completed ]; then break; fi
             elif denied; then
+              stop_on_conflict
               echo "::warning::the job cannot read the runs of $CI_WORKFLOW (the caller gives no actions: read, or the workflow does not exist): the Argos reviews without the ci"
               exit 0
             fi
             if [ -z "$run" ] && [ "$(date +%s)" -ge "$start_deadline" ]; then
+              stop_on_conflict
               echo "::warning::no run of $CI_WORKFLOW for $HEAD in $START_SECONDS seconds: the Argos reviews without the ci"
               exit 0
             fi
             if [ "$(date +%s)" -ge "$deadline" ]; then
+              stop_on_conflict
               echo "::warning::the ci of $HEAD did not finish in $WAIT_SECONDS seconds: the Argos waits for a green ci and does not review"
               jq -cn --arg name "$CI_WORKFLOW" '[{name: $name, conclusion: "timed_out"}]' | sed 's/^/checks=/' >> "$GITHUB_OUTPUT"
               echo "review=false" >> "$GITHUB_OUTPUT"
@@ -557,6 +592,7 @@ jobs:
           id="$(jq -r .id <<<"$run")"
           conclusion="$(jq -r .conclusion <<<"$run")"
           echo "the $CI_WORKFLOW run $id of $HEAD ended $conclusion"
+          stop_on_conflict
           if [ "$conclusion" = success ]; then
             echo "review=true" >> "$GITHUB_OUTPUT"
           else
@@ -1210,7 +1246,15 @@ jobs:
           DECISION: ${{ steps.argos.outputs.decision }}
           MODE: ${{ inputs.mode }}
           CI_REVIEW: ${{ steps.ci.outputs.review }}
+          CI_CONFLICT: ${{ steps.ci.outputs.conflict }}
         run: |
+          if [ "$CI_CONFLICT" = true ]; then
+            {
+              echo "### Argos"
+              echo "A review espera o PR sem conflito de merge com a main: o GitHub diz que ele não mescla, ou não soube dizer, e o Argos não leu o PR. Atualize a branch com a main e, sem conflito, rode o Argos."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [ "$CI_REVIEW" = false ]; then
             {
               echo "### Argos"
@@ -1410,6 +1454,8 @@ jobs:
           # The script reads the head's ci itself: an inherited opinion and a label event wait for it too.
           # Empty, as for the review job's `ci` step, when the caller passes `checks` or `ci-workflow: ''`.
           CI_WORKFLOW: ${{ inputs.checks == '' && inputs.ci-workflow || '' }}
+          # The pull request has a merge conflict with main: pending, before the ci's wait.
+          MERGE_CONFLICT: ${{ needs.review.outputs.merge-conflict }}
           VERDICT_REASON_FILE: ${{ runner.temp }}/argos-verdict-reason.txt
         run: python3 -I "$RUNNER_TEMP/argos-verdict-bin/argos_verdict.py"
       # The check the ruleset requires, named exactly argos/verdict (a reusable job would show up as
