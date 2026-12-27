@@ -65,7 +65,9 @@ name: argos
 #     check that can be re-run, and auto-merge stays as it is (#100).
 # The Decisor asks the Clef for the risk and the probabilities. Its answer makes no PR wait for a person (#116). With
 # `auto_merge` the PR merges. With any other answer, or none that can be read, the `second` job (#173) reviews the same
-# head again, focused on the risk: its approve lets the PR merge, its request for changes makes `argos/verdict` red with
+# head again, focused on the risk. A Decisor that was unavailable is no risk by itself (#182): the fixed rule sends the
+# head to the second review only when it touches security, access and permissions, migrations or the workflows under
+# .github/, and otherwise the job posts the comment that releases it and says why. The second review's opinion: its approve lets the PR merge, its request for changes makes `argos/verdict` red with
 # the findings on the PR, and a failure or a timeout refuses until the failed jobs run again. After three commits
 # refused by the second review, it stops, and its last comment asks for a person, once.
 # `argos:hold` is a person's label (#116): this workflow neither adds it nor takes it off on an approve, and no bot
@@ -1202,7 +1204,8 @@ jobs:
 
   # The second review (#173): the Argos approved, and its Decisor did not answer `auto_merge` or could not be read.
   # The same runtime reads the pull request again, from nothing, with the area of the risk and without the first
-  # conclusion. Its opinion is a comment of the Argos app bound to the commit, and `verdict` waits for this job. It
+  # conclusion. When the Decisor was unavailable, the plan applies the fixed rule (#182): a head that touches no risk
+  # area is released by a comment of the app, with no model, and the comment says the Decisor failed. Its opinion is a comment of the Argos app bound to the commit, and `verdict` waits for this job. It
   # adds up to 20 minutes, and only to these pull requests. A failure, a timeout or an answer that is not an opinion
   # fails the job, which refuses the merge; running the failed jobs again recovers.
   second:
@@ -1278,7 +1281,7 @@ jobs:
       # Without the app the opinion would be another account's, which nothing reads: this step then fails the job.
       - name: The Argos app's token, for the second opinion
         id: app
-        if: steps.plan.outputs.run == 'true'
+        if: steps.plan.outputs.run == 'true' || steps.plan.outputs.release == 'true'
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ vars.ARGOS_APP_ID }}
@@ -1290,7 +1293,18 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           MERGE_BASE: ${{ steps.plan.outputs.base }}
           AREAS: ${{ steps.plan.outputs.areas }}
+          RULE: ${{ steps.plan.outputs.rule }}
         run: python3 -I "$RUNNER_TEMP/argos-second-bin/argos_second_review.py" publish
+      # The fixed rule (#182): the Decisor was unavailable and the head touches no risk area. The script plans again
+      # with what the pull request says now, and posts only if that plan still releases.
+      - name: Releases by the fixed rule, with no second review
+        if: steps.plan.outputs.release == 'true'
+        working-directory: pr
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          MERGE_BASE: ${{ steps.plan.outputs.base }}
+          INHERITED: ${{ needs.review.outputs.inherited }}
+        run: python3 -I "$RUNNER_TEMP/argos-second-bin/argos_second_review.py" release
 
   # The required check (#108). Never skipped on a pull request that can merge: a skipped review or a failed one still
   # reports a failing check. A draft cannot merge, and its head has no argos/verdict, which the ruleset waits for
