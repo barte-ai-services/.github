@@ -560,8 +560,10 @@ class Workflow(unittest.TestCase):
         """#177/AC-3: a wait is not published as a success too."""
         pending, other = self.verdict.split("- name: Publishes argos/verdict\n")
         self.assertIn("if: ${{ steps.decide.outputs.pending == 'true' }}", pending)
-        self.assertIn("if: ${{ always() && steps.decide.outputs.pending != 'true' && ", other)
+        self.assertIn("if: ${{ always() && steps.waits.outcome != 'success' && ", other)
+        self.assertIn("- name: Publishes argos/verdict as pending\n        id: waits\n", pending)
         self.assertIn("pending: ${{ steps.decide.outputs.pending }}", pending)
+        self.assertIn("PENDING: ${{ steps.decide.outputs.pending }}", other)
 
     def test_the_script_comes_from_the_reusable_commit_and_never_from_the_pr(self) -> None:
         """#108/AC-1: job.workflow_sha, 40 hex, downloaded to RUNNER_TEMP, run isolated."""
@@ -637,7 +639,7 @@ class CheckRun(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def publish(self, outcome: str, reason: str | None, waiting: bool = False) -> str:
+    def publish(self, outcome: str, reason: str | None, waiting: bool = False, pending: str = "") -> str:
         if reason is not None:
             self.reason.write_text(reason + "\n")
         env = {
@@ -647,6 +649,7 @@ class CheckRun(unittest.TestCase):
             "REPO": "o/r",
             "HEAD": HEAD,
             "DECIDE_OUTCOME": outcome,
+            "PENDING": pending,
             "REASON_FILE": str(self.reason),
         }
         script = Path(self.tmp.name) / "publish.sh"
@@ -677,6 +680,12 @@ class CheckRun(unittest.TestCase):
             self.assertIn(part, call)
         for part in ("conclusion", "completed"):
             self.assertNotIn(part, call)
+
+    def test_a_wait_that_was_not_published_is_a_failure(self) -> None:
+        """#177/AC-4: cancelled or failed before it was published, a hold does not leave or make a green check."""
+        call = self.publish("success", "argos:hold is on: a person releases the pull request", pending="true")
+        self.assertIn("conclusion=failure", call)
+        self.assertNotIn("conclusion=success", call)
 
     def test_a_script_that_never_ran_fails_closed(self) -> None:
         """#108/AC-2: skipped, cancelled or no reason file: failure, never success."""

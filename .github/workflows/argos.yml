@@ -1370,6 +1370,7 @@ jobs:
       # `<caller job> / verdict`). It runs after a failed, cancelled or skipped step too, and then it is failure.
       # A draft or argos:hold (#177): in progress, with no conclusion. argos_merge_gate.py knows the step by this name.
       - name: Publishes argos/verdict as pending
+        id: waits
         if: ${{ steps.decide.outputs.pending == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1386,19 +1387,22 @@ jobs:
             -f output[title]="argos/verdict: pending" \
             -f output[summary]="$reason"
           echo "argos/verdict: pending: $reason"
+      # It runs too when the step above failed or was cancelled, and then it is failure: an older green check must not
+      # outlive a hold (#177).
       - name: Publishes argos/verdict
-        if: ${{ always() && steps.decide.outputs.pending != 'true' && github.event.pull_request.head.repo.full_name == github.repository }}
+        if: ${{ always() && steps.waits.outcome != 'success' && github.event.pull_request.head.repo.full_name == github.repository }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           HEAD: ${{ github.event.pull_request.head.sha }}
           DECIDE_OUTCOME: ${{ steps.decide.outcome }}
+          PENDING: ${{ steps.decide.outputs.pending }}
           REASON_FILE: ${{ runner.temp }}/argos-verdict-reason.txt
         run: |
           set -euo pipefail
           conclusion=failure
           reason="o veredito não terminou: o script falhou, travou ou o job caiu antes dele"
-          if [ "$DECIDE_OUTCOME" = success ]; then
+          if [ "$DECIDE_OUTCOME" = success ] && [ "$PENDING" != true ]; then
             conclusion=success
             reason="o Argos liberou o head"
           fi
