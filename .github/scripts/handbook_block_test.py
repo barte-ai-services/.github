@@ -7,13 +7,18 @@ Offline and stdlib only.
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
 SOURCE = REPO / "agents" / "handbook-block.md"
 AGENTS = REPO / "AGENTS.md"
+WORKFLOWS = REPO / ".github" / "workflows"
+MAIN_SOURCE = "https://raw.githubusercontent.com/barte-ai-services/.github/main/agents/handbook-block.md"
 BLOCK = re.compile(r"<!-- barte:handbook:start -->.*?<!-- barte:handbook:end -->\n?", re.S)
 
 
@@ -131,6 +136,113 @@ class ArgosAndAhrenaRules(unittest.TestCase):
         self.assertTrue(self.block.startswith("<!-- barte:handbook:start -->\n"))
         self.assertTrue(self.block.rstrip("\n").endswith("<!-- barte:handbook:end -->"))
         self.assertEqual(self.block.count("<!-- barte:handbook:"), 2)
+
+
+def job(text: str, name: str) -> str:
+    """The lines of one job of a workflow, from its key to the next job's key."""
+    found = re.search(rf"^  {re.escape(name)}:\n((?:    .*\n|\s*\n)*)", text, re.M)
+    assert found is not None, name
+    return found.group(1)
+
+
+def check_script() -> tuple[str, dict[str, str]]:
+    """The run script of the handbook check and the literal values of its env, as the workflow holds them."""
+    lines = (WORKFLOWS / "handbook-check.yml").read_text(encoding="utf-8").splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == "- name: The block matches agents/handbook-block.md")
+    env: dict[str, str] = {}
+    script: list[str] = []
+    i = start + 1
+    while i < len(lines):
+        line = lines[i]
+        if line.strip() == "run: |":
+            indent = len(line) - len(line.lstrip()) + 2
+            for body in lines[i + 1:]:
+                if body.strip() and len(body) - len(body.lstrip()) < indent:
+                    break
+                script.append(body[indent:])
+            break
+        pair = re.match(r"^\s+([A-Z_]+): (.*)$", line)
+        if pair:
+            env[pair.group(1)] = pair.group(2)
+        i += 1
+    return "\n".join(script) + "\n", env
+
+
+class SourceOfTheBlock(unittest.TestCase):
+    """#187/AC-a, #187/AC-b: this repository checks its block against its own commit; every other one against main."""
+
+    def run_check(self, source_path: str, agents: str, local: str | None) -> tuple[subprocess.CompletedProcess[str], Path]:
+        script, env = check_script()
+        work = Path(tempfile.mkdtemp())
+        (work / "AGENTS.md").write_text(agents, encoding="utf-8")
+        if local is not None:
+            (work / "agents").mkdir()
+            (work / "agents" / "handbook-block.md").write_text(local, encoding="utf-8")
+        # The fake curl is a function, so no file has to be executable: it records its arguments and serves main's
+        # block, the one in this checkout's source.
+        fake = (
+            "curl() {\n"
+            '  printf "%s\\n" "$*" >> "$CURL_LOG"\n'
+            '  while [ $# -gt 0 ]; do if [ "$1" = -o ]; then cp "$MAIN_BLOCK" "$2"; fi; shift; done\n'
+            "}\n"
+        )
+        environment = {
+            "PATH": os.environ["PATH"],
+            "CURL_LOG": str(work / "curl.log"),
+            "MAIN_BLOCK": str(SOURCE),
+            "FILE": "AGENTS.md",
+            "SOURCE": env.get("SOURCE", ""),
+            "SOURCE_PATH": source_path,
+        }
+        done = subprocess.run(["bash", "-c", fake + script], cwd=work, env=environment, capture_output=True, text=True,
+                              timeout=30, check=False)
+        return done, work / "curl.log"
+
+    def test_ACa_the_default_source_is_mains_raw_url(self) -> None:
+        """#187/AC-a: with no source_path the block is downloaded from main, as before."""
+        text = (WORKFLOWS / "handbook-check.yml").read_text(encoding="utf-8")
+        self.assertRegex(text, r"\n      file:\n(?:        .*\n)*?        default: AGENTS\.md\n")
+        self.assertRegex(text, r"\n      source_path:\n(?:        .*\n)*?        default: \"\"\n")
+        _, env = check_script()
+        self.assertEqual(env.get("SOURCE"), MAIN_SOURCE)
+        block = SOURCE.read_text(encoding="utf-8")
+        done, log = self.run_check("", block, None)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(MAIN_SOURCE, log.read_text(encoding="utf-8"))
+
+    def test_ACa_a_source_path_reads_the_block_of_the_same_commit(self) -> None:
+        """#187/AC-a: with source_path the block is read from the checkout and nothing is downloaded."""
+        local = "<!-- barte:handbook:start -->\nthe block of this commit\n<!-- barte:handbook:end -->\n"
+        done, log = self.run_check("agents/handbook-block.md", "# AGENTS\n\n" + local, local)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertFalse(log.exists())
+        stale, _ = self.run_check("agents/handbook-block.md", "# AGENTS\n\n" + SOURCE.read_text(encoding="utf-8"), local)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("is stale", stale.stdout)
+
+    def test_ACa_a_source_path_that_does_not_exist_fails(self) -> None:
+        """#187/AC-a"""
+        done, log = self.run_check("agents/handbook-block.md", SOURCE.read_text(encoding="utf-8"), None)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse(log.exists())
+
+    def test_ACa_the_checkout_carries_the_source_path(self) -> None:
+        """#187/AC-a: the sparse checkout brings the source file beside the instruction file."""
+        text = (WORKFLOWS / "handbook-check.yml").read_text(encoding="utf-8")
+        self.assertRegex(text, r"sparse-checkout: \|\n\s+\$\{\{ inputs\.file \}\}\n\s+\$\{\{ inputs\.source_path \}\}\n")
+
+    def test_ACb_this_repositorys_ci_uses_the_local_block(self) -> None:
+        """#187/AC-b"""
+        handbook = job((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"), "handbook")
+        self.assertIn("    uses: ./.github/workflows/handbook-check.yml\n", handbook)
+        self.assertIn("      source_path: agents/handbook-block.md\n", handbook)
+        self.assertIn("      contents: read\n", handbook)
+
+    def test_ACa_the_template_for_other_repositories_keeps_main(self) -> None:
+        """#187/AC-a: the callers' template still calls the reusable on main, with no source_path."""
+        handbook = job((REPO / "workflow-templates" / "ci.yml").read_text(encoding="utf-8"), "handbook")
+        self.assertIn("uses: barte-ai-services/.github/.github/workflows/handbook-check.yml@main", handbook)
+        self.assertNotIn("source_path", handbook)
 
 
 if __name__ == "__main__":

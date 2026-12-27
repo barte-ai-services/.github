@@ -16,6 +16,10 @@ name: handbook-check
 #     uses: barte-ai-services/.github/.github/workflows/handbook-check.yml@main
 #     permissions:
 #       contents: read
+#
+# #187: barte-ai-services/.github itself passes `source_path: agents/handbook-block.md`, and compares its AGENTS.md
+# against the block of the same commit; otherwise a pull request that changes the block would be red until it is on
+# main. Every other repository leaves it empty and compares against main, as before.
 
 on:
   workflow_call:
@@ -24,6 +28,10 @@ on:
         description: "The instruction file that carries the block."
         type: string
         default: AGENTS.md
+      source_path:
+        description: "A path in the caller's checkout to read the block from, instead of main's agents/handbook-block.md. Only barte-ai-services/.github sets it."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -34,16 +42,27 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          sparse-checkout: ${{ inputs.file }}
+          sparse-checkout: |
+            ${{ inputs.file }}
+            ${{ inputs.source_path }}
           sparse-checkout-cone-mode: false
       - name: The block matches agents/handbook-block.md
         env:
           FILE: ${{ inputs.file }}
           SOURCE: https://raw.githubusercontent.com/barte-ai-services/.github/main/agents/handbook-block.md
+          SOURCE_PATH: ${{ inputs.source_path }}
         run: |
           set -euo pipefail
-          # The host answers 503 now and then, and that says nothing about the block (#177).
-          curl -fsSL --retry 5 --retry-all-errors --max-time 20 "$SOURCE" -o expected.md
+          if [ -n "$SOURCE_PATH" ]; then
+            if [ ! -f "$SOURCE_PATH" ]; then
+              echo "::error file=$SOURCE_PATH::$SOURCE_PATH does not exist in this checkout."
+              exit 1
+            fi
+            cp "$SOURCE_PATH" expected.md
+          else
+            # The host answers 503 now and then, and that says nothing about the block (#177).
+            curl -fsSL --retry 5 --retry-all-errors --max-time 20 "$SOURCE" -o expected.md
+          fi
           if [ ! -f "$FILE" ]; then
             echo "::error file=$FILE::$FILE does not exist. Copy agents/handbook-block.md from barte-ai-services/.github into it."
             exit 1
