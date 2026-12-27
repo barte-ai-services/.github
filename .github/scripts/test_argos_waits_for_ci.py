@@ -420,7 +420,7 @@ class TheReviewWaitsForAGreenCi(unittest.TestCase):
         """#183/AC-1"""
         header = TEXT[: TEXT.index("\non:")]
         self.assertNotIn("reaches the Argos as a red check", header)
-        self.assertIn("#183", header)
+        self.assertIn("reviews only a ci that ended `success`", header)
 
 
 class TheVerdictWaitsForAGreenCi(unittest.TestCase):

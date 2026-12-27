@@ -7,7 +7,7 @@ name: argos
 # `ci-workflow` (default `ci.yml`) on the PR's head and hands its jobs to the Argos as `checks`, which reach its
 # prompt and the Decisor's dossier. On a push, an opened or a reopened, runs created before the event do not count
 # (the API may list the old run first); a ready_for_review starts no run, so the head's last one counts. The Argos
-# reviews only a ci that ended `success` (#183): a red, cancelled or timed-out ci, or one that does not finish in
+# reviews only a ci that ended `success`: a red, cancelled or timed-out ci, or one that does not finish in
 # 40 min, skips the model, publishes and edits no opinion, skips the second review and the merge, and leaves the
 # review job green; the `verdict` job publishes `argos/verdict` pending, saying the review waits for a green `ci`,
 # and no earlier opinion releases the head. Re-running the Argos after the ci was re-run green reads the new
