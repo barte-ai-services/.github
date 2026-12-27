@@ -251,16 +251,26 @@ class WaitsForTheCi(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
         self.assertIn("run 7 of", done.stdout)
 
+    def test_an_inherited_opinion_waits_for_the_head_s_ci_and_then_releases_it(self) -> None:
+        """#183/AC-3: the ci of the merge's push is still running when the job starts."""
+        self.assertNotIn("steps.inherit", step_condition("- name: o ci do head, antes da review"))
+        self.runs(
+            [ci_run(7, "in_progress", None, "2026-11-29T10:00:10Z")],
+            [ci_run(7, "completed", "success", "2026-11-29T10:00:10Z")],
+        )
+        done = self.run_step(POLL_SECONDS="0")
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertIn("run 7 of", done.stdout)
+        waits = self.outputs()["review"] == "false"
+        self.assertTrue(argos_verdict.decide(pr(same_diff=True, waits_for_ci=waits)).passed)
+
 
 class TheStepInTheWorkflow(unittest.TestCase):
     """#62/AC-1, AC-3 and AC-4: what the file says about the step."""
 
-    def test_the_step_runs_only_without_the_caller_s_checks_and_on_a_fresh_review(self) -> None:
+    def test_the_step_runs_only_without_the_caller_s_checks(self) -> None:
         """#62/AC-1"""
-        self.assertIn(
-            "        if: inputs.checks == '' && inputs.ci-workflow != '' && steps.inherit.outputs.inherited != 'true'\n",
-            TEXT,
-        )
+        self.assertIn("        if: inputs.checks == '' && inputs.ci-workflow != ''\n", TEXT)
 
     def test_the_step_comes_before_the_argos(self) -> None:
         """#62/AC-1"""
@@ -413,7 +423,7 @@ class TheReviewWaitsForAGreenCi(unittest.TestCase):
     def test_a_caller_that_passes_its_checks_or_no_ci_workflow_is_reviewed_as_before(self) -> None:
         """#183/AC-4: the `ci` step does not run, so its answer is empty and is not `false`."""
         ci = step_condition("- name: o ci do head, antes da review")
-        self.assertEqual(ci, "inputs.checks == '' && inputs.ci-workflow != '' && steps.inherit.outputs.inherited != 'true'")
+        self.assertEqual(ci, "inputs.checks == '' && inputs.ci-workflow != ''")
         self.assertIn("!contains(fromJSON('[\"failure\", \"cancelled\"]'), inputs.pipeline-result)", job("review"))
 
     def test_the_header_says_a_red_ci_is_not_reviewed(self) -> None:

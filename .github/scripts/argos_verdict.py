@@ -543,15 +543,15 @@ def last_hold_event(repo: str, number: str) -> HoldEvent | None:
     return HoldEvent(found[-1]["event"], found[-1]["created_at"], is_admin(repo, actor), actor == REUSABLE)
 
 
-# The REST API's answers when the token cannot read the runs: no `actions: read`, or no such workflow. (#183)
+# The REST API's answers when the token cannot read the runs: no `actions: read`, or no such workflow.
 NO_CI = ("HTTP 404", "Resource not accessible by integration")
 
 
 def head_ci_waits(repo: str, workflow: str, head: str) -> bool:
     """The head's newest pull_request run of `workflow`, of this repository, has not ended in success. (#183)
 
-    The same run the review job's `ci` step reads, read here too because that step does not run on an inherited
-    opinion and the review job does not run on a label event. No workflow named, none to read or no run of the head is
+    The same run the review job's `ci` step reads and waits for, read here too because the review job does not run on a
+    label event. No workflow named, none to read or no run of the head is
     no wait, as in the review job. Any other failure raises, which fails the check: an unread red ci is not green.
     """
     if not workflow:
@@ -581,7 +581,7 @@ class Run:
     second_result: str
     # The review job waited for a green ci and did not review.
     waits_for_ci: bool = False
-    # The caller's ci workflow, which this check reads on the head; "" reads none. (#183)
+    # The caller's ci workflow, which this check reads on the head; "" reads none.
     ci_workflow: str = ""
 
 
