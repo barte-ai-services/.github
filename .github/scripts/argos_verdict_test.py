@@ -541,7 +541,7 @@ class Workflow(unittest.TestCase):
     def test_the_reusable_has_the_verdict_job_after_the_review(self) -> None:
         """#108/AC-1"""
         self.assertIn("needs: [review, second]", self.verdict)
-        self.assertIn("if: ${{ always() && (", self.verdict)
+        self.assertIn("if: ${{ always() && github.event.action != 'closed' && (", self.verdict)
         self.assertIn("timeout-minutes: 5", self.verdict)
         self.assertRegex(self.verdict, r"checks: write")
         self.assertRegex(self.verdict, r"pull-requests: write")
@@ -552,7 +552,8 @@ class Workflow(unittest.TestCase):
         assert condition is not None
         self.assertEqual(
             condition.group(1),
-            "always() && (!github.event.pull_request.draft || github.event.action == 'labeled'"
+            "always() && github.event.action != 'closed' && (!github.event.pull_request.draft"
+            " || github.event.action == 'labeled'"
             " || github.event.action == 'unlabeled')",
         )
 

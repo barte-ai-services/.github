@@ -1086,8 +1086,9 @@ jobs:
           : > "$out"
           jq -c '.findings[]? | select(.severity == "warning")' "$RUNNER_TEMP/review.json" > "$RUNNER_TEMP/warnings.jsonl"
           [ -s "$RUNNER_TEMP/warnings.jsonl" ] || exit 0
-          # Model text goes into the opinion and, later, an issue: one line, and no @mention that notifies anyone.
-          plain() { tr '\r\n' '  ' | sed -e 's/@/@\xe2\x80\x8b/g' -e 's/ *$//'; }
+          # Model text goes into the opinion and, later, an issue: one line, no HTML comment marker, and no @mention
+          # that notifies anyone.
+          plain() { tr '\r\n' '  ' | sed -e ':a' -e 's/<!--//g;s/-->//g;ta' -e 's/@\(\xe2\x80\x8b\)*/@\xe2\x80\x8b/g' -e 's/ *$//'; }
           # A tool of the review that could not run: by the kind the instructions ask for, or by a title that says
           # only that. A finding about code that does not run says something else, and stays a warning.
           unverified='^(n[aã]o[ -]verificad[oa]|unverified|not verified)$'
@@ -1118,6 +1119,14 @@ jobs:
               --arg kind "$kind" --arg rule "$rule" '$ARGS.named' >> "$RUNNER_TEMP/kept.jsonl"
             echo "- $title ${where}" >> "$RUNNER_TEMP/kept.md"
           done < "$RUNNER_TEMP/warnings.jsonl"
+          # A cap on the issues one opinion can open: what the model or the diff makes it say has no other limit.
+          total="$(wc -l < "$RUNNER_TEMP/kept.jsonl")"
+          if [ "$total" -gt 20 ]; then
+            left="$((total - 20)) follow-up(s) ficaram de fora do limite de 20 e não viram issue."
+            echo "$left" >> "$GITHUB_STEP_SUMMARY"
+            { head -n 20 "$RUNNER_TEMP/kept.md"; echo; echo "$left"; } > "$RUNNER_TEMP/capped.md"
+            mv "$RUNNER_TEMP/capped.md" "$RUNNER_TEMP/kept.md"
+          fi
           if [ -s "$RUNNER_TEMP/kept.md" ]; then
             { echo "### Follow-ups"; echo
               echo "Cada um vira uma issue com o label \`argos:follow-up\` quando o PR entrar na main."; echo
@@ -1128,7 +1137,7 @@ jobs:
               echo "Uma ferramenta da revisão não pôde rodar: o que ela olharia não foi verificado, e não abre issue."; echo
               cat "$RUNNER_TEMP/unverified.md"; echo; } >> "$out"
           fi
-          echo "<!-- argos-follow-ups-kept $(jq -sc . "$RUNNER_TEMP/kept.jsonl" | base64 -w0) -->" >> "$out"
+          echo "<!-- argos-follow-ups-kept $(jq -sc '.[:20]' "$RUNNER_TEMP/kept.jsonl" | base64 -w0) -->" >> "$out"
           echo "list=$out" >> "$GITHUB_OUTPUT"
 
       # Um comentário só por PR, editado a cada push: o marcador <!-- ahrena-review --> do runtime o acha.
@@ -1600,8 +1609,9 @@ jobs:
           fi
 
   # Opens the warnings an approve kept as follow-up issues, once, after the PR merged on main: never while it is open,
-  # and never while the second review runs. It reads the last opinion the Argos published on the PR, and only from
-  # the Argos's own author, and opens each kept warning that has no issue yet for this PR, open or closed, by its key.
+  # and never while the second review runs. It reads the last opinion the Argos published on the PR, only from the
+  # author the publish step uses and only if nobody else edited it, and opens each kept warning that has no issue yet
+  # for this PR, open or closed, by its key.
   # Only on `closed` with the merge into the default branch. A caller that does not send `closed` runs no such job.
   follow-ups:
     name: argos follow-ups
@@ -1632,6 +1642,8 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_CREATED: ${{ github.event.pull_request.created_at }}
           MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          # The author the publish step uses: the app when the org has it (it fails without the app's token).
+          AUTHOR: ${{ vars.ARGOS_APP_ID != '' && 'argos-by-ahrena[bot]' || 'github-actions[bot]' }}
         run: |
           set -uo pipefail
           summary="$GITHUB_STEP_SUMMARY"
@@ -1640,13 +1652,25 @@ jobs:
             echo "::error::não deu para ler os comentários do PR: os follow-ups não foram abertos; rode o job de novo"
             exit 1
           fi
-          opinion="$(jq -r '[.[][]? | select((.user.login == "argos-by-ahrena[bot]" or .user.login == "github-actions[bot]")
-            and ((.body // "") | startswith("<!-- ahrena-review -->")))] | last | .body // ""' "$RUNNER_TEMP/pr-comments.json")"
+          jq '[.[][]? | select(.user.login == env.AUTHOR and ((.body // "") | startswith("<!-- ahrena-review -->")))]
+            | last // {}' "$RUNNER_TEMP/pr-comments.json" > "$RUNNER_TEMP/opinion.json"
+          opinion="$(jq -r '.body // ""' "$RUNNER_TEMP/opinion.json")"
           block="$(grep -oE '<!-- argos-follow-ups-kept [A-Za-z0-9+/=]* -->' <<<"$opinion" | tail -n1 \
             | sed -E 's/^<!-- argos-follow-ups-kept ([A-Za-z0-9+/=]*) -->$/\1/' || true)"
           if [ -z "$block" ]; then
             echo "Sem follow-ups guardados no parecer do Argos." >> "$summary"
             exit 0
+          fi
+          # The login says who created the comment, not who wrote what it says now: anyone with write can edit it.
+          if ! edited="$(gh api graphql -f id="$(jq -r '.node_id // ""' "$RUNNER_TEMP/opinion.json")" \
+            -f query='query($id: ID!) { node(id: $id) { ... on IssueComment { author { login } lastEditedAt editor { login } } } }' \
+            --jq '.data.node | if . == null then "gone" elif .lastEditedAt == null or .editor.login == .author.login then "no" else "yes" end')"; then
+            echo "::error::não deu para ler quem editou o parecer: os follow-ups não foram abertos; rode o job de novo"
+            exit 1
+          fi
+          if [ "$edited" != no ]; then
+            echo "::error::o parecer foi editado por outra conta ou sumiu: nada dele foi aberto"
+            exit 1
           fi
           if ! base64 -d <<<"$block" 2>/dev/null \
             | jq -c '.[] | select((.key // "") | test("^[0-9a-f]{12}$"))' > "$RUNNER_TEMP/kept.jsonl" 2>/dev/null; then
@@ -1657,8 +1681,14 @@ jobs:
             echo "Sem follow-ups guardados no parecer do Argos." >> "$summary"
             exit 0
           fi
-          # Read back from the Argos's own block: kept on one line, and the mentions were neutralised there.
-          oneline() { tr '\r\n' '  ' | sed -e 's/ *$//'; }
+          total="$(wc -l < "$RUNNER_TEMP/kept.jsonl")"
+          if [ "$total" -gt 20 ]; then
+            echo "$((total - 20)) follow-up(s) ficaram de fora do limite de 20 e não foram abertos." >> "$summary"
+            head -n 20 "$RUNNER_TEMP/kept.jsonl" > "$RUNNER_TEMP/capped.jsonl"
+            mv "$RUNNER_TEMP/capped.jsonl" "$RUNNER_TEMP/kept.jsonl"
+          fi
+          # The block is read from a comment, so its text is neutralised again, as when it was kept.
+          plain() { tr '\r\n' '  ' | sed -e ':a' -e 's/<!--//g;s/-->//g;ta' -e 's/@\(\xe2\x80\x8b\)*/@\xe2\x80\x8b/g' -e 's/ *$//'; }
           # The label, as .github/labels.yml writes it, made when the repository does not have it yet.
           if ! gh api "repos/$REPO/labels/argos:follow-up" >/dev/null 2>&1; then
             gh api -X POST "repos/$REPO/labels" -f name=argos:follow-up -f color=C5DEF5 \
@@ -1672,7 +1702,7 @@ jobs:
           # planned too). Only issues touched since the PR was opened: a follow-up of this PR is never older than it.
           : > "$RUNNER_TEMP/existing.tsv"
           if ! gh api --paginate "repos/$REPO/issues?state=all&per_page=100&since=$PR_CREATED" \
-            --jq ".[] | select(.pull_request == null) | select(.body // \"\" | contains(\"<!-- argos-follow-up pr=$PR \")) | [.number, ((.body | capture(\"key=(?<k>[0-9a-f]{12})\") | .k) // \"\")] | @tsv" \
+            --jq ".[] | select(.pull_request == null) | select(.body // \"\" | test(\"^<!-- argos-follow-up pr=$PR \")) | [.number, ((.body | capture(\"key=(?<k>[0-9a-f]{12})\") | .k) // \"\")] | @tsv" \
             > "$RUNNER_TEMP/lookup.tsv" 2>/dev/null; then
             echo "::error::não deu para ler as issues do repositório: os follow-ups não foram abertos, para não abrir duplicados"
             exit 1
@@ -1684,9 +1714,9 @@ jobs:
           while IFS= read -r k; do
             key="$(jq -r '.key' <<<"$k")"
             legacy="$(jq -r '.legacy // ""' <<<"$k")"
-            title="$(jq -r '.title // ""' <<<"$k" | oneline)"
-            file="$(jq -r '.file // ""' <<<"$k" | oneline)"
-            line="$(jq -r '.line // ""' <<<"$k" | oneline)"
+            title="$(jq -r '.title // ""' <<<"$k" | plain)"
+            file="$(jq -r '.file // ""' <<<"$k" | plain)"
+            line="$(jq -r '.line // ""' <<<"$k" | plain)"
             where="${file:+\`$file${line:+:$line}\`}"
             known="$(awk -F'\t' -v k="$key" -v l="$legacy" '$2 == k || (l != "" && $2 == l) {print $1; exit}' "$RUNNER_TEMP/existing.tsv")"
             if [ -n "$known" ]; then
@@ -1700,7 +1730,7 @@ jobs:
               echo
               echo "**Achado:** $title"
               [ -n "$where" ] && echo "**Onde:** $where"
-              echo "**Tipo:** $(jq -r '.kind // "" | if . == "" then "—" else . end' <<<"$k" | oneline) · **Regra:** $(jq -r '.rule // "" | if . == "" then "—" else . end' <<<"$k" | oneline)"
+              echo "**Tipo:** $(jq -r '.kind // "" | if . == "" then "—" else . end' <<<"$k" | plain) · **Regra:** $(jq -r '.rule // "" | if . == "" then "—" else . end' <<<"$k" | plain)"
               echo
               echo "Aberto pelo Argos depois do merge, a partir do parecer publicado no PR."
             } > "$body"
