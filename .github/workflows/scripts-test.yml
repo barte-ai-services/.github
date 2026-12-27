@@ -26,7 +26,7 @@ name: scripts-test
 #   - argos.yml, #112: every job declares its permissions, and only `verdict` has `checks: write`, offline;
 #   - argos.yml, #173: the second review (when it runs, the area of the risk, the model against a fake docker, the comment and
 #     the rounds) and the conditions of the jobs around it, offline;
-#   - argos.yml, #227: the review job runs the ahrena-agents image latest and logs its digest, against a fake docker, offline;
+#   - argos.yml: the review job runs the ahrena-agents image latest and logs its digest, against a fake docker, offline;
 #   - claude-settings-check.yml, #87: the script, the cases and the workflow's contract; the directive cases run the
 #     installer of ahrena-framework main and, during the switch (#184), the one of the previous pin, by sparse checkouts.
 on:

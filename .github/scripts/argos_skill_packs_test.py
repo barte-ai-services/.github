@@ -36,7 +36,7 @@ DIGEST_V150 = "sha256:364597ed2d430e8b3a049b62d3a33a871bbf97c1dc6a15640ab09cacba
 APP_TOKEN_SHA = "64ab729a6294000f5aa4a4bc0b73d1f32bc45510"
 
 
-def plugin(name: str, **source: Any) -> Json:
+def plugin(name: str, **source: str | None) -> Json:
     base: Json = {
         "source": "git-subdir",
         "url": f"https://github.com/{OWNER}/barte-forge.git",

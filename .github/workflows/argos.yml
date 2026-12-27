@@ -729,10 +729,11 @@ jobs:
           chmod -R a-w "$pack"
           echo "dir=$pack" >> "$GITHUB_OUTPUT"
 
-      # The first use of the image in this job is the Argos step below, whose `docker run` uses the image this pull
-      # left on the runner, so the digest logged here is the one that reviews. Only when that step runs the image: not
-      # on an inherited opinion, nor on a head whose ci did not end green. A pull that fails, or an answer that is not
-      # a digest of this image, writes no digest and leaves the Argos step's own `docker run` to fail as before.
+      # The first use of the image in this job is the Argos step below, whose `docker run --pull=never` uses only the
+      # image this pull left on the runner, so the digest logged here is the one that reviews. Only when that step runs
+      # the image: not on an inherited opinion, nor on a head whose ci did not end green. A pull that fails writes no
+      # digest and leaves the Argos step's `docker run` to fail; an answer that is not a digest of this image is not
+      # written.
       - name: a imagem do Argos, puxada, com o digest no log e no resumo
         id: image
         if: steps.ci.outputs.review != 'false' && steps.inherit.outputs.inherited != 'true'
@@ -1006,7 +1007,7 @@ jobs:
           # by the managed file: git runs in /repo later with the tokens, so a config the model wrote there would (#50)
           # run, and diff.ignoreSubmodules=all (second entry of the env config, after safe.directory) keeps status (#50)
           # and diff from opening a gitlink the model recorded. (#50)
-          docker run --rm --read-only --tmpfs /tmp --tmpfs /root \
+          docker run --rm --pull=never --read-only --tmpfs /tmp --tmpfs /root \
             -e CLAUDE_CODE_OAUTH_TOKEN -e ANTHROPIC_API_KEY -e ARGOS_MODEL -e GH_TOKEN \
             -e CLOUDFLARE_ACCOUNT_ID -e CLOUDFLARE_API_TOKEN -e CLEF_MODEL -e CLEF_SHADOW_MODEL \
             -e ARGOS_FIX -e ARGOS_MAX_ROUNDS -e ARGOS_PUSH_TOKEN \
