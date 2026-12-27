@@ -42,7 +42,8 @@ gets the label back.
 Run by the verdict job of the reusable .github/workflows/argos.yml (barte-ai-services/.github#108),
 from the commit of that workflow and never from the pull request, with GH_TOKEN, REPO, PR, BASE,
 HEAD, ARGOS_RESULT and SECOND_RESULT in the environment, in a checkout of the head with its history. It exits 1
-when the check fails. When VERDICT_REASON_FILE is set, the reason is written there too, for the
+when the check fails. A draft or argos:hold is a wait and not a failure (#177): it exits 0 and says `pending=true` in
+GITHUB_OUTPUT, and the workflow publishes a check run in progress, which a ruleset does not let merge. When VERDICT_REASON_FILE is set, the reason is written there too, for the
 step that publishes it in the argos/verdict check run.
 """
 
@@ -148,6 +149,8 @@ class Verdict:
     passed: bool
     reason: str
     restore_hold: bool = False
+    # Nothing is wrong, and it waits for a person: neither a pass nor a failure. (#177)
+    pending: bool = False
 
 
 def readable(review: Review) -> bool:
@@ -293,11 +296,11 @@ def decide(pr: PullRequest) -> Verdict:
     ):
         return Verdict(False, f"only an admin lifts {HOLD}; the label is back", restore_hold=True)
     if pr.draft:
-        return Verdict(False, "the pull request is a draft, and the CI Argos does not read drafts")
-    if pr.held:
-        return Verdict(False, f"the CI Argos holds the pull request ({HOLD})")
+        return Verdict(False, "the pull request is a draft, and the CI Argos does not read drafts", pending=True)
     if pr.argos_result not in ("success", "skipped"):
         return Verdict(False, f"the CI Argos job ended {pr.argos_result}")
+    if pr.held:
+        return Verdict(False, f"{HOLD} is on: a person releases the pull request", pending=True)
     if approved and second_failed(pr):
         return Verdict(False, f"the second review ended {pr.second_result}: run the failed jobs again")
     if pr.review is not None and not pr.review.trusted:
@@ -570,14 +573,17 @@ def main() -> int:
     verdict = decide(load(repo, number, run))
     if verdict.restore_hold:
         gh("-X", "POST", f"repos/{repo}/issues/{number}/labels", "-f", f"labels[]={HOLD}")
-    print(("pass: " if verdict.passed else "fail: ") + verdict.reason)
+    print(("pass: " if verdict.passed else "pending: " if verdict.pending else "fail: ") + verdict.reason)
     with open(env.get("GITHUB_STEP_SUMMARY", os.devnull), "a") as summary:
         summary.write(f"argos/verdict: {verdict.reason}\n")
     reason_file = env.get("VERDICT_REASON_FILE")
     if reason_file:
         with open(reason_file, "w") as handle:
             handle.write(verdict.reason + "\n")
-    return 0 if verdict.passed else 1
+    if verdict.pending:
+        with open(env.get("GITHUB_OUTPUT", os.devnull), "a") as output:
+            output.write("pending=true\n")
+    return 0 if verdict.passed or verdict.pending else 1
 
 
 if __name__ == "__main__":

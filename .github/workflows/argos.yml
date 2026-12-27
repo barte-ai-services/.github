@@ -238,6 +238,8 @@ name: argos
 # PR's checkout, which is only data. A fork's PR fails the job and reads nothing of the fork. If the script step
 # fails, hangs or the job dies before it, the last step still creates the check run, as failure; if even that does
 # not happen, the check stays pending, and the ruleset does not let it merge.
+# A draft and `argos:hold` are waits, and never a red check (#177). On a draft the `verdict` job does not run, except on
+# a label event. There, and with the hold, `argos/verdict` is a check run in progress, which the ruleset does not merge.
 
 on:
   workflow_call:
@@ -1290,14 +1292,18 @@ jobs:
           AREAS: ${{ steps.plan.outputs.areas }}
         run: python3 -I "$RUNNER_TEMP/argos-second-bin/argos_second_review.py" publish
 
-  # The required check (#108). Never skipped: a skipped job counts as passing for the ruleset, so a draft, a skipped
-  # review or a failed one all report a failing check. The job runs on labeled and unlabeled too, where the review
+  # The required check (#108). Never skipped on a pull request that can merge: a skipped review or a failed one still
+  # reports a failing check. A draft cannot merge, and its head has no argos/verdict, which the ruleset waits for
+  # (#177). A label event runs on a draft too: a hold put there must replace an older green check. The job runs on labeled and unlabeled too, where the review
   # is skipped (its result `skipped` is not a failure), to read the hold again. It waits for the second review
   # (#173), so nothing is published before both ended, and a second review that failed or was cancelled refuses. A
   # label event does not wait for the reviews of another run, so an admin's lift passes only once no second review is due.
   verdict:
     needs: [review, second]
-    if: ${{ always() }}
+    if: ${{ always() && (!github.event.pull_request.draft || github.event.action == 'labeled' || github.event.action == 'unlabeled') }}
+    # The job is green while it waits for a person, and the merge job reads this (#177).
+    outputs:
+      pending: ${{ steps.decide.outputs.pending }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # One at a time per head: each reads what was said when it starts, so the last one published is about the final
@@ -1362,8 +1368,26 @@ jobs:
         run: python3 -I "$RUNNER_TEMP/argos-verdict-bin/argos_verdict.py"
       # The check the ruleset requires, named exactly argos/verdict (a reusable job would show up as
       # `<caller job> / verdict`). It runs after a failed, cancelled or skipped step too, and then it is failure.
+      # A draft or argos:hold (#177): in progress, with no conclusion. argos_merge_gate.py knows the step by this name.
+      - name: Publishes argos/verdict as pending
+        if: ${{ steps.decide.outputs.pending == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          REASON_FILE: ${{ runner.temp }}/argos-verdict-reason.txt
+        run: |
+          set -euo pipefail
+          reason="$(head -n1 "$REASON_FILE" | cut -c1-1000)"
+          gh api -X POST "repos/$REPO/check-runs" \
+            -f name=argos/verdict \
+            -f head_sha="$HEAD" \
+            -f status=in_progress \
+            -f output[title]="argos/verdict: pending" \
+            -f output[summary]="$reason"
+          echo "argos/verdict: pending: $reason"
       - name: Publishes argos/verdict
-        if: ${{ always() && github.event.pull_request.head.repo.full_name == github.repository }}
+        if: ${{ always() && steps.decide.outputs.pending != 'true' && github.event.pull_request.head.repo.full_name == github.repository }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -1403,6 +1427,7 @@ jobs:
       && inputs.auto-merge
       && needs.review.result == 'success'
       && needs.verdict.result == 'success'
+      && needs.verdict.outputs.pending != 'true'
       && needs.review.outputs.inherited != 'true'
       && needs.review.outputs.verdict == 'approve'
       && needs.review.outputs.blocking == '0'

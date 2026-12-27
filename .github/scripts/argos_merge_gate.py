@@ -84,6 +84,8 @@ COMMITS_LISTED = 250
 RUNNING = "an Argos run on the head is still running"
 NO_REVIEW = "no Argos review ran on the head"
 NO_VERDICT = "the Argos verdict job on the head did not succeed"
+# The step of the verdict job that runs only for a draft or argos:hold. The job is green then, and released nothing. (#177)
+PENDING_STEP = "Publishes argos/verdict as pending"
 # Any: the GitHub API's JSON; each reader takes the fields it needs, and a missing one raises, which refuses.
 Json = dict[str, Any]
 
@@ -198,6 +200,12 @@ def run_answer(repo: str, head: str) -> tuple[str | None, Json | None]:
     return refusal, reviewing
 
 
+def released_by(job: Json) -> bool:
+    """The verdict job passed the head, and did not only say that it waits for a person. (#177)"""
+    waits = any(step["name"] == PENDING_STEP and step["conclusion"] != "skipped" for step in job.get("steps") or [])
+    return job["conclusion"] == "success" and not waits
+
+
 def ended_answer(repo: str, runs: list[Json]) -> tuple[str | None, Json | None]:
     # When each verdict ended, and how. (#173)
     verdicts: list[tuple[str, bool]] = []
@@ -210,8 +218,8 @@ def ended_answer(repo: str, runs: list[Json]) -> tuple[str | None, Json | None]:
             return "an Argos run on the head has no job", None
         # `argos / verdict`, or `argos/verdict`: a caller's own job, or the check run listed with the jobs.
         ended = [(job["name"].split("/")[-1].strip(), job["conclusion"]) for job in jobs]
-        said = [(job.get("completed_at") or run["run_started_at"], conclusion == "success")
-                for job, (name, conclusion) in zip(jobs, ended) if name == "verdict"]
+        said = [(job.get("completed_at") or run["run_started_at"], released_by(job))
+                for job, (name, _) in zip(jobs, ended) if name == "verdict"]
         if said:
             verdicts.append((max(at for at, _ in said), all(good for _, good in said)))
         # A label event skips the review: the one before it decides.
