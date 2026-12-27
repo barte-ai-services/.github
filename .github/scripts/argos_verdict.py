@@ -45,7 +45,9 @@ HEAD, ARGOS_RESULT and SECOND_RESULT in the environment, in a checkout of the he
 when the check fails. A draft or argos:hold is a wait and not a failure (#177), and so is a head whose ci did not end
 green, which WAITS_FOR_CI=true says (#183): no earlier opinion releases it. The script also reads the head's newest run
 of CI_WORKFLOW itself, because the review job does not read it on an inherited opinion and does not run on a label
-event; with CI_WORKFLOW empty, or no run, workflow or permission to read, it reads nothing and waits for nothing. A wait exits 0 and says `pending=true` in
+event; with CI_WORKFLOW empty, or no run, workflow or permission to read, it reads nothing and waits for nothing. A merge
+conflict with main, which MERGE_CONFLICT=true says or the pull request's own `mergeable: false` shows, is a wait too,
+read before the ci's. A wait exits 0 and says `pending=true` in
 GITHUB_OUTPUT, and the workflow publishes a check run in progress, which a ruleset does not let merge. When VERDICT_REASON_FILE is set, the reason is written there too, for the
 step that publishes it in the argos/verdict check run.
 """
@@ -147,6 +149,8 @@ class PullRequest:
     rebased_at: str = ""
     # The head's ci did not end green, so the review job did not review it.
     waits_for_ci: bool = False
+    # The pull request has a merge conflict with main, or the review job could not learn it has none.
+    merge_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -304,6 +308,15 @@ def decide(pr: PullRequest) -> Verdict:
         return Verdict(False, "the pull request is a draft, and the CI Argos does not read drafts", pending=True)
     if pr.argos_result not in ("success", "skipped"):
         return Verdict(False, f"the CI Argos job ended {pr.argos_result}")
+    # Before the ci's wait and any opinion or lift: updating the branch with main makes a new head, which runs the
+    # ci and the Argos again.
+    if pr.merge_conflict:
+        return Verdict(
+            False,
+            "merge conflict with main: the pull request does not merge into its base, or GitHub could not say that "
+            "it does; update the branch, and the Argos reviews the new head",
+            pending=True,
+        )
     # Before any opinion or lift is read: an earlier one is about a head the ci has not cleared.
     if pr.waits_for_ci:
         return Verdict(
@@ -584,6 +597,14 @@ class Run:
     waits_for_ci: bool = False
     # The caller's ci workflow, which this check reads on the head; "" reads none.
     ci_workflow: str = ""
+    # The review job found a merge conflict with main, or no answer, and did not review.
+    merge_conflict: bool = False
+
+
+def conflicted(pull: Mapping[str, Any]) -> bool:
+    """The pull request says it does not merge into its base. Null is no answer: the review job, which asks
+    again, gates it, and this check does not wait."""
+    return pull.get("mergeable") is False
 
 
 def load(repo: str, number: str, run: Run) -> PullRequest:
@@ -610,6 +631,7 @@ def load(repo: str, number: str, run: Run) -> PullRequest:
         altered_at=said.altered_at,
         rebased_at=said.rebased_at,
         waits_for_ci=run.waits_for_ci or head_ci_waits(repo, run.ci_workflow, run.head),
+        merge_conflict=run.merge_conflict or conflicted(pull),
     )
 
 
@@ -623,6 +645,7 @@ def main() -> int:
         env["SECOND_RESULT"],
         env.get("WAITS_FOR_CI") == "true",
         env.get("CI_WORKFLOW", ""),
+        env.get("MERGE_CONFLICT") == "true",
     )
     verdict = decide(load(repo, number, run))
     if verdict.restore_hold:

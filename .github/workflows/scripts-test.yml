@@ -235,6 +235,7 @@ jobs:
       # The git fixtures need git 2.38 or newer (merge-tree --write-tree, patch-id --verbatim), which ubuntu-latest has.
       - run: python3 -m unittest discover -s .github/scripts -p argos_verdict_test.py -v
       - run: python3 -m unittest discover -s .github/scripts -p test_argos_waits_for_ci.py -v
+      - run: python3 -m unittest discover -s .github/scripts -p test_argos_merge_conflict.py -v
 
   argos-permissions:
     runs-on: ubuntu-latest
