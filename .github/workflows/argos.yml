@@ -6,11 +6,17 @@ name: argos
 # The Argos reviews a finished pipeline (#62): before the review, the job waits for the newest run of the caller's
 # `ci-workflow` (default `ci.yml`) on the PR's head and hands its jobs to the Argos as `checks`, which reach its
 # prompt and the Decisor's dossier. On a push, an opened or a reopened, runs created before the event do not count
-# (the API may list the old run first); a ready_for_review starts no run, so the head's last one counts. A red ci
-# reaches the Argos as a red check, which it holds as a blocker. The job reads the runs with the github.token, so the
+# (the API may list the old run first); a ready_for_review starts no run, so the head's last one counts. The Argos
+# reviews only a ci that ended `success`: a red, cancelled or timed-out ci, or one that does not finish in
+# 40 min, skips the model, publishes and edits no opinion, skips the second review and the merge, and leaves the
+# review job green; the `verdict` job publishes `argos/verdict` pending, saying the review waits for a green `ci`,
+# and no earlier opinion releases the head. The review job waits for the ci on an inherited opinion too, and the
+# `verdict` job reads the head's newest ci run itself, so a label event (the review job does not run) waits for a
+# green ci as well. Re-running the Argos after the ci was re-run green reads the new
+# result and reviews. The job reads the runs with the github.token, so the
 # caller gives `actions: read` (the Argos app has no Actions permission); a caller that does not grant it makes the
 # workflow fail to start. Without the ci workflow, or with no run of the head in 5 min, the step warns and the
-# Argos reviews as before; a ci that does not finish in 40 min reaches it as timed_out. A caller that passes
+# Argos reviews as before. A caller that passes
 # `checks` itself waits for nothing here; `ci-workflow: ''` turns the
 # wait off. Only a run of the caller's own repository counts, and the job names, which the head's ci.yml writes,
 # reach the Argos without control characters and cut at 100 characters. `actions: read` also reaches the
@@ -240,6 +246,7 @@ name: argos
 # not happen, the check stays pending, and the ruleset does not let it merge.
 # A draft and `argos:hold` are waits, and never a red check (#177). On a draft the `verdict` job does not run, except on
 # a label event. There, and with the hold, `argos/verdict` is a check run in progress, which the ruleset does not merge.
+# A head whose ci did not end green is a wait of the same kind: the review job says so in `waits-for-ci`.
 
 on:
   workflow_call:
@@ -330,6 +337,8 @@ jobs:
       blocking: ${{ steps.argos.outputs.blocking }}
       fixed: ${{ steps.argos.outputs.fixed }}
       decision: ${{ steps.argos.outputs.decision }}
+      # The head's ci did not end green, so the review did not run and argos/verdict waits.
+      waits-for-ci: ${{ steps.ci.outputs.review == 'false' }}
     # #112: only what the steps below use, and never `checks: write`: this token reaches the Argos and Erodos
     # container as GH_TOKEN, and with it the model could publish a green `argos/verdict`. The Erodos's push uses
     # the app's token, which does not depend on these.
@@ -484,9 +493,11 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # #62: see the top of this file. Every value comes by env; the API's answers are data, read with jq.
+      # `review` says whether the Argos may review: `true` only for a run that ended `success`. When the step
+      # finds no ci to read, or does not run, it writes no `review`, and the Argos reviews as before.
       - name: o ci do head, antes da review
         id: ci
-        if: inputs.checks == '' && inputs.ci-workflow != '' && steps.inherit.outputs.inherited != 'true'
+        if: inputs.checks == '' && inputs.ci-workflow != ''
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -513,11 +524,19 @@ jobs:
           # Any other failure of the API is passing: the next poll tries again, until the deadline.
           run=""
           while :; do
-            # Only a run of this repository: a fork's PR can run the ci on the same head SHA.
+            # Only a run of this repository: a fork's PR can run the ci on the same head SHA. A page that holds none of
+            # this repository's runs but not every run of the head may hide its own: `{"truncated":true}`, which waits.
             if found="$(gh api "$runs" 2> "$RUNNER_TEMP/ci.err" | jq -c --arg repo "$REPO" --argjson since "$since" \
-                '[.workflow_runs[] | select(.head_repository.full_name == $repo and (.created_at | fromdate) >= $since)]
-                | sort_by(.created_at) | last // empty | {id, status, conclusion}')"; then
+                '[.workflow_runs[] | select(.head_repository.full_name == $repo)] as $own
+                | if ($own | length) == 0 and (.total_count // 0) > (.workflow_runs | length) then {truncated: true}
+                  else $own | map(select((.created_at | fromdate) >= $since)) | sort_by(.created_at) | last // empty
+                  | {id, status, conclusion} end')"; then
               run="${found:-$run}"
+              if [ "$run" = '{"truncated":true}' ]; then
+                echo "::warning::the page of $CI_WORKFLOW runs read for $HEAD holds none of this repository's: the Argos waits for a green ci and does not review"
+                echo "review=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
               if [ -n "$run" ] && [ "$(jq -r .status <<<"$run")" = completed ]; then break; fi
             elif denied; then
               echo "::warning::the job cannot read the runs of $CI_WORKFLOW (the caller gives no actions: read, or the workflow does not exist): the Argos reviews without the ci"
@@ -528,8 +547,9 @@ jobs:
               exit 0
             fi
             if [ "$(date +%s)" -ge "$deadline" ]; then
-              echo "::warning::the ci of $HEAD did not finish in $WAIT_SECONDS seconds"
+              echo "::warning::the ci of $HEAD did not finish in $WAIT_SECONDS seconds: the Argos waits for a green ci and does not review"
               jq -cn --arg name "$CI_WORKFLOW" '[{name: $name, conclusion: "timed_out"}]' | sed 's/^/checks=/' >> "$GITHUB_OUTPUT"
+              echo "review=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             sleep "$POLL_SECONDS"
@@ -537,6 +557,12 @@ jobs:
           id="$(jq -r .id <<<"$run")"
           conclusion="$(jq -r .conclusion <<<"$run")"
           echo "the $CI_WORKFLOW run $id of $HEAD ended $conclusion"
+          if [ "$conclusion" = success ]; then
+            echo "review=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::the $CI_WORKFLOW run of $HEAD did not end in success: the Argos waits for a green ci and does not review"
+            echo "review=false" >> "$GITHUB_OUTPUT"
+          fi
           # The jobs, retried like the runs; without them, the run's own conclusion reaches the Argos.
           for _ in 1 2 3 4 5; do
             if gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" --paginate > "$RUNNER_TEMP/ci-jobs.json" 2> "$RUNNER_TEMP/ci.err"; then
@@ -664,8 +690,10 @@ jobs:
           chmod -R a-w "$pack"
           echo "dir=$pack" >> "$GITHUB_OUTPUT"
 
+      # Not on a head whose ci did not end green; an empty answer (no ci to read) reviews as before.
       - name: o Argos lê o PR
         id: argos
+        if: steps.ci.outputs.review != 'false'
         env:
           INHERITED: ${{ steps.inherit.outputs.inherited }}
           INHERITED_VERDICT: ${{ steps.inherit.outputs.verdict }}
@@ -1094,9 +1122,10 @@ jobs:
 
       # Um comentário só por PR, editado a cada push: o marcador <!-- ahrena-review --> do runtime o acha.
       # An inherited opinion leaves the comment as it is: its time is what an admin's lift is read against.
+      # Without the Argos step (the ci did not end green) there is no opinion, and the comment stays too.
       - name: o parecer, no PR
         id: publish
-        if: steps.inherit.outputs.inherited != 'true'
+        if: steps.argos.outcome == 'success' && steps.inherit.outputs.inherited != 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           REPO: ${{ github.repository }}
@@ -1180,7 +1209,15 @@ jobs:
           BLOCKING: ${{ steps.argos.outputs.blocking }}
           DECISION: ${{ steps.argos.outputs.decision }}
           MODE: ${{ inputs.mode }}
+          CI_REVIEW: ${{ steps.ci.outputs.review }}
         run: |
+          if [ "$CI_REVIEW" = false ]; then
+            {
+              echo "### Argos"
+              echo "A review espera um \`ci\` verde: o ci do head não terminou em success, e o Argos não leu o PR. Rode o ci de novo e, verde, rode o Argos."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           {
             echo "### Argos"
             echo "verdict \`$VERDICT\` · $BLOCKING blocking · modo \`$MODE\`"
@@ -1193,7 +1230,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: o check
-        if: inputs.mode == 'block' && steps.argos.outputs.blocking != '0'
+        # Without the Argos step there is no count, and the job stays green: argos/verdict waits.
+        if: inputs.mode == 'block' && steps.argos.outcome == 'success' && steps.argos.outputs.blocking != '0'
         env:
           BLOCKING: ${{ steps.argos.outputs.blocking }}
         run: |
@@ -1317,6 +1355,9 @@ jobs:
       pull-requests: write
       # Creates the check run argos/verdict.
       checks: write
+      # The head's ci run, which argos/verdict waits for when the review job did not read it. Callers already
+      # grant it for the review job.
+      actions: read
     steps:
       - name: Fails for a fork
         if: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
@@ -1364,6 +1405,11 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
           ARGOS_RESULT: ${{ contains(fromJSON('["failure", "cancelled"]'), inputs.pipeline-result) && inputs.pipeline-result || needs.review.result }}
           SECOND_RESULT: ${{ needs.second.result }}
+          # The review waited for a green ci and did not run: pending, whatever an older opinion says.
+          WAITS_FOR_CI: ${{ needs.review.outputs.waits-for-ci }}
+          # The script reads the head's ci itself: an inherited opinion and a label event wait for it too.
+          # Empty, as for the review job's `ci` step, when the caller passes `checks` or `ci-workflow: ''`.
+          CI_WORKFLOW: ${{ inputs.checks == '' && inputs.ci-workflow || '' }}
           VERDICT_REASON_FILE: ${{ runner.temp }}/argos-verdict-reason.txt
         run: python3 -I "$RUNNER_TEMP/argos-verdict-bin/argos_verdict.py"
       # The check the ruleset requires, named exactly argos/verdict (a reusable job would show up as
