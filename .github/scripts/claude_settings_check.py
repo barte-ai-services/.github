@@ -52,8 +52,8 @@ CODEX_CONFIG = Path(".codex") / "config.toml"
 INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")
 CLAUDE_MARKET_FIELDS = ("source", "repo", "ref")
 CODEX_MARKET_FIELDS = ("source_type", "source", "ref")
-# #184: the commit the `ahrena` marketplace and the installer were pinned to (#118). It passes only while the org moves to
-# main (#181), so no repository turns red before its own pull request; stage 2 (#185) deletes it.
+# `#184`: the commit the `ahrena` marketplace and the installer were pinned to (`#118`). It passes only while the org moves to
+# main (`#181`), so no repository turns red before its own pull request; stage 2 (`#185`) deletes it.
 PREVIOUS_AHRENA_REF = "b68b90f292a491f504ab79354c8d2924ff753ad4"
 SWITCHING = {"ahrena": PREVIOUS_AHRENA_REF}
 

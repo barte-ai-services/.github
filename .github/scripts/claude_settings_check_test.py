@@ -43,9 +43,9 @@ WORKFLOW = REPO / ".github" / "workflows" / "claude-settings-check.yml"
 SCRIPTS_TEST = REPO / ".github" / "workflows" / "scripts-test.yml"
 DOC = REPO / "docs" / "claude-settings.md"
 SHA = re.compile(r"[0-9a-f]{40}")
-# #184: the installer checkout is `repository: ahrenatechnology/ahrena-framework`, its `ref:`, the comment, and its `path:`.
+# `#184`: the installer checkout is `repository: ahrenatechnology/ahrena-framework`, its `ref:`, the comment, and its `path:`.
 INSTALLER_REF = re.compile(r"repository: ahrenatechnology/ahrena-framework\n\s+ref: (\S+)(?: +# (.+))?\n\s+path: (\S+)")
-# #184: the commit the `ahrena` marketplace and the installer were pinned to (#118); accepted only during the switch to main.
+# `#184`: the commit the `ahrena` marketplace and the installer were pinned to (`#118`); accepted only during the switch to main.
 PREVIOUS = "b68b90f292a491f504ab79354c8d2924ff753ad4"
 
 MINIMUM = {
@@ -180,28 +180,28 @@ class MainTest(unittest.TestCase):
         self.codex_text = CODEX_SOURCE.read_text(encoding="utf-8")
 
     def test_the_claude_source_points_ahrena_and_barte_at_main(self) -> None:
-        # #184/AC-3
+        # `#184/AC-3`
         source = json.loads(self.claude_text)
         self.assertEqual(source["extraKnownMarketplaces"]["ahrena"]["source"]["ref"], "main")
         self.assertEqual(source["extraKnownMarketplaces"]["barte"]["source"]["ref"], "main")
         self.assertNotIn(PREVIOUS, self.claude_text)
 
     def test_the_codex_source_points_ahrena_and_barte_at_main(self) -> None:
-        # #184/AC-3
+        # `#184/AC-3`
         codex = tomllib.loads(self.codex_text)
         self.assertEqual(codex["marketplaces"]["ahrena"]["ref"], "main")
         self.assertEqual(codex["marketplaces"]["barte"]["ref"], "main")
         self.assertNotIn(PREVIOUS, self.codex_text)
 
     def test_the_claude_source_stays_strict_json_without_a_comment(self) -> None:
-        # #118/AC-1: Claude Code reads strict JSON; the why lives in docs/claude-settings.md.
+        # `#118/AC-1`: Claude Code reads strict JSON; the why lives in docs/claude-settings.md.
         text = self.claude_text
         self.assertNotIn("//", text.replace("https://", ""))
         self.assertNotIn("/*", text)
         json.loads(text)
 
     def test_the_codex_source_says_the_ahrena_is_never_pinned(self) -> None:
-        # #184/AC-3
+        # `#184/AC-3`
         comments = " ".join(line for line in self.codex_text.splitlines() if line.lstrip().startswith("#"))
         self.assertIn("never pinned", comments)
         self.assertIn("#181", comments)
@@ -250,7 +250,7 @@ class CheckTest(unittest.TestCase):
         self.assertIn("barte-ai-services/barte-forge", errors[0])
 
     def test_main_is_accepted_for_ahrena_in_both_files(self) -> None:
-        # #184/AC-1: a repository that declares `ahrena` on main, in the Claude JSON and the Codex TOML, passes.
+        # `#184/AC-1`: a repository that declares `ahrena` on main, in the Claude JSON and the Codex TOML, passes.
         code, errors = run("complete-with-extras")
         self.assertEqual((code, errors), (0, []))
         settings = json.loads((CASES / "complete-with-extras" / ".claude" / "settings.json").read_text(encoding="utf-8"))
@@ -259,7 +259,7 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(config["marketplaces"]["ahrena"]["ref"], "main")
 
     def test_the_previous_pin_is_accepted_during_the_switch_with_a_warning(self) -> None:
-        # #184/AC-2: a repository still on b68b90f2 in both files passes, and is told it is on the previous pin.
+        # `#184/AC-2`: a repository still on b68b90f2 in both files passes, and is told it is on the previous pin.
         code, text = call("--root", str(CASES / "previous-pin"), "--source-dir", str(REPO / "agents"))
         self.assertEqual(code, 0, text)
         self.assertEqual([line for line in text.splitlines() if line.startswith("::error")], [])
@@ -270,7 +270,7 @@ class CheckTest(unittest.TestCase):
             self.assertIn("--apply", line)
 
     def test_the_previous_pin_is_accepted_only_for_ahrena(self) -> None:
-        # #184/AC-2: the switch is the Ahrena's; `barte` on that commit is still another ref.
+        # `#184/AC-2`: the switch is the Ahrena's; `barte` on that commit is still another ref.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             shutil.copytree(CASES / "complete-with-extras", root)
@@ -303,7 +303,7 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(config["marketplaces"]["ahrena"]["ref"], pin())
 
     def test_a_tag_or_another_commit_is_refused_for_ahrena_and_names_the_ref(self) -> None:
-        # #184/AC-1: only main (and, during the switch, the previous pin) passes; a tag or another SHA fails in each file.
+        # `#184/AC-1`: only main (and, during the switch, the previous pin) passes; a tag or another SHA fails in each file.
         for other in ("v1", "0123456789abcdef0123456789abcdef01234567"):
             with self.subTest(ref=other), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp) / "repo"
@@ -319,7 +319,7 @@ class CheckTest(unittest.TestCase):
                     self.assertIn(repr(pin()), line)
 
     def test_the_check_accepts_whatever_ref_the_source_declares(self) -> None:
-        # #118/AC-2: the source decides the ref; the script knows only the previous pin, for the switch.
+        # `#118/AC-2`: the source decides the ref; the script knows only the previous pin, for the switch.
         other = "0123456789abcdef0123456789abcdef01234567"
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -508,7 +508,7 @@ class DualDirectiveTest(unittest.TestCase):
         self.root.mkdir()
 
     def test_the_directive_of_main_passes_without_asking_the_previous_installer(self) -> None:
-        # #184/AC-1
+        # `#184/AC-1`
         current = fake_installer(self.base, "main", 0, "claude: directive present and current in CLAUDE.md")
         previous = fake_installer(self.base, "previous", 1, "never asked")
         code, text = directive(self.root, current, previous)
@@ -519,7 +519,7 @@ class DualDirectiveTest(unittest.TestCase):
         self.assertNotIn("::warning", text)
 
     def test_the_directive_of_the_previous_pin_passes_during_the_switch_with_a_warning(self) -> None:
-        # #184/AC-2: the directive the b68b90f2 installer wrote is STALE for main's installer, and still passes.
+        # `#184/AC-2`: the directive the b68b90f2 installer wrote is STALE for main's installer, and still passes.
         current = fake_installer(self.base, "main", 1, "claude: directive STALE in CLAUDE.md; run install.py to refresh it")
         previous = fake_installer(self.base, "previous", 0, "claude: directive present and current in CLAUDE.md")
         code, text = directive(self.root, current, previous)
@@ -530,7 +530,7 @@ class DualDirectiveTest(unittest.TestCase):
         self.assertIn("main", warnings[0])
 
     def test_a_directive_no_installer_accepts_is_refused_with_the_report_of_main(self) -> None:
-        # #184/AC-1, #184/AC-2
+        # `#184/AC-1`, `#184/AC-2`
         current = fake_installer(self.base, "main", 1, "claude: directive ABSENT from CLAUDE.md")
         previous = fake_installer(self.base, "previous", 1, "claude: directive ABSENT from CLAUDE.md")
         code, text = directive(self.root, current, previous)
@@ -539,7 +539,7 @@ class DualDirectiveTest(unittest.TestCase):
         self.assertEqual(len([line for line in text.splitlines() if line.startswith("::error")]), 1, text)
 
     def test_a_malformed_settings_error_of_main_is_not_hidden_by_the_previous_installer(self) -> None:
-        # #184/AC-2: exit 2 is an error of the repository, not a stale directive; the fallback does not apply.
+        # `#184/AC-2`: exit 2 is an error of the repository, not a stale directive; the fallback does not apply.
         current = fake_installer(self.base, "main", 2, "settings.json is malformed")
         previous = fake_installer(self.base, "previous", 0, "fine")
         code, text = directive(self.root, current, previous)
@@ -547,7 +547,7 @@ class DualDirectiveTest(unittest.TestCase):
         self.assertFalse((previous.parent / "called").exists())
 
     def test_a_missing_installer_is_an_error(self) -> None:
-        # #184/AC-1
+        # `#184/AC-1`
         code, text = directive(self.root, self.base / "absent" / "install.py")
         self.assertEqual(code, 2, text)
         self.assertIn("::error", text)
@@ -631,7 +631,7 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(config["marketplaces"]["ahrena"]["ref"], pin())
 
     def test_apply_moves_the_previous_pin_to_main(self) -> None:
-        # #184/AC-2, #118: the previous pin on the same repository is brought to the source's main, in both files.
+        # `#184/AC-2`, `#118`: the previous pin on the same repository is brought to the source's main, in both files.
         floating = {"extraKnownMarketplaces": {"ahrena": {"source": {"source": "github", "repo": "ahrenatechnology/ahrena-framework", "ref": PREVIOUS}}}}
         self.settings.parent.mkdir()
         self.settings.write_text(json.dumps(floating), encoding="utf-8")
@@ -699,7 +699,7 @@ class RefRewriteTest(unittest.TestCase):
         return code, [line for line in text.splitlines() if line.startswith("::error")]
 
     def test_the_check_refuses_each_stale_ref_and_writes_nothing(self) -> None:
-        # #118: without --apply a differing ref is a failure, one line per marketplace and file; #184/AC-2: the previous pin
+        # `#118`: without --apply a differing ref is a failure, one line per marketplace and file; `#184/AC-2`: the previous pin
         # in the Codex file is a warning, not a failure.
         code, errors = self.check()
         self.assertEqual(code, 1, errors)
@@ -818,7 +818,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("default: main", self.text)
 
     def test_it_checks_the_directive_with_the_installer_of_main_then_of_the_previous_pin(self) -> None:
-        # #184/AC-1, #184/AC-2: the script runs `install.py --check` of main first, and of b68b90f2 only as the fallback.
+        # `#184/AC-1`, `#184/AC-2`: the script runs `install.py --check` of main first, and of b68b90f2 only as the fallback.
         self.assertIn("repository: ahrenatechnology/ahrena-framework", self.text)
         self.assertIn("engineering/development/skills/installing-the-agency", self.text)
         self.assertRegex(
@@ -837,7 +837,7 @@ class WorkflowTest(unittest.TestCase):
                 self.assertRegex(match.group(1), r"@[0-9a-f]{40}$", line)
 
     def test_the_installer_is_fetched_from_main_and_the_previous_one_from_the_old_pin(self) -> None:
-        # #184/AC-1, #184/AC-2, #184/AC-3: in the check workflow and in the scripts-test job, main and the previous pin.
+        # `#184/AC-1`, `#184/AC-2`, `#184/AC-3`: in the check workflow and in the scripts-test job, main and the previous pin.
         for name, text in (("claude-settings-check.yml", self.text), ("scripts-test.yml", SCRIPTS_TEST.read_text(encoding="utf-8"))):
             found = {path: (ref, comment) for ref, comment, path in INSTALLER_REF.findall(text)}
             self.assertEqual(set(found), {".ahrena-framework", ".ahrena-framework-previous"}, name)
@@ -846,7 +846,7 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("#181", found[".ahrena-framework-previous"][1], name)
 
     def test_the_header_says_the_ahrena_follows_main(self) -> None:
-        # #184/AC-3
+        # `#184/AC-3`
         self.assertIn("never pinned", self.text)
         self.assertNotIn("Move the pin", self.text)
 
@@ -871,7 +871,7 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn("claude-settings-check.yml", ci)
 
     def test_this_repository_has_a_directive_the_dual_check_accepts(self) -> None:
-        # #86/AC-4, #184/AC-2: main's installer, or during the switch the previous pin's; this repository's own files move with #185.
+        # `#86/AC-4`, `#184/AC-2`: main's installer, or during the switch the previous pin's; this repository's own files move with `#185`.
         installer("--check", str(REPO)) if not PREVIOUS_INSTALLER else None
         if not PREVIOUS_INSTALLER:
             if os.environ.get("CI"):
@@ -882,7 +882,7 @@ class RepositoryTest(unittest.TestCase):
         self.assertEqual(code, 0, text)
 
     def test_this_repository_declares_ahrena_on_a_ref_the_check_accepts_in_both_files(self) -> None:
-        # #184/AC-2: main, or the previous pin until this repository's own files move (#185).
+        # `#184/AC-2`: main, or the previous pin until this repository's own files move (`#185`).
         settings = json.loads((REPO / ".claude" / "settings.json").read_text(encoding="utf-8"))
         config = tomllib.loads((REPO / ".codex" / "config.toml").read_text(encoding="utf-8"))
         self.assertIn(settings["extraKnownMarketplaces"]["ahrena"]["source"]["ref"], {pin(), PREVIOUS})
@@ -896,7 +896,7 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn("install.py", doc)
 
     def test_the_doc_says_the_ahrena_is_never_pinned_and_why(self) -> None:
-        # #184/AC-4 (checked by review; this keeps the statement from being dropped)
+        # `#184/AC-4` (checked by review; this keeps the statement from being dropped)
         doc = DOC.read_text(encoding="utf-8")
         self.assertIn("O Ahrena nunca é fixado", doc)
         self.assertIn("é nosso", doc)
@@ -908,13 +908,13 @@ class RepositoryTest(unittest.TestCase):
         self.assertNotIn("Como subir o pin", doc)
 
     def test_the_doc_names_the_files_and_the_tests(self) -> None:
-        # #118/AC-4, #184/AC-4
+        # `#118/AC-4`, `#184/AC-4`
         doc = DOC.read_text(encoding="utf-8")
         for name in ("claude_settings_check_test.py", "scripts-test.yml", "claude-settings-check.yml", "barte-ai-services/barte-forge", "git-subdir", "marketplace.json"):
             self.assertIn(name, doc)
 
     def test_the_doc_says_apply_brings_the_ref_forward_in_one_run_per_repository(self) -> None:
-        # #118, #184/AC-2: one --apply moves the previous pin to main, in both files.
+        # `#118`, `#184/AC-2`: one --apply moves the previous pin to main, in both files.
         doc = DOC.read_text(encoding="utf-8")
         self.assertIn("um único `--apply` por repositório", doc)
         self.assertRegex(doc, r"(?s)`--apply`.{0,300}troca a ref.{0,300}mesmo repositório")
@@ -922,7 +922,7 @@ class RepositoryTest(unittest.TestCase):
             self.assertNotIn(stale, doc)
 
     def test_no_comment_says_the_ahrena_is_pinned(self) -> None:
-        # #184/AC-3: the comments of the Codex source and of scripts-test say main.
+        # `#184/AC-3`: the comments of the Codex source and of scripts-test say main.
         codex = CODEX_SOURCE.read_text(encoding="utf-8")
         self.assertNotIn("is pinned to a commit", codex)
         self.assertNotIn("pinned commit", SCRIPTS_TEST.read_text(encoding="utf-8"))
