@@ -383,9 +383,9 @@ def run_body(step: str) -> str:
 
 class WorkflowContract(unittest.TestCase):
     def test_image_is_ahrena_agents_v1_7_0_by_digest(self) -> None:
-        """#163/AC-1: v1.7.0 by digest, with the multi-arch comment, and the old digests are gone."""
+        """#163/AC-1: v1.7.0 by digest, and the old digests are gone. The review job runs `latest` since #227, which
+        test_argos_latest_image.py checks; the second job keeps the v1.7.0 digest until it moves too."""
         self.assertIn(f"ARGOS_IMAGE: ghcr.io/ahrenatechnology/ahrena-agents@{DIGEST_V170}", WORKFLOW)
-        self.assertIn("ahrenatechnology/ahrena-agents v1.7.0 (multi-arch), pelo digest", WORKFLOW)
         self.assertNotIn(DIGEST_V160, WORKFLOW)
         self.assertNotIn("v1.6.0", WORKFLOW)
         self.assertNotIn(DIGEST_V150, WORKFLOW)

@@ -373,8 +373,10 @@ jobs:
       group: argos-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: ${{ github.event.sender.login != 'argos-by-ahrena[bot]' }}
     env:
-      # ahrenatechnology/ahrena-agents v1.7.0 (multi-arch), pelo digest: uma tag no registry pode ser movida.
-      ARGOS_IMAGE: ghcr.io/ahrenatechnology/ahrena-agents@sha256:6b6a1ae9a6fa50a1f845314df324acba9ff4af5bce839314ecf560c6690bdfaf
+      # ahrenatechnology/ahrena-agents `latest`, not a digest: the review runs the framework ahrena-agents ships now,
+      # and the project does not pin Ahrena by SHA. The tag moves, so the step before the Argos pulls it once and
+      # writes the digest it resolved to the log and the summary: each run says which image reviewed it.
+      ARGOS_IMAGE: ghcr.io/ahrenatechnology/ahrena-agents:latest
       PR: ${{ github.event.pull_request.number }}
       BASE: ${{ github.event.pull_request.base.sha }}
       HEAD: ${{ github.event.pull_request.head.sha }}
@@ -726,6 +728,26 @@ jobs:
           done < <(jq -r '.sources[] | [.name, .repo, .path, .ref] | @tsv' "$RUNNER_TEMP/argos-skill-packs-sources.json")
           chmod -R a-w "$pack"
           echo "dir=$pack" >> "$GITHUB_OUTPUT"
+
+      # The first use of the image in this job is the Argos step below, whose `docker run` uses the image this pull
+      # left on the runner, so the digest logged here is the one that reviews. Only when that step runs the image: not
+      # on an inherited opinion, nor on a head whose ci did not end green. A pull that fails, or an answer that is not
+      # a digest of this image, writes no digest and leaves the Argos step's own `docker run` to fail as before.
+      - name: a imagem do Argos, puxada, com o digest no log e no resumo
+        id: image
+        if: steps.ci.outputs.review != 'false' && steps.inherit.outputs.inherited != 'true'
+        run: |
+          if ! docker pull --quiet "$ARGOS_IMAGE" > /dev/null; then
+            echo "::warning::argos image: the pull of $ARGOS_IMAGE failed, no digest to log"
+            exit 0
+          fi
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$ARGOS_IMAGE") || digest=''
+          if [[ ! "$digest" =~ ^ghcr\.io/ahrenatechnology/ahrena-agents@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::warning::argos image: $ARGOS_IMAGE did not resolve to a digest of the image"
+            exit 0
+          fi
+          echo "argos image: $ARGOS_IMAGE is $digest"
+          printf '### Imagem do Argos\n\n`%s` resolvida para `%s`\n' "$ARGOS_IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
       # Not on a head whose ci did not end green; an empty answer (no ci to read) reviews as before.
       - name: o Argos lê o PR
