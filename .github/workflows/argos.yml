@@ -967,9 +967,9 @@ jobs:
 
           # Antes de um achado virar parecer
 
-          - Um achado sobre o comportamento de uma nuvem ou de uma biblioteca (um limite, um default, uma permissão, uma API que mudou) só vira achado depois de você o conferir contra a documentação oficial que consegue ler (o código ou a doc da biblioteca no repositório, ou a página oficial citada no próprio PR), e no achado cite a fonte. Sem fonte que você consiga ler, ele não é bloqueante: registre-o com `severity` `warning` e `kind` `não verificado`.
-          - Uma ferramenta da revisão que não pôde rodar (um hook, um script, um linter) não é achado sobre o código: registre-a com `severity` `warning` e `kind` `não verificado`. Ela sai no parecer como não verificada e não abre issue.
-          - Em cada achado, preencha `rule` com o identificador da regra ou da condição que ele aponta (o id da condição, como `PIPE-5` ou `TS-4`), e nunca com o título: o follow-up de um warning é achado pelo arquivo e por esse identificador, e o mesmo achado com outro título não abre outra issue.
+          - Um achado sobre o comportamento de uma nuvem ou de uma biblioteca (um limite, um default, uma permissão, uma API que mudou) só vira achado depois de você o conferir contra a documentação oficial que consegue ler (o código ou a doc da biblioteca no repositório, ou a página oficial citada no próprio PR), e no achado cite a fonte. Sem fonte que você consiga ler, ele não é bloqueante: registre-o com `severity` `warning`, `kind` `não verificado` e `rule` `não verificado`.
+          - Uma ferramenta da revisão que não pôde rodar (um hook, um script, um linter) não é achado sobre o código: registre-a com `severity` `warning`, `kind` `não verificado` e `rule` `não verificado`. Ela sai no parecer como não verificada e não abre issue.
+          - Em cada achado, preencha `rule` com o identificador da regra ou da condição que ele aponta (o id da condição, como `PIPE-5` ou `TS-4`), e nunca com o título (no achado não verificado, `rule` é `não verificado`): o follow-up de um warning é achado pelo arquivo e por esse identificador, e o mesmo achado com outro título não abre outra issue.
           MANAGEDMD
           chmod a+r "$managed_md"
           # claude-md-end
@@ -1087,8 +1087,9 @@ jobs:
           # Model text goes into the opinion and, later, an issue: one line, no HTML comment marker, and no @mention
           # that notifies anyone.
           plain() { tr '\r\n' '  ' | sed -e ':a' -e 's/<!--//g;s/-->//g;ta' -e 's/@\(\xe2\x80\x8b\)*/@\xe2\x80\x8b/g' -e 's/ *$//'; }
-          # Not verified: only by the kind the instructions ask for. A title is the model's wording, and a finding
-          # about code that does not run reads like a tool that could not run.
+          # Not verified: only by the kind or the rule the instructions ask for, never by the title. The rule is read
+          # too because the runtime keeps a finding's rule and drops a kind other than its own two. A title is the
+          # model's wording, and a finding about code that does not run reads like a tool that could not run.
           unverified='^(n[aã]o[ -]verificad[oa]|unverified|not verified)$'
           : > "$RUNNER_TEMP/kept.jsonl"
           : > "$RUNNER_TEMP/kept.md"
@@ -1102,7 +1103,8 @@ jobs:
             rule="$(jq -r '.rule // ""' <<<"$w" | plain)"
             ident="$(jq -r '.rule // .condition // ""' <<<"$w" | plain)"
             where="${file:+\`$file${line:+:$line}\`}"
-            if jq -e --arg k "$kind" --arg u "$unverified" -n '$k | test($u; "i")' >/dev/null; then
+            if jq -e --arg k "$kind" --arg r "$rule" --arg u "$unverified" \
+              -n '($k | test($u; "i")) or ($r | test("^não verificado$"; "i"))' >/dev/null; then
               echo "- $title ${where}" >> "$RUNNER_TEMP/unverified.md"
               continue
             fi

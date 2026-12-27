@@ -517,6 +517,27 @@ class AToolThatCouldNotRunIsNotVerified(Steps):
         self.open_kept()
         self.assertEqual(self.creates(), [])
 
+    def test_a_rule_not_verified_with_no_kind_is_not_verified(self) -> None:
+        """#223/AC-4: the runtime keeps `rule` and drops a `kind` of `não verificado`."""
+        for rule in ("não verificado", "Não Verificado"):
+            with self.subTest(rule=rule):
+                tool = {"severity": "warning", "title": "o tflint não rodou", "file": "main.tf", "rule": rule}
+                opinion = self.keep(WARNING, tool)
+                self.assertIn("o tflint não rodou", opinion[opinion.index("### Não verificado") :])
+                self.assertEqual([k["title"] for k in self.kept(opinion)], ["nome pouco claro"])
+
+    def test_a_rule_not_verified_opens_no_issue_after_the_merge(self) -> None:
+        """#223/AC-4"""
+        self.opinion({"severity": "warning", "title": "o tflint não rodou", "file": "main.tf", "rule": "não verificado"})
+        done = self.open_kept()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.creates(), [])
+
+    def test_a_rule_that_only_contains_the_words_is_a_follow_up(self) -> None:
+        """#223/AC-4: the rule is read exactly."""
+        opinion = self.keep({"severity": "warning", "title": "t", "file": "f", "rule": "não verificado-2"})
+        self.assertEqual(len(self.kept(opinion)), 1)
+
     def test_only_the_kind_decides_and_never_the_title(self) -> None:
         """#223/AC-4: findings about code that does not run read like a tool that could not run."""
         for title in (
@@ -559,8 +580,8 @@ class TheInstructionsAskForTheOfficialDocumentation(unittest.TestCase):
     def test_a_claim_with_no_source_is_a_warning_the_keep_step_reads(self) -> None:
         """#223/AC-4 and AC-5: the keep step reads only `severity` `warning`."""
         text = self.managed()
-        self.assertIn("registre-o com `severity` `warning` e `kind` `não verificado`", text)
-        self.assertIn("registre-a com `severity` `warning` e `kind` `não verificado`", text)
+        self.assertIn("registre-o com `severity` `warning`, `kind` `não verificado` e `rule` `não verificado`", text)
+        self.assertIn("registre-a com `severity` `warning`, `kind` `não verificado` e `rule` `não verificado`", text)
         self.assertNotIn("não é bloqueante nem warning", text)
 
 
