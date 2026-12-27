@@ -145,6 +145,16 @@ def job(text: str, name: str) -> str:
     return found.group(1)
 
 
+def indented_body(lines: list[str], start: int, indent: int) -> list[str]:
+    """The lines of a YAML block from `start` to the first one indented less than `indent`, with the indent removed."""
+    body: list[str] = []
+    for line in lines[start:]:
+        if line.strip() and len(line) - len(line.lstrip()) < indent:
+            break
+        body.append(line[indent:])
+    return body
+
+
 def check_script() -> tuple[str, dict[str, str]]:
     """The run script of the handbook check and the literal values of its env, as the workflow holds them."""
     lines = (WORKFLOWS / "handbook-check.yml").read_text(encoding="utf-8").splitlines()
@@ -156,10 +166,7 @@ def check_script() -> tuple[str, dict[str, str]]:
         line = lines[i]
         if line.strip() == "run: |":
             indent = len(line) - len(line.lstrip()) + 2
-            for body in lines[i + 1:]:
-                if body.strip() and len(body) - len(body.lstrip()) < indent:
-                    break
-                script.append(body[indent:])
+            script = indented_body(lines, i + 1, indent)
             break
         pair = re.match(r"^\s+([A-Z_]+): (.*)$", line)
         if pair:
@@ -169,7 +176,7 @@ def check_script() -> tuple[str, dict[str, str]]:
 
 
 class SourceOfTheBlock(unittest.TestCase):
-    """#187/AC-a, #187/AC-b: this repository checks its block against its own commit; every other one against main."""
+    """#187/AC-4, #187/AC-5: this repository checks its block against its own commit; every other one against main."""
 
     def run_check(self, source_path: str, agents: str, local: str | None) -> tuple[subprocess.CompletedProcess[str], Path]:
         script, env = check_script()
@@ -198,8 +205,8 @@ class SourceOfTheBlock(unittest.TestCase):
                               timeout=30, check=False)
         return done, work / "curl.log"
 
-    def test_ACa_the_default_source_is_mains_raw_url(self) -> None:
-        """#187/AC-a: with no source_path the block is downloaded from main, as before."""
+    def test_AC4_the_default_source_is_mains_raw_url(self) -> None:
+        """#187/AC-4: with no source_path the block is downloaded from main, as before."""
         text = (WORKFLOWS / "handbook-check.yml").read_text(encoding="utf-8")
         self.assertRegex(text, r"\n      file:\n(?:        .*\n)*?        default: AGENTS\.md\n")
         self.assertRegex(text, r"\n      source_path:\n(?:        .*\n)*?        default: \"\"\n")
@@ -210,8 +217,8 @@ class SourceOfTheBlock(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn(MAIN_SOURCE, log.read_text(encoding="utf-8"))
 
-    def test_ACa_a_source_path_reads_the_block_of_the_same_commit(self) -> None:
-        """#187/AC-a: with source_path the block is read from the checkout and nothing is downloaded."""
+    def test_AC4_a_source_path_reads_the_block_of_the_same_commit(self) -> None:
+        """#187/AC-4: with source_path the block is read from the checkout and nothing is downloaded."""
         local = "<!-- barte:handbook:start -->\nthe block of this commit\n<!-- barte:handbook:end -->\n"
         done, log = self.run_check("agents/handbook-block.md", "# AGENTS\n\n" + local, local)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -220,26 +227,26 @@ class SourceOfTheBlock(unittest.TestCase):
         self.assertNotEqual(stale.returncode, 0)
         self.assertIn("is stale", stale.stdout)
 
-    def test_ACa_a_source_path_that_does_not_exist_fails(self) -> None:
-        """#187/AC-a"""
+    def test_AC4_a_source_path_that_does_not_exist_fails(self) -> None:
+        """#187/AC-4"""
         done, log = self.run_check("agents/handbook-block.md", SOURCE.read_text(encoding="utf-8"), None)
         self.assertNotEqual(done.returncode, 0)
         self.assertFalse(log.exists())
 
-    def test_ACa_the_checkout_carries_the_source_path(self) -> None:
-        """#187/AC-a: the sparse checkout brings the source file beside the instruction file."""
+    def test_AC4_the_checkout_carries_the_source_path(self) -> None:
+        """#187/AC-4: the sparse checkout brings the source file beside the instruction file."""
         text = (WORKFLOWS / "handbook-check.yml").read_text(encoding="utf-8")
         self.assertRegex(text, r"sparse-checkout: \|\n\s+\$\{\{ inputs\.file \}\}\n\s+\$\{\{ inputs\.source_path \}\}\n")
 
-    def test_ACb_this_repositorys_ci_uses_the_local_block(self) -> None:
-        """#187/AC-b"""
+    def test_AC5_this_repositorys_ci_uses_the_local_block(self) -> None:
+        """#187/AC-5"""
         handbook = job((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"), "handbook")
         self.assertIn("    uses: ./.github/workflows/handbook-check.yml\n", handbook)
         self.assertIn("      source_path: agents/handbook-block.md\n", handbook)
         self.assertIn("      contents: read\n", handbook)
 
-    def test_ACa_the_template_for_other_repositories_keeps_main(self) -> None:
-        """#187/AC-a: the callers' template still calls the reusable on main, with no source_path."""
+    def test_AC4_the_template_for_other_repositories_keeps_main(self) -> None:
+        """#187/AC-4: the callers' template still calls the reusable on main, with no source_path."""
         handbook = job((REPO / "workflow-templates" / "ci.yml").read_text(encoding="utf-8"), "handbook")
         self.assertIn("uses: barte-ai-services/.github/.github/workflows/handbook-check.yml@main", handbook)
         self.assertNotIn("source_path", handbook)
