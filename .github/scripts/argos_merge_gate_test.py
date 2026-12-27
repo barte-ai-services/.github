@@ -924,9 +924,11 @@ class ReusableHold(unittest.TestCase):
                 code = "\n".join(line for line in text.splitlines() if not line.strip().startswith("#"))
                 for call in ("argos:hold", "gh pr edit", "gh label", "--remove-label", "DELETE"):
                     self.assertNotIn(call, code)
-                # The herald's label for a head that no second review could read (#173); argos.yml adds none.
+                # The herald's label for a head that no second review could read; argos.yml adds none to
+                # the PR. Its follow-ups job makes the follow-ups' own label in the repository, after the merge.
                 labels = 1 if name == "auto-merge.yml" else 0
-                self.assertEqual(code.count("/labels"), labels)
+                on_the_pr = code.split("\n  follow-ups:\n", 1)[0]
+                self.assertEqual(on_the_pr.count("/labels"), labels)
                 self.assertEqual(code.count("/labels\" -f 'labels[]=argos:second-review'"), labels)
 
     def test_the_reusable_no_longer_merges_with_a_label(self) -> None:

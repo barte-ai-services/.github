@@ -1,6 +1,6 @@
-"""The Argos reusable releases the merge on an approve with 0 blockers, and opens the follow-ups.
+"""The Argos reusable releases the merge on an approve with 0 blockers; the follow-ups are test_argos_follow_ups.py's.
 
-Runs the follow-ups step and the step that turns auto-merge off of .github/workflows/argos.yml, read as text with the
+Runs the step that turns auto-merge off of .github/workflows/argos.yml, read as text with the
 standard library only, against a fake `gh` defined as a shell function, which logs each call with
 the token it ran under. Needs bash and jq on the PATH, as the runner has them.
 
@@ -9,8 +9,6 @@ the token it ran under. Needs bash and jq on the PATH, as the runner has them.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import subprocess
 import tempfile
@@ -69,10 +67,6 @@ gh() {
 """
 
 
-def key(file: str, title: str) -> str:
-    return hashlib.sha256(f"{file}\n{title}".encode()).hexdigest()[:12]
-
-
 class Run:
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -100,96 +94,6 @@ class Run:
 
     def calls(self) -> list[str]:
         return self.log.read_text().splitlines()
-
-
-WARNING = {"severity": "warning", "title": "nome pouco claro", "file": "src/x.ts", "line": 12, "kind": "como"}
-OTHER = {"severity": "warning", "title": "escopo", "file": "a.py", "kind": "oque", "rule": "r"}
-
-
-class FollowUps(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
-        findings = [WARNING, {"severity": "blocking", "title": "não conta"}, OTHER]
-        (self.root / "review.json").write_text(json.dumps({"findings": findings}))
-        self.run_step = Run(self.root)
-        self.script = step("- name: os follow-ups, quando o Argos aprova com warnings")
-
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
-
-    def listed(self) -> str:
-        return (self.root / "followups.md").read_text()
-
-    def test_each_warning_becomes_an_issue_that_names_the_pr(self) -> None:
-        """#45/AC-2"""
-        done = self.run_step(self.script, APP_TOKEN="app", JOB_TOKEN="job")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        creates = [c for c in self.run_step.calls() if c.startswith("gh api repos/o/r/issues -f")]
-        self.assertEqual(len(creates), 2)
-        self.assertIn("title=Follow-up de #5: nome pouco claro", creates[0])
-        body = (self.root / f"followup-{key('src/x.ts', 'nome pouco claro')}.md").read_text()
-        self.assertIn("Follow-up de #5 (https://github.com/o/r/pull/5)", body)
-        self.assertIn(f"<!-- argos-follow-up pr=5 key={key('src/x.ts', 'nome pouco claro')} -->", body)
-        self.assertIn("- #42 · nome pouco claro `src/x.ts:12`", self.listed())
-
-    def test_the_job_token_opens_it_while_the_app_cannot(self) -> None:
-        """#45/AC-2: the app first, then the github.token; labels and type with the one that opened it."""
-        self.run_step(self.script, APP_TOKEN="app", JOB_TOKEN="job", DENY_CREATE="app")
-        calls = self.run_step.calls()
-        self.assertTrue(any("issues -f" in c and "[token=job]" in c for c in calls))
-        self.assertTrue(any(c.startswith("gh issue edit 42") and "[token=job]" in c for c in calls))
-        self.assertTrue(any("-f type=Task" in c and "[token=job]" in c for c in calls))
-
-    def test_a_warning_that_has_an_issue_is_not_opened_again(self) -> None:
-        """#45/AC-3"""
-        self.run_step(self.script, APP_TOKEN="app", JOB_TOKEN="job", KNOWN=key("a.py", "escopo"))
-        creates = [c for c in self.run_step.calls() if c.startswith("gh api repos/o/r/issues -f")]
-        self.assertEqual(len(creates), 1)
-        self.assertIn("- #7 · escopo `a.py`", self.listed())
-
-    def test_a_lookup_that_sees_nothing_does_not_hide_the_other_tokens(self) -> None:
-        """#45/AC-3: the app may list pull requests only; the job's token still finds the issue."""
-        self.run_step(
-            self.script, APP_TOKEN="app", JOB_TOKEN="job", BLIND="app", KNOWN=key("a.py", "escopo")
-        )
-        creates = [c for c in self.run_step.calls() if c.startswith("gh api repos/o/r/issues -f")]
-        self.assertEqual(len([c for c in creates if "escopo" in c]), 0)
-
-    def test_an_error_body_is_never_read_as_an_issue_number(self) -> None:
-        """#45/AC-2 #45/AC-4"""
-        self.run_step(self.script, APP_TOKEN="app", JOB_TOKEN="job", DENY_CREATE="app")
-        self.assertIn("- #42 · nome pouco claro", self.listed())
-        self.assertNotIn("message", self.listed())
-
-    def test_model_text_does_not_mention_anyone_or_break_the_line(self) -> None:
-        """#45/AC-2"""
-        loud = {"severity": "warning", "title": "avise @org/team\nlinha dois", "file": "x"}
-        (self.root / "review.json").write_text(json.dumps({"findings": [loud]}))
-        self.run_step(self.script, APP_TOKEN="app", JOB_TOKEN="job")
-        line = [entry for entry in self.listed().splitlines() if "avise" in entry][0]
-        self.assertIn("@\u200borg/team linha dois", line)
-
-    def test_without_permission_the_warning_is_listed_and_the_step_passes(self) -> None:
-        """#45/AC-4"""
-        done = self.run_step(self.script, APP_TOKEN="app", JOB_TOKEN="job", DENY_CREATE="app job")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("- não aberto (sem permissão para abrir issue) · nome pouco claro", self.listed())
-
-    def test_the_step_never_holds_the_merge(self) -> None:
-        """#45/AC-4: the step may fail and the merge steps still run."""
-        at = TEXT[TEXT.index("- name: os follow-ups, quando o Argos aprova com warnings") :]
-        self.assertIn("continue-on-error: true", at[: at.index("run: |")])
-
-    def test_only_an_approve_with_no_blocker_and_no_fix_opens_follow_ups(self) -> None:
-        """#45/AC-2 #45/AC-7"""
-        cond = condition("- name: os follow-ups, quando o Argos aprova com warnings")
-        for part in (
-            "steps.argos.outputs.verdict == 'approve'",
-            "steps.argos.outputs.blocking == '0'",
-            "steps.argos.outputs.fixed != 'true'",
-        ):
-            self.assertIn(part, cond)
 
 
 class Hold(unittest.TestCase):
