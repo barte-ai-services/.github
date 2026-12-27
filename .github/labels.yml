@@ -99,3 +99,6 @@
 - name: "argos:second-review"
   color: "FBCA04"
   description: "O Decisor viu um risco, e a versão do Argos deste repositório ainda não faz a segunda revisão"
+- name: "argos:follow-up"
+  color: "C5DEF5"
+  description: "Um warning de um PR aprovado pelo Argos, aberto como issue depois do merge na main"
