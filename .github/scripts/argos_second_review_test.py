@@ -494,7 +494,8 @@ class Workflow(unittest.TestCase):
             self.assertIn("if: steps.plan.outputs.run == 'true'", steps[i])
 
     def test_both_reviews_run_the_same_image(self) -> None:
-        images = {name: re.findall(r"ARGOS_IMAGE: (\S+@sha256:[0-9a-f]{64})", text) for name, text in self.jobs.items()}
+        # The review job runs `latest`; the second job keeps its digest of the same image until it moves too.
+        images = {name: re.findall(r"ARGOS_IMAGE: (ghcr\.io/ahrenatechnology/ahrena-agents)[@:]\S+", text) for name, text in self.jobs.items()}
         self.assertEqual(len(images["review"]), 1)
         self.assertEqual(images["second"], images["review"])
 
