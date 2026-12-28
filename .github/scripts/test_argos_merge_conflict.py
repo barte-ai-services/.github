@@ -65,7 +65,7 @@ class TheStepAsksWhetherThePullRequestMerges(unittest.TestCase):
         """#220/AC-1: a red ci, a ci that does not finish, no ci to read: a conflicted head is not reviewed."""
         cases = (
             ({}, [ci_run(7, "completed", "failure", "2026-11-29T10:00:10Z")]),
-            ({"WAIT_SECONDS": "0"}, [ci_run(7, "in_progress", None, "2026-11-29T10:00:10Z")]),
+            ({"CI_WAIT_MINUTES": "0"}, [ci_run(7, "in_progress", None, "2026-11-29T10:00:10Z")]),
             ({"START_SECONDS": "0"}, []),
         )
         for env, workflow_runs in cases:

@@ -8,7 +8,7 @@ name: argos
 # prompt and the Decisor's dossier. On a push, an opened or a reopened, runs created before the event do not count
 # (the API may list the old run first); a ready_for_review starts no run, so the head's last one counts. The Argos
 # reviews only a ci that ended `success`: a red, cancelled or timed-out ci, or one that does not finish in
-# 40 min, skips the model, publishes and edits no opinion, skips the second review and the merge, and leaves the
+# `ci-wait-minutes` (default 40), skips the model, publishes and edits no opinion, skips the second review and the merge, and leaves the
 # review job green; the `verdict` job publishes `argos/verdict` pending, saying the review waits for a green `ci`,
 # and no earlier opinion releases the head. The review job waits for the ci on an inherited opinion too, and the
 # `verdict` job reads the head's newest ci run itself, so a label event (the review job does not run) waits for a
@@ -287,6 +287,10 @@ on:
         description: "The file name of the caller's ci workflow, whose newest pull_request run on the head the Argos waits for and reads (#62). Empty: no wait. Ignored when `checks` is given."
         type: string
         default: ci.yml
+      ci-wait-minutes:
+        description: "How long, in minutes, the review job waits for the head's ci run before it gives up and argos/verdict waits (#240). A positive integer; the review job's timeout is this plus 35 minutes. Ignored when no ci is waited for."
+        type: number
+        default: 40
       checks:
         description: "The deterministic pipeline's results, as JSON (`toJSON(needs)` or an array of {name, conclusion}). Empty: the Argos reads the commit's checks from the API, as before."
         type: string
@@ -322,8 +326,36 @@ on:
 # actions: read, checks: read e statuses: read, mais checks: write para o `verdict`, como o template.
 
 jobs:
+  # The review job's timeout follows `ci-wait-minutes` (#240), but an expression has no arithmetic, so this job
+  # checks the input and computes the timeout in bash for `review` to read. It reads nothing and holds no token. A
+  # value that is not a positive integer fails it: `review` is then skipped, and `verdict` reads the failure as a
+  # failed Argos, never as a skipped review.
+  timing:
+    name: argos timing
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    outputs:
+      review-timeout-minutes: ${{ steps.timing.outputs.review-timeout-minutes }}
+    steps:
+      - name: the review timeout, from the ci wait
+        id: timing
+        env:
+          CI_WAIT_MINUTES: ${{ inputs.ci-wait-minutes }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CI_WAIT_MINUTES" =~ ^[1-9][0-9]{0,3}$ ]]; then
+            echo "::error::ci-wait-minutes must be a positive whole number of minutes"
+            exit 1
+          fi
+          # The ci wait, then the review's 30 min and 5 of headroom.
+          echo "review-timeout-minutes=$(( CI_WAIT_MINUTES + 35 ))" >> "$GITHUB_OUTPUT"
+
   review:
     name: argos
+    # The timeout below comes from `timing`. With no status function in the `if:`, `review` runs only after it
+    # succeeded.
+    needs: timing
     # Rascunho ainda não está pronto para ler, o Dependabot já tem o próprio check, e um PR de fork não recebe
     # os secrets (e o Argos nunca lê o checkout de um fork com credencial). Sob pull_request_target o fork (#50)
     # receberia os secrets, por isso o guarda de fork é o que segura esse modo. (#50)
@@ -365,8 +397,9 @@ jobs:
       # The commit statuses of the head, read together with the checks (#112).
       statuses: read
     runs-on: ubuntu-latest
-    # The review's 30 min, after up to 40 min of waiting for the ci (#62).
-    timeout-minutes: 75
+    # The review's 30 min and 5 of headroom, after up to `ci-wait-minutes` of waiting for the ci (#62, #240): 75 at
+    # the default of 40.
+    timeout-minutes: ${{ fromJSON(needs.timing.outputs.review-timeout-minutes) }}
     # A new push supersedes the review of the previous one, except the Erodos's own push: it lands while the
     # run that made it still posts the opinion, so the new review waits for it instead of cancelling it.
     concurrency:
@@ -517,7 +550,8 @@ jobs:
           CI_WORKFLOW: ${{ inputs.ci-workflow }}
           ACTION: ${{ github.event.action }}
           EVENT_AT: ${{ github.event.pull_request.updated_at }}
-          WAIT_SECONDS: '2400'
+          # The wait, in minutes, from `ci-wait-minutes` (#240); the step turns it into seconds.
+          CI_WAIT_MINUTES: ${{ inputs.ci-wait-minutes }}
           START_SECONDS: '300'
           POLL_SECONDS: '30'
           # `mergeable` is asked at most 5 times, 3 s apart: 12 s at most.
@@ -542,6 +576,12 @@ jobs:
             { echo "review=false"; echo "conflict=true"; } >> "$GITHUB_OUTPUT"
             exit 0
           }
+          # The `timing` job checked the minutes; only digits reach the arithmetic here too, read in base 10.
+          if [[ ! "$CI_WAIT_MINUTES" =~ ^[0-9]{1,4}$ ]]; then
+            echo "::error::ci-wait-minutes must be a whole number of minutes"
+            exit 1
+          fi
+          WAIT_SECONDS=$(( 10#$CI_WAIT_MINUTES * 60 ))
           since=0
           case "$ACTION" in
             opened | reopened | synchronize) since=$(( $(jq -rn --arg at "$EVENT_AT" '$at | fromdate') - 120 )) ;;
@@ -1399,7 +1439,8 @@ jobs:
   # (#173), so nothing is published before both ended, and a second review that failed or was cancelled refuses. A
   # label event does not wait for the reviews of another run, so an admin's lift passes only once no second review is due.
   verdict:
-    needs: [review, second]
+    # `timing` too: a failed or cancelled one skips the review, and is read here as a failed Argos (#240).
+    needs: [timing, review, second]
     if: ${{ always() && github.event.action != 'closed' && (!github.event.pull_request.draft || github.event.action == 'labeled' || github.event.action == 'unlabeled') }}
     # The job is green while it waits for a person, and the merge job reads this (#177).
     outputs:
@@ -1465,7 +1506,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-          ARGOS_RESULT: ${{ contains(fromJSON('["failure", "cancelled"]'), inputs.pipeline-result) && inputs.pipeline-result || needs.review.result }}
+          ARGOS_RESULT: ${{ contains(fromJSON('["failure", "cancelled"]'), inputs.pipeline-result) && inputs.pipeline-result || contains(fromJSON('["failure", "cancelled"]'), needs.timing.result) && needs.timing.result || needs.review.result }}
           SECOND_RESULT: ${{ needs.second.result }}
           # The review waited for a green ci and did not run: pending, whatever an older opinion says.
           WAITS_FOR_CI: ${{ needs.review.outputs.waits-for-ci }}

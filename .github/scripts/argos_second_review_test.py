@@ -466,7 +466,7 @@ class Workflow(unittest.TestCase):
     def test_the_verdict_waits_for_it_and_always_runs(self) -> None:
         """#173/AC-2 #173/AC-5: nothing is published before, and a failed or cancelled job is told to the script."""
         verdict = self.jobs["verdict"]
-        self.assertIn("    needs: [review, second]\n", verdict)
+        self.assertIn("    needs: [timing, review, second]\n", verdict)
         self.assertRegex(verdict, r"\n    if: (\$\{\{ )?always\(\)")
         self.assertIn("          SECOND_RESULT: ${{ needs.second.result }}\n", verdict)
         publishers = [name for name, text in self.jobs.items() if "name=argos/verdict" in text]

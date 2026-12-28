@@ -540,7 +540,7 @@ class Workflow(unittest.TestCase):
 
     def test_the_reusable_has_the_verdict_job_after_the_review(self) -> None:
         """#108/AC-1"""
-        self.assertIn("needs: [review, second]", self.verdict)
+        self.assertIn("needs: [timing, review, second]", self.verdict)
         self.assertIn("if: ${{ always() && github.event.action != 'closed' && (", self.verdict)
         self.assertIn("timeout-minutes: 5", self.verdict)
         self.assertRegex(self.verdict, r"checks: write")
@@ -602,7 +602,8 @@ class Workflow(unittest.TestCase):
         """#108/AC-2: a red caller pipeline counts as a failed Argos."""
         self.assertIn(
             "ARGOS_RESULT: ${{ contains(fromJSON('[\"failure\", \"cancelled\"]'), inputs.pipeline-result)"
-            " && inputs.pipeline-result || needs.review.result }}",
+            " && inputs.pipeline-result || contains(fromJSON('[\"failure\", \"cancelled\"]'), needs.timing.result)"
+            " && needs.timing.result || needs.review.result }}",
             self.verdict,
         )
         self.assertIn("pipeline-result:", self.text[: self.text.index("\njobs:")])

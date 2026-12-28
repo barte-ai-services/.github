@@ -35,6 +35,8 @@ def jobs() -> dict[str, list[str]]:
 
 def permissions(job: list[str]) -> dict[str, str] | None:
     """The job's own `permissions:` block as a scope-to-level map, or None when it declares none."""
+    if "    permissions: {}" in job:
+        return {}
     if "    permissions:" not in job:
         return None
     start = job.index("    permissions:") + 1

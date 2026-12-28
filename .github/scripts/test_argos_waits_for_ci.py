@@ -104,7 +104,7 @@ class WaitsForTheCi(unittest.TestCase):
             "CI_WORKFLOW": "ci.yml",
             "ACTION": "synchronize",
             "EVENT_AT": "2026-11-29T10:00:00Z",
-            "WAIT_SECONDS": "60",
+            "CI_WAIT_MINUTES": "1",
             "START_SECONDS": "60",
             "POLL_SECONDS": "0",
         }
@@ -205,7 +205,7 @@ class WaitsForTheCi(unittest.TestCase):
     def test_a_ci_that_does_not_finish_reaches_the_argos_as_timed_out(self) -> None:
         """#62/AC-3"""
         self.runs([ci_run(7, "in_progress", None, "2026-11-29T10:00:10Z")])
-        done = self.run_step(WAIT_SECONDS="0")
+        done = self.run_step(CI_WAIT_MINUTES="0")
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
         self.assertEqual(self.checks(), [{"name": "ci.yml", "conclusion": "timed_out"}])
 
@@ -290,9 +290,12 @@ class TheStepInTheWorkflow(unittest.TestCase):
         self.assertLess(TEXT.index("        id: ci\n"), TEXT.index("        id: argos\n"))
 
     def test_the_wait_fits_in_the_job_s_timeout(self) -> None:
-        """#62/AC-3"""
-        self.assertIn("    timeout-minutes: 75\n", TEXT)
-        self.assertIn("          WAIT_SECONDS: '2400'\n", TEXT)
+        """#62/AC-3 #240: the job's timeout is the wait plus the review's 30 min and headroom, whatever the wait."""
+        ci = step_block("- name: o ci do head, antes da review")
+        self.assertIn("    timeout-minutes: ${{ fromJSON(needs.timing.outputs.review-timeout-minutes) }}\n", job("review"))
+        self.assertIn("          CI_WAIT_MINUTES: ${{ inputs.ci-wait-minutes }}\n", ci)
+        self.assertIn("          WAIT_SECONDS=$(( 10#$CI_WAIT_MINUTES * 60 ))\n", ci)
+        self.assertIn('echo "review-timeout-minutes=$(( CI_WAIT_MINUTES + 35 ))"', step_script("timing"))
 
     def test_the_header_asks_the_caller_for_actions_read(self) -> None:
         """#62/AC-4: and keeps checks: read and statuses: read, which the Argos reads without a run to wait for."""
@@ -331,7 +334,7 @@ class OnlyAGreenCiLetsTheArgosReview(unittest.TestCase):
     def test_a_ci_that_does_not_end_inside_the_wait_does_not_let_the_argos_review(self) -> None:
         """#183/AC-1"""
         self.runs([ci_run(7, "in_progress", None, "2026-11-29T10:00:10Z")])
-        done = self.run_step(WAIT_SECONDS="0")
+        done = self.run_step(CI_WAIT_MINUTES="0")
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
         self.assertEqual(self.outputs()["review"], "false")
 
@@ -694,6 +697,163 @@ class TheVerdictJobReadsTheCi(unittest.TestCase):
         template = (Path(__file__).resolve().parents[2] / "workflow-templates" / "argos.yml").read_text(encoding="utf-8")
         self.assertIn("\n  actions: read", template)
         self.assertIn("      actions: read\n", job("review"))
+
+
+def inputs_block() -> str:
+    """The `workflow_call.inputs` block of argos.yml, up to its secrets."""
+    start = TEXT.index("\non:\n  workflow_call:\n    inputs:\n")
+    return TEXT[start : TEXT.index("\n    secrets:\n", start) + 1]
+
+
+def declared_input(name: str) -> dict[str, str]:
+    """The keys of one `workflow_call` input, as written."""
+    block = inputs_block()
+    at = block[block.index(f"\n      {name}:\n") + 1 :]
+    lines = at.splitlines()[1:]
+    keys: dict[str, str] = {}
+    for line in lines:
+        match = re.fullmatch(r"        ([a-z]+): (.*)", line)
+        if not match:
+            break
+        keys[match.group(1)] = match.group(2)
+    return keys
+
+
+# A `date` whose `+%s` starts at 1000000 and moves 600 s per call, so a 40-minute wait ends in a few polls without
+# sleeping; any other use goes to the real date.
+FAKE_DATE = """#!/bin/bash
+if [ "$1" = "+%s" ]; then
+  n=$(cat "$FIXTURES/date-count" 2>/dev/null || echo 0)
+  echo $((n + 1)) > "$FIXTURES/date-count"
+  echo $((1000000 + n * 600))
+else
+  exec /bin/date "$@"
+fi
+"""
+
+
+class TheCiWaitIsAnInput(unittest.TestCase):
+    """#241/AC-1 to AC-3: the caller sets the ci wait in minutes, and the review job's timeout follows it."""
+
+    setUp = WaitsForTheCi.setUp
+    tearDown = WaitsForTheCi.tearDown
+    runs = WaitsForTheCi.runs
+    outputs = WaitsForTheCi.outputs
+
+    def wait_for_an_unfinished_ci(self, minutes: str) -> subprocess.CompletedProcess[str]:
+        """Runs the `ci` step on a ci that never finishes, with the fake clock, and the wait given in minutes."""
+        bin_dir = Path(self.tmp.name) / "bin"
+        (bin_dir / "date").write_text(FAKE_DATE)
+        (bin_dir / "date").chmod(0o755)
+        self.runs([ci_run(7, "in_progress", None, "2026-11-29T10:00:10Z")])
+        self.output.write_text("")
+        return subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", step_script("ci")],
+            check=False,
+            env={**self.env, "CI_WAIT_MINUTES": minutes},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_241_ac1_the_input_is_a_number_with_default_40(self) -> None:
+        """#241/AC-1"""
+        declared = declared_input("ci-wait-minutes")
+        self.assertEqual(declared.get("type"), "number")
+        self.assertEqual(declared.get("default"), "40")
+        self.assertTrue(declared.get("description", "").isascii(), declared)
+
+    def test_241_ac1_the_ci_step_reads_the_input_as_its_wait(self) -> None:
+        """#241/AC-1: the minutes come by env, and no fixed wait in seconds is left."""
+        ci = step_block("- name: o ci do head, antes da review")
+        self.assertIn("          CI_WAIT_MINUTES: ${{ inputs.ci-wait-minutes }}\n", ci)
+        self.assertNotIn("WAIT_SECONDS: '", ci)
+
+    def test_241_ac1_the_wait_in_seconds_is_the_minutes_times_60(self) -> None:
+        """#241/AC-1"""
+        for minutes, seconds in (("70", 4200), ("1", 60)):
+            with self.subTest(minutes=minutes):
+                (self.fixtures / "date-count").unlink(missing_ok=True)
+                (self.fixtures / "count").unlink(missing_ok=True)
+                done = self.wait_for_an_unfinished_ci(minutes)
+                self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+                self.assertIn(f"did not finish in {seconds} seconds", done.stdout)
+                self.assertEqual(self.outputs()["review"], "false")
+
+    def test_241_ac1_a_wait_that_is_not_whole_minutes_fails_the_step(self) -> None:
+        """#241/AC-1: the value reaches bash arithmetic, so only digits are read."""
+        for minutes in ("", "1.5", "a[$(id)]", "-1"):
+            with self.subTest(minutes=minutes):
+                done = self.wait_for_an_unfinished_ci(minutes)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertNotIn("uid=", done.stdout + done.stderr)
+
+    def test_241_ac2_the_review_timeout_is_the_wait_plus_35(self) -> None:
+        """#241/AC-2: 75 at the default."""
+        for minutes, timeout in (("40", "75"), ("70", "105"), ("1", "36")):
+            with self.subTest(minutes=minutes):
+                done = self.timing(minutes)
+                self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+                self.assertEqual(self.outputs(), {"review-timeout-minutes": timeout})
+
+    def test_241_ac2_a_wait_that_is_not_a_positive_integer_fails_the_timing_job(self) -> None:
+        """#241/AC-2: and writes no timeout."""
+        for minutes in ("", "0", "-5", "1.5", "040", "abc", "a[$(id)]", "40 "):
+            with self.subTest(minutes=minutes):
+                done = self.timing(minutes)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("::error::", done.stdout + done.stderr)
+                self.assertEqual(self.output.read_text(), "")
+                self.assertNotIn("uid=", done.stdout + done.stderr)
+
+    def timing(self, minutes: str) -> subprocess.CompletedProcess[str]:
+        self.output.write_text("")
+        return subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", step_script("timing")],
+            check=False,
+            env={**self.env, "CI_WAIT_MINUTES": minutes},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_241_ac2_the_review_job_takes_its_timeout_from_the_timing_job(self) -> None:
+        """#241/AC-2"""
+        timing = job("timing")
+        self.assertIn("    permissions: {}\n", timing)
+        self.assertIn("    timeout-minutes: 1\n", timing)
+        self.assertIn("          CI_WAIT_MINUTES: ${{ inputs.ci-wait-minutes }}\n", timing)
+        self.assertIn("      review-timeout-minutes: ${{ steps.timing.outputs.review-timeout-minutes }}\n", timing)
+        self.assertNotIn("${{", step_script("timing"))
+        review = job("review")
+        self.assertIn("    needs: timing\n", review)
+        self.assertIn("    timeout-minutes: ${{ fromJSON(needs.timing.outputs.review-timeout-minutes) }}\n", review)
+        self.assertNotIn("    timeout-minutes: 75\n", review)
+
+    def test_241_ac2_a_failed_timing_job_cannot_leave_the_verdict_green(self) -> None:
+        """#241/AC-2: the review's condition has no status function, so it runs only after a timing success, and the
+        verdict reads a failed or cancelled timing as a failed Argos instead of a skipped review."""
+        review_if = job("review").split("    if: >-\n", 1)[1].split("    environment:", 1)[0]
+        for status in ("always()", "failure()", "cancelled()", "success()"):
+            self.assertNotIn(status, review_if)
+        verdict = job("verdict")
+        self.assertIn("    needs: [timing, review, second]\n", verdict)
+        self.assertIn(
+            "          ARGOS_RESULT: ${{ contains(fromJSON('[\"failure\", \"cancelled\"]'), inputs.pipeline-result)"
+            " && inputs.pipeline-result || contains(fromJSON('[\"failure\", \"cancelled\"]'), needs.timing.result)"
+            " && needs.timing.result || needs.review.result }}\n",
+            verdict,
+        )
+        self.assertFalse(argos_verdict.decide(pr(argos_result="failure")).passed)
+
+    def test_241_ac3_a_caller_that_passes_nothing_waits_40_minutes(self) -> None:
+        """#241/AC-3: the default reaches the step as 40, which is 2400 seconds, as before."""
+        default = declared_input("ci-wait-minutes")["default"]
+        done = self.wait_for_an_unfinished_ci(default)
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertIn("did not finish in 2400 seconds", done.stdout)
+        self.assertEqual(self.timing(default).returncode, 0)
+        self.assertEqual(self.outputs(), {"review-timeout-minutes": "75"})
 
 
 if __name__ == "__main__":
