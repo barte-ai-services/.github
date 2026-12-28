@@ -140,13 +140,16 @@ instaladores é testada sem rede, com instaladores falsos.
    python3 /tmp/claude_settings_check.py --apply --source-dir /tmp/agents
    ```
 
-2. Rode o instalador do Ahrena, que escreve a diretiva em `CLAUDE.md` e `AGENTS.md` e liga o resto dos plugins.
+2. Rode o instalador do Ahrena com `--scope project`, que escreve a diretiva em `CLAUDE.md` e `AGENTS.md` e liga o
+   resto dos plugins no `.claude/settings.json` do repositório. Sem `--scope project`, o instalador da `main` grava
+   nas configurações do usuário (ahrena-framework#504), e o `--check` do passo 3 reprova os plugins que faltam no
+   repositório.
 
    ```bash
    git init -q /tmp/ahrena-framework
    git -C /tmp/ahrena-framework fetch -q --depth 1 https://github.com/ahrenatechnology/ahrena-framework.git main
    git -C /tmp/ahrena-framework checkout -q FETCH_HEAD
-   python3 -I /tmp/ahrena-framework/engineering/development/skills/installing-the-agency/scripts/install.py .
+   python3 -I /tmp/ahrena-framework/engineering/development/skills/installing-the-agency/scripts/install.py --scope project .
    ```
 
    O instalador imprime a nota do Codex. A agência funciona com `agents.max_depth = 1` e a Athena chama os builders

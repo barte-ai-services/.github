@@ -490,7 +490,7 @@ class DirectiveTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             shutil.copytree(CASES / "directive-absent", root)
-            code, text = installer(str(root))
+            code, text = installer("--scope", "project", str(root))
             self.assertEqual(code, 0, text)
             code, text = installer("--check", str(root))
             self.assertEqual(code, 0, text)
