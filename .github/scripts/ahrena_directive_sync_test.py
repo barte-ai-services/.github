@@ -507,6 +507,27 @@ class SecondRun(unittest.TestCase):
         self.assertNotIn(("create_issue", "stale"), forge.writes)
         self.assertNotIn(("create_pull", "stale"), forge.writes)
 
+    def test_243_AC_6_a_project_field_changed_between_two_runs_stays_changed(self) -> None:
+        forge = stale_forge()
+        run(forge)
+        repo = forge.repos["stale"]
+        (_, issue), = repo.issues.items()
+        (_, pull), = repo.pulls.items()
+        status, priority = FIELDS["Status"], FIELDS["Priority"]
+        moved = {name: next(option for value, option in field.options.items() if value != ads.PROJECT_FIELDS[name])
+                 for name, field in (("Status", status), ("Priority", priority))}
+        forge.project_items[issue["node"]][status.id] = moved["Status"]
+        forge.project_items[issue["node"]][priority.id] = moved["Priority"]
+        forge.project_items[pull["node"]][status.id] = moved["Status"]
+        forge.push_default("stale", "README.md", "a later change\n")
+        forge.writes.clear()
+        outcomes, _ = run(forge)
+        self.assertEqual((outcomes[0].status, outcomes[0].failed), ("updated", False))
+        self.assertEqual(forge.project_items[issue["node"]][status.id], moved["Status"])
+        self.assertEqual(forge.project_items[issue["node"]][priority.id], moved["Priority"])
+        self.assertEqual(forge.project_items[pull["node"]][status.id], moved["Status"])
+        self.assertNotIn("set_field", [write for write, _ in forge.writes])
+
     def test_243_AC_6_a_repository_whose_directive_is_current_gets_neither(self) -> None:
         forge = FakeForge()
         forge.add_repo("current", {ads.SETTINGS: SETTINGS, "CLAUDE.md": claude_md(NEW), "AGENTS.md": agents_md(NEW)})

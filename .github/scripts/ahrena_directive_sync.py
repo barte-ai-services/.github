@@ -377,12 +377,16 @@ def add_to_project(forge: Forge, project: Project, content_id: str, what: str, f
 
 
 def complete_issue(forge: Forge, repo: Repo, rendered: Rendered, files: Sequence[str], labels: list[str], project: Project) -> IssueState:
-    """#243/AC-5: the open sync issue, opened when there is none, in the project with its fields, read back complete."""
+    """#243/AC-5: the open sync issue, opened when there is none, in the project with its fields, read back complete.
+
+    The fields are set only on the issue this run opened: a reused issue keeps what a person or the project's
+    automation set on it since (#243/AC-6)."""
     number = forge.find_open_issue(repo.name, ISSUE_MARKER)
+    created = number is None
     if number is None:
         number = forge.create_issue(repo.name, issue_title(), issue_body(rendered, files), ISSUE_TYPE, labels).number
     state = forge.issue_state(repo.name, number)
-    add_to_project(forge, project, state.node_id, f"issue #{number}", fields=True)
+    add_to_project(forge, project, state.node_id, f"issue #{number}", fields=created)
     state = forge.issue_state(repo.name, number)
     missing = [what for what, ok in (("Issue Type Task", state.issue_type == ISSUE_TYPE), ("labels", bool(state.labels)),
                                      (f"project {PROJECT_TITLE}", PROJECT_NUMBER in state.projects)) if not ok]

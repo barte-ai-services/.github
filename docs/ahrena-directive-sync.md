@@ -51,7 +51,8 @@ Para cada repositório que o App `herald-barte` alcança, fora os arquivados:
 4. **Uma execução seguinte** com o pull request aberto move a mesma branch para um commit novo sobre a branch padrão atual
    (quando a branch padrão ou o bloco mudou) e atualiza o mesmo pull request. Não abre segunda issue nem segundo pull
    request. A branch só é movida enquanto o commit da ponta é do App; um commit de outra pessoa nela faz o repositório falhar
-   sem sobrescrever nada.
+   sem sobrescrever nada. Os campos do projeto só são preenchidos na issue que a própria execução abriu: na issue
+   reaproveitada e no pull request, o que uma pessoa ou a automação do projeto mudou (Status, Priority) fica como está.
 
 Um arquivo sem o bloco, com o bloco repetido ou malformado, ausente, ou que não é um arquivo comum (um link simbólico para
 `AGENTS.md`, por exemplo) fica como está, e o resumo diz isso.
