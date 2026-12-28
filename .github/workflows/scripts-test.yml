@@ -29,13 +29,16 @@ name: scripts-test
 #   - argos.yml: the review job runs the ahrena-agents image latest and logs its digest, against a fake docker, offline;
 #   - claude-settings-check.yml, #87: the script, the cases and the workflow's contract; the directive cases run the
 #     installer of ahrena-framework main and, during the switch (#184), the one of the previous pin; #243: the grace window
-#     against fixture histories, offline, and against the history of ahrena-framework main, fetched whole.
+#     against fixture histories, offline, and against the history of ahrena-framework main, fetched whole;
+#   - ahrena-directive-sync.yml, #243 (P2b): the sync against a fake forge and a fixture installer, offline, the render of the
+#     installer of ahrena-framework main, the real REST client against a fake opener, and the workflow's contract.
 on:
   pull_request:
     paths:
       - ".github/scripts/**"
       - "agents/**"
       - ".github/workflows/agents-block-check.yml"
+      - ".github/workflows/ahrena-directive-sync.yml"
       - ".github/workflows/agents-sync.yml"
       - ".github/workflows/argos.yml"
       - ".github/workflows/auto-merge.yml"
@@ -54,6 +57,7 @@ on:
       - "CLAUDE.md"
       - "AGENTS.md"
       - "docs/agents-blocks.md"
+      - "docs/ahrena-directive-sync.md"
       - "docs/claude-settings.md"
       - "docs/dependency-audit.md"
       - ".github/actions/trivy/**"
@@ -281,3 +285,22 @@ jobs:
           AHRENA_PREVIOUS_INSTALLER: ${{ github.workspace }}/.ahrena-framework-previous/engineering/development/skills/installing-the-agency/scripts/install.py
           AHRENA_HISTORY: ${{ github.workspace }}/.ahrena-framework
         run: python3 -m unittest discover -s .github/scripts -p claude_settings_check_test.py -v
+
+  ahrena-directive-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ahrenatechnology/ahrena-framework
+          ref: main
+          path: .ahrena-framework
+          persist-credentials: false
+      - env:
+          AHRENA_FRAMEWORK: ${{ github.workspace }}/.ahrena-framework
+        run: python3 -m unittest discover -s .github/scripts -p ahrena_directive_sync_test.py -v
