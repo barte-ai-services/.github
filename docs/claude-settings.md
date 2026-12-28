@@ -121,6 +121,35 @@ A diretiva da Athena é decidida pelo `install.py --check` do ahrena-framework d
 recusa a diretiva ausente ou desatualizada e também exige no `.claude/settings.json` os plugins do núcleo da agência e os
 de linguagem. Plugin a mais e chave a mais passam.
 
+### A janela de 72 horas da diretiva
+
+Quando o `ahrena-framework` muda o texto da diretiva, todo repositório fica com a diretiva antiga ao mesmo tempo, sem
+mudança própria. Para dar tempo ao PR que atualiza cada repositório, o check aceita, por 72 horas, a diretiva que o
+instalador escrevia logo antes dessa mudança (`#243`, decisão de Fernando em 28/12/2026).
+
+- **Como acha a diretiva anterior.** O workflow busca a `main` do `ahrena-framework` com o histórico inteiro
+  (`fetch-depth: 0`) e passa o checkout ao script com `--directive-history`. O script procura, do mais novo para o mais
+  antigo, o commit que mudou o bloco que o instalador escreve: roda o instalador de cada commit, e do commit anterior a
+  ele, numa pasta vazia, e compara os blocos. Mudança no `agency.json` ou em outro arquivo que não mexe no bloco não conta.
+- **Dentro da janela** (a mudança tem menos de 72 horas), um `CLAUDE.md` ou `AGENTS.md` com exatamente o bloco anterior
+  passa, com um `::warning` que diz o commit da mudança e quantas horas faltam.
+- **Depois da janela** (72 horas ou mais), o mesmo repositório reprova com um `::error` que diz o commit e que a janela
+  acabou.
+- **O que a janela não muda.** A diretiva ausente, ou uma que não é nem a atual nem a anterior, reprova como antes. A
+  janela só aceita o que o instalador aprovaria com o bloco atual: o script roda o `--check` numa cópia do repositório
+  com o bloco trocado, então um plugin que falta continua reprovando. Erro do instalador (saída 2) reprova na hora.
+  Se o histórico não dá para ler, não abre janela nenhuma.
+- **Hoje e depois.** Hoje a `main` do `ahrena-framework` traz a `ahrena-framework#506`: o `install.py --check` só avisa de
+  uma diretiva desatualizada e sai com 0. Enquanto for assim, quem decide é o instalador, e a janela só acrescenta o
+  `::warning` (com as horas que faltam, ou dizendo que a janela acabou), sem deixar ninguém vermelho. Quando a
+  `ahrena-framework#514` voltar a reprovar a diretiva desatualizada, a janela passa a valer como descrito acima.
+- **Sem permissão nova.** O `ahrena-framework` é público: o checkout não leva credencial (`persist-credentials: false`), o
+  job continua só com `contents: read`, e nenhum chamador muda nada. O script lê o histórico do checkout local e roda cada instalador antigo com um `HOME` vazio, sem credencial.
+
+A janela é testada sem rede, com um instalador de exemplo (`.github/scripts/claude-settings-grace/install.py`) que o teste
+põe num repositório git temporário, um commit por versão, e também contra o histórico real da `main`, no `scripts-test.yml`.
+O chamador fixado num commit deste repositório anterior à janela (por exemplo `@3440adf`) não a recebe.
+
 O teste é `.github/scripts/claude_settings_check_test.py`, com um repositório de exemplo por caso em
 `.github/scripts/claude-settings-cases/`, e roda no `scripts-test.yml`. Os casos de diretiva rodam o instalador de
 verdade, que o job busca na `main` do ahrena-framework (e em `b68b90f2`, durante a troca). A escolha entre os dois
@@ -195,8 +224,8 @@ plugins no Codex não foi verificado (veja [O Ahrena nunca é fixado](#o-ahrena-
 | `settings` | `.claude/settings.json` | O arquivo de settings do Claude Code do repositório chamador. O do Codex é sempre `.codex/config.toml`. |
 | `ref` | `main` | A ref de `barte-ai-services/.github` de onde vêm o script e as fontes. Só este repositório a troca, para testar uma mudança no próprio PR. |
 
-O instalador vem da `main` do `ahrena-framework`, por um terceiro checkout parcial; durante a troca, um quarto traz o de
-`b68b90f2`.
+O instalador vem da `main` do `ahrena-framework`, por um terceiro checkout, com o histórico inteiro para a janela de 72
+horas; durante a troca, um quarto traz o de `b68b90f2`.
 
 ## Perguntas frequentes
 
@@ -211,7 +240,8 @@ O instalador vem da `main` do `ahrena-framework`, por um terceiro checkout parci
 **Por que o check baixa o instalador da `main`?** Porque o Ahrena nunca é fixado: a diretiva nova da Athena e as
 regras novas chegam a todo repositório assim que entram na `main` do `ahrena-framework`, sem um pin para subir. O custo é
 que uma diretiva nova reprova o check de quem ainda tem a antiga, até rodar o instalador; o check diz isso e o conserto é
-rodar o instalador.
+rodar o instalador. A diretiva imediatamente anterior ainda passa por 72 horas depois da mudança (veja
+[A janela de 72 horas da diretiva](#a-janela-de-72-horas-da-diretiva)).
 
 **Posso fixar o `ahrena` num SHA ou numa tag?** Não. O Ahrena nunca é fixado, e o check reprova qualquer ref que não seja
 `main` (durante a troca, `b68b90f2` ainda passa com aviso). O `--apply` traz de volta o repositório que se desviou.
