@@ -12,6 +12,7 @@ Stdlib only (Python 3.11+ for tomllib). A repository carries four things, one se
     claude_settings_check.py [--root .] [--source-dir agents]            check, one `::error` line per problem
     claude_settings_check.py --apply [--root .] [--source-dir agents]    add what is missing, then run the installer
     claude_settings_check.py [--root .] --directive MAIN --directive PREVIOUS    the Athena directive, by the installers
+    claude_settings_check.py [--root .] --directive MAIN ... --directive-history REPO    the same, with the grace window (#243)
 
 A marketplace of the source must be declared with the same source, repo and ref, and every plugin the source enables
 must be enabled. The ref is whatever the source declares: `ahrena` and `barte` are both on main, because the Ahrena is
@@ -20,6 +21,13 @@ PREVIOUS_AHRENA_REF also passes, with a `::warning` that `--apply` moves it; sta
 `--directive` runs `install.py --check` of each installer given, in order: the first (ahrena-framework main) decides, and
 a later one (the previous pin) is asked only when the first finds the directive stale or absent, and then passes with a
 `::warning`. An installer error (exit 2) is not a stale directive and is not retried.
+`--directive-history REPO` (barte-ai-services/.github#243) opens a grace window: REPO is the git checkout of the first
+installer, and its history gives the newest commit that changed the block the installer writes. A CLAUDE.md or AGENTS.md
+that holds exactly the block written before that change passes, with a `::warning` that names the commit and the hours
+left, for GRACE_HOURS after the change; then it fails with an `::error`. The window only grants what the installer would
+pass once the block is current: it checks a copy of the repository with the block replaced. While the installer itself
+passes a stale directive (ahrena-framework#506), the window only warns. It reads the local checkout and runs each
+historical installer into an empty folder under an empty HOME, with no credential; what it cannot read opens no window.
 Extra plugins, extra tables and extra keys pass. `--apply` is idempotent: it never flips a disabled plugin, keeps every
 other key and its order, and appends the missing Codex tables as text after the existing ones. The one entry it rewrites is
 the `ref` of a marketplace of the source that has the same repository (Codex: the same source_type and source): a missing
@@ -34,12 +42,18 @@ Exit codes: 0 conforms (or applied), 1 a refusal, 2 a bad source.
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import os
 import re
 import subprocess
 import sys
+import tarfile
+import tempfile
+import time
 import tomllib
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +70,11 @@ CODEX_MARKET_FIELDS = ("source_type", "source", "ref")
 # main (`#181`), so no repository turns red before its own pull request; stage 2 (`#185`) deletes it.
 PREVIOUS_AHRENA_REF = "b68b90f292a491f504ab79354c8d2924ff753ad4"
 SWITCHING = {"ahrena": PREVIOUS_AHRENA_REF}
+# `#243`: how long the directive written before the installer's newest directive change still passes.
+GRACE_HOURS = 72
+# `#243`: the installer commits read, newest first, to find that change; older ones open no window.
+HISTORY_LIMIT = 50
+INSTALLER_TIMEOUT = 120
 
 
 def error(file: str, message: str) -> str:
@@ -170,22 +189,174 @@ def check(root: Path, settings_rel: str, claude_source: Doc, codex_source: Doc) 
     return found
 
 
-def check_directive(root: Path, installers: Sequence[Path]) -> int:
-    """`install.py --check` of each installer in order; the first decides, a later one passes only during the switch (#184)."""
+@dataclass(frozen=True)
+class Change:
+    """The newest commit that changed the block the installer writes, and the block per file before and after it."""
+
+    commit: str
+    at: int
+    previous: dict[str, str]
+    current: dict[str, str]
+
+
+def git_out(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env, check=False)
+
+
+def render(repo: Path, skill: str, script: str, revision: str) -> dict[str, str] | None:
+    """The block the installer of `revision` writes into an empty repository, per instruction file; None when it cannot."""
+    archive = git_out(repo, "archive", "--format=tar", revision, "--", skill)
+    if archive.returncode != 0:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        tree, root, home = (Path(tmp) / name for name in ("tree", "root", "home"))
+        for folder in (tree, root, home):
+            folder.mkdir()
+        with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as bundle:
+            if hasattr(tarfile, "data_filter"):
+                bundle.extractall(tree, filter="data")
+            else:  # reason: Python before 3.11.4 has no extraction filter; the archive is the framework's own tree
+                bundle.extractall(tree)  # noqa: S202
+        installer = tree / script
+        if not installer.is_file():
+            return None
+        env = {**os.environ, "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home)}
+        try:
+            done = subprocess.run([sys.executable, "-I", str(installer), str(root)], capture_output=True, text=True,
+                                  env=env, timeout=INSTALLER_TIMEOUT, check=False)
+        except subprocess.TimeoutExpired:
+            return None
+        if done.returncode != 0:
+            return None
+        blocks = {name: (root / name).read_text(encoding="utf-8").strip() for name in INSTRUCTION_FILES if (root / name).is_file()}
+    return blocks or None
+
+
+def directive_change(repo: Path, installer: Path, limit: int = HISTORY_LIMIT) -> Change | None:
+    """The newest commit of `repo` that changed the block `installer` writes, or None when the history does not show one."""
+    top = git_out(repo, "rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        return None
+    try:
+        script = installer.resolve().relative_to(Path(top.stdout.decode().strip()).resolve()).as_posix()
+    except ValueError:
+        return None
+    skill = Path(script).parent.parent.as_posix()
+    log = git_out(repo, "log", "--topo-order", f"-n{limit}", "--format=%H %ct %P", "HEAD", "--", skill)
+    if log.returncode != 0:
+        return None
+    renders: dict[str, dict[str, str] | None] = {}
+
+    def at(revision: str) -> dict[str, str] | None:
+        if revision not in renders:
+            renders[revision] = render(repo, skill, script, revision)
+        return renders[revision]
+
+    for line in log.stdout.decode().splitlines():
+        commit, stamp, *parents = line.split()
+        after, before = at(commit), (at(parents[0]) if parents else None)
+        if after is None or before is None:
+            return None
+        if after != before:
+            return Change(commit, int(stamp), before, after)
+    return None
+
+
+def region(text: str, block: str) -> str | None:
+    """The part of `text` from the first line of `block` to its last, or None when either is missing."""
+    lines = block.splitlines()
+    start = text.find(lines[0])
+    end = text.find(lines[-1], start + len(lines[0])) if start >= 0 else -1
+    return text[start : end + len(lines[-1])] if end >= 0 else None
+
+
+def previous_files(root: Path, change: Change) -> list[str]:
+    """The instruction files that hold the block before the change, when every other one present holds the current block."""
+    present = [name for name in change.current if (root / name).is_file()]
+    previous: list[str] = []
+    for name in present:
+        text = (root / name).read_text(encoding="utf-8")
+        if region(text, change.current[name]) == change.current[name]:
+            continue
+        if name not in change.previous or region(text, change.previous[name]) != change.previous[name]:
+            return []
+        previous.append(name)
+    return previous
+
+
+def run_check(installer: Path, root: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, "-I", str(installer), "--check", str(root)], capture_output=True, text=True, check=False)
+
+
+def passes_once_current(root: Path, installer: Path, change: Change, names: Sequence[str]) -> bool:
+    """Whether `install.py --check` passes a copy of `root` whose `names` hold the current block; nothing in `root` is written."""
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / root.resolve().name
+        copy.mkdir()
+        for entry in root.iterdir():
+            if entry.name in names:
+                text = entry.read_text(encoding="utf-8")
+                (copy / entry.name).write_text(text.replace(change.previous[entry.name], change.current[entry.name], 1), encoding="utf-8")
+            else:
+                (copy / entry.name).symlink_to(entry.resolve(), target_is_directory=entry.is_dir())
+        return run_check(installer, copy).returncode == 0
+
+
+def window(change: Change, names: Sequence[str], now: float) -> tuple[bool, str]:
+    """Whether the change is less than GRACE_HOURS old, and the annotation's text."""
+    elapsed = int(now) - change.at
+    left = GRACE_HOURS * 3600 - elapsed
+    files = " and ".join(names)
+    said = f"the Athena directive in {files} is the one ahrena-framework wrote before commit {change.commit}, which changed it {elapsed // 3600} hours ago"
+    fix = "run the installer of ahrena-framework main to refresh it (barte-ai-services/.github#243)."
+    if left > 0:
+        return True, f"{said}; it passes for {GRACE_HOURS} hours after the change, {left // 3600} hours left; {fix}"
+    return False, f"{said}; the {GRACE_HOURS}-hour window after the change is over; {fix}"
+
+
+def find_change(history: Path, installer: Path) -> Change | None:
+    change = directive_change(history, installer)
+    if change is None:
+        print(f"grace window: no directive change found in the history of {history}; the directive is judged as is.")
+    return change
+
+
+def check_directive(root: Path, installers: Sequence[Path], history: Path | None = None, now: float | None = None) -> int:
+    """`install.py --check` of each installer in order; the first decides, a later one passes only during the switch (#184).
+
+    With `history`, the directive written before the first installer's newest directive change passes for GRACE_HOURS (#243).
+    """
+    now = time.time() if now is None else now
+    expired: str | None = None
     for index, installer in enumerate(installers):
         if not installer.is_file():
             print(error(str(installer), f"the installer {installer} does not exist."))
             return 2
-        done = subprocess.run([sys.executable, "-I", str(installer), "--check", str(root)], capture_output=True, text=True, check=False)
+        done = run_check(installer, root)
         print(done.stdout + done.stderr, end="")
         if done.returncode == 0:
             if index:
                 print(warning("AGENTS.md", f"the Athena directive is the one of the previous Ahrena installer ({installer}), accepted during the switch to main (barte-ai-services/.github#181); run the installer of ahrena-framework main to refresh it."))
+            elif history is not None:
+                change = find_change(history, installer)
+                names = previous_files(root, change) if change else []
+                if change and names:
+                    print(warning(names[0], window(change, names, now)[1]))
             return 0
         if done.returncode != 1:
             print(error("AGENTS.md", f"the installer {installer} failed with exit {done.returncode}; the report is above."))
             return done.returncode
-    print(error("AGENTS.md", "the Athena directive is not current for the installer of ahrena-framework main; run it to refresh CLAUDE.md and AGENTS.md."))
+        if index == 0 and history is not None:
+            change = find_change(history, installer)
+            names = previous_files(root, change) if change else []
+            if change and names and passes_once_current(root, installer, change, names):
+                open_, said = window(change, names, now)
+                if open_:
+                    print(warning(names[0], said))
+                    return 0
+                expired = error(names[0], said)
+    print(expired or error("AGENTS.md", "the Athena directive is not current for the installer of ahrena-framework main; run it to refresh CLAUDE.md and AGENTS.md."))
     return 1
 
 
@@ -345,10 +516,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--settings", default=".claude/settings.json", help="the Claude settings file, relative to the root")
     parser.add_argument("--apply", action="store_true", help="add what is missing instead of reporting it")
     parser.add_argument("--directive", type=Path, action="append", default=[], help="an install.py whose --check judges the directive; main first, then the previous pin")
+    parser.add_argument("--directive-history", type=Path, default=None, help="the git checkout of the first --directive installer; opens the grace window (#243)")
     args = parser.parse_args(argv)
 
     if args.directive:
-        return check_directive(args.root, args.directive)
+        return check_directive(args.root, args.directive, args.directive_history)
 
     try:
         claude_source = read_json(args.source_dir / CLAUDE_SOURCE)

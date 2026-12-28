@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from unittest import mock
@@ -553,6 +554,276 @@ class DualDirectiveTest(unittest.TestCase):
         self.assertIn("::error", text)
 
 
+GRACE = HERE / "claude-settings-grace" / "install.py"
+SKILL = Path("engineering") / "development" / "skills" / "installing-the-agency"
+HOUR = 3600
+# `#243`: no developer or org git configuration (signing, hooks) reaches the fixture histories.
+GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def git(repo: Path, *args: str, at: float | None = None) -> str:
+    env = dict(GIT_ENV)
+    if at is not None:
+        env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = f"@{int(at)} +0000"
+    done = subprocess.run(["git", "-C", str(repo), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", *args],
+                          capture_output=True, text=True, env=env, check=True)
+    return done.stdout.strip()
+
+
+class FrameworkHistory:
+    """A temporary git repository shaped like ahrena-framework, whose installer is the fixture, one commit per version."""
+
+    def __init__(self, base: Path) -> None:
+        self.repo = base / "framework"
+        self.repo.mkdir()
+        self.installer = self.repo / SKILL / "scripts" / "install.py"
+        self.installer.parent.mkdir(parents=True)
+        (self.repo / SKILL / "references").mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+
+    def commit(self, hours_ago: float, directive: str | None = None, stale_exit: int = 1, other: str | None = None) -> str:
+        """Commits the installer with `directive` (or the agency file `other`, or a file outside the skill), `hours_ago`."""
+        if directive is not None:
+            text = GRACE.read_text(encoding="utf-8")
+            text = text.replace('DIRECTIVE = "Fixture directive, version one."', f"DIRECTIVE = {directive!r}")
+            text = text.replace("STALE_EXIT = 1", f"STALE_EXIT = {stale_exit}")
+            self.installer.write_text(text, encoding="utf-8")
+        if other is not None:
+            (self.repo / SKILL / "references" / "agency.json").write_text(json.dumps({"note": other}) + "\n", encoding="utf-8")
+        if directive is None and other is None:
+            (self.repo / "README.md").write_text(f"outside the skill, {hours_ago}\n", encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", f"fixture {hours_ago}", at=time.time() - hours_ago * HOUR)
+        return git(self.repo, "rev-parse", "HEAD")
+
+
+def caller(base: Path, history: FrameworkHistory, revision: str, name: str = "caller") -> Path:
+    """A repository whose CLAUDE.md and AGENTS.md hold the block the fixture installer of `revision` wrote."""
+    root = base / name
+    root.mkdir()
+    for filename in ("CLAUDE.md", "AGENTS.md"):
+        (root / filename).write_text(f"# {filename}\n\nThe repository's own text.\n", encoding="utf-8")
+    script = base / f"install-{revision[:12]}.py"
+    script.write_text(git(history.repo, "show", f"{revision}:{(SKILL / 'scripts' / 'install.py').as_posix()}") + "\n", encoding="utf-8")
+    subprocess.run([sys.executable, "-I", str(script), str(root)], capture_output=True, text=True, check=True)
+    return root
+
+
+def grace(root: Path, history: FrameworkHistory, *previous: Path) -> tuple[int, str]:
+    args: list[str] = ["--root", str(root), "--directive", str(history.installer)]
+    for path in previous:
+        args += ["--directive", str(path)]
+    return call(*args, "--directive-history", str(history.repo))
+
+
+def annotations(text: str, kind: str) -> list[str]:
+    return [line for line in text.splitlines() if line.startswith(f"::{kind}")]
+
+
+class GraceWindowTest(unittest.TestCase):
+    """`#243`: the directive the installer wrote before its newest directive change passes for 72 hours, with a warning."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.history = FrameworkHistory(self.base)
+        self.old = self.history.commit(400, "Fixture directive, version one.")
+        self.history.commit(300, other="an agency change that leaves the directive")
+
+    def change(self, hours_ago: float, stale_exit: int = 1) -> str:
+        """The newest directive change, `hours_ago`, followed by commits that do not change the directive."""
+        changed = self.history.commit(hours_ago, "Fixture directive, version two.", stale_exit)
+        self.history.commit(hours_ago / 2, other="a later agency change")
+        self.history.commit(hours_ago / 4)
+        return changed
+
+    def hours_left(self, warning: str) -> int:
+        match = re.search(r"(\d+) hours left", warning)
+        self.assertIsNotNone(match, warning)
+        return int(match.group(1)) if match else -1
+
+    def test_the_previous_directive_passes_with_a_warning_naming_the_commit_and_the_hours_left(self) -> None:
+        # `#243/AC-1`: the stale directive fails `--check` (as once ahrena-framework#514 lands) and the window lets it pass.
+        changed = self.change(10)
+        root = caller(self.base, self.history, self.old)
+        code, text = grace(root, self.history)
+        self.assertEqual(code, 0, text)
+        warnings = annotations(text, "warning")
+        self.assertEqual(len(warnings), 1, text)
+        self.assertIn(changed, warnings[0])
+        self.assertIn(self.hours_left(warnings[0]), (61, 62), warnings[0])
+        self.assertEqual(annotations(text, "error"), [], text)
+
+    def test_the_previous_directive_passes_without_asking_the_previous_pin(self) -> None:
+        # `#243/AC-1`, `#184`: the window decides before the installer of the previous pin is asked.
+        self.change(10)
+        root = caller(self.base, self.history, self.old)
+        pin_installer = fake_installer(self.base, "previous", 1, "never asked")
+        code, text = grace(root, self.history, pin_installer)
+        self.assertEqual(code, 0, text)
+        self.assertFalse((pin_installer.parent / "called").exists())
+
+    def test_while_the_installer_passes_a_stale_directive_the_window_still_warns_with_the_hours_left(self) -> None:
+        # `#243/AC-1`: today ahrena-framework#506 exits 0 on a stale directive; the check stays green and names the window.
+        changed = self.change(10, stale_exit=0)
+        root = caller(self.base, self.history, self.old)
+        code, text = grace(root, self.history)
+        self.assertEqual(code, 0, text)
+        warnings = annotations(text, "warning")
+        self.assertEqual(len(warnings), 1, text)
+        self.assertIn(changed, warnings[0])
+        self.assertIn(self.hours_left(warnings[0]), (61, 62), warnings[0])
+
+    def test_the_current_directive_passes_without_a_warning(self) -> None:
+        # `#243/AC-1`: the window says nothing to a repository that is up to date.
+        changed = self.change(10)
+        root = caller(self.base, self.history, changed)
+        code, text = grace(root, self.history)
+        self.assertEqual((code, annotations(text, "warning"), annotations(text, "error")), (0, [], []), text)
+
+    def test_the_previous_directive_fails_once_the_change_is_72_hours_old(self) -> None:
+        # `#243/AC-2`
+        changed = self.change(80)
+        root = caller(self.base, self.history, self.old)
+        code, text = grace(root, self.history)
+        self.assertEqual(code, 1, text)
+        errors = annotations(text, "error")
+        self.assertEqual(len(errors), 1, text)
+        self.assertIn(changed, errors[0])
+        self.assertIn("72", errors[0])
+        self.assertEqual(annotations(text, "warning"), [], text)
+
+    def test_the_window_closes_at_exactly_72_hours(self) -> None:
+        # `#243/AC-2`: at 72 hours the directive fails; one second before, it passes.
+        changed = self.change(100)
+        root = caller(self.base, self.history, self.old)
+        at = int(git(self.history.repo, "log", "-1", "--format=%ct", changed))
+        args = (root, [self.history.installer], self.history.repo)
+        for now, expected in ((at + 72 * HOUR, 1), (at + 72 * HOUR - 1, 0)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = claude_settings_check.check_directive(*args, now=now)
+            self.assertEqual(code, expected, out.getvalue())
+
+    def test_while_the_installer_passes_a_stale_directive_an_expired_window_does_not_turn_the_caller_red(self) -> None:
+        # `#243/AC-2`: before ahrena-framework#514 the installer decides; the check warns that the window is over.
+        changed = self.change(80, stale_exit=0)
+        root = caller(self.base, self.history, self.old)
+        code, text = grace(root, self.history)
+        self.assertEqual(code, 0, text)
+        warnings = annotations(text, "warning")
+        self.assertEqual(len(warnings), 1, text)
+        self.assertIn(changed, warnings[0])
+        self.assertNotIn("hours left", warnings[0])
+
+    def test_an_absent_directive_fails_as_today(self) -> None:
+        # `#243/AC-3`
+        self.change(10)
+        root = self.base / "caller"
+        root.mkdir()
+        (root / "CLAUDE.md").write_text("# CLAUDE.md\n", encoding="utf-8")
+        (root / "AGENTS.md").write_text("# AGENTS.md\n", encoding="utf-8")
+        code, text = grace(root, self.history)
+        self.assertEqual(code, 1, text)
+        self.assertIn("directive ABSENT", text)
+        self.assertEqual(len(annotations(text, "error")), 1, text)
+        self.assertEqual(annotations(text, "warning"), [], text)
+
+    def test_a_directive_that_is_neither_current_nor_previous_fails_as_today(self) -> None:
+        # `#243/AC-3`: the directive before the previous one is not in the window.
+        older = self.history.commit(250, "Fixture directive, version zero.")
+        self.history.commit(240, "Fixture directive, version one.")
+        self.change(10)
+        root = caller(self.base, self.history, older)
+        code, text = grace(root, self.history)
+        self.assertEqual(code, 1, text)
+        self.assertEqual(len(annotations(text, "error")), 1, text)
+        self.assertEqual(annotations(text, "warning"), [], text)
+
+    def test_one_file_previous_and_the_other_edited_fails(self) -> None:
+        # `#243/AC-3`: the window takes a file only when it is exactly the previous block.
+        self.change(10)
+        root = caller(self.base, self.history, self.old)
+        agents = root / "AGENTS.md"
+        agents.write_text(agents.read_text(encoding="utf-8").replace("version one.", "version one, edited."), encoding="utf-8")
+        code, text = grace(root, self.history)
+        self.assertEqual(code, 1, text)
+        self.assertEqual(annotations(text, "warning"), [], text)
+
+    def test_the_window_does_not_hide_another_failure_of_the_installer(self) -> None:
+        # `#243/AC-3`: a missing plugin still fails, even with the previous directive inside the window.
+        self.change(10)
+        root = caller(self.base, self.history, self.old)
+        (root / "other-failure").write_text("", encoding="utf-8")
+        code, text = grace(root, self.history)
+        self.assertEqual(code, 1, text)
+        self.assertIn("a plugin of the agency is missing", text)
+        self.assertEqual(annotations(text, "warning"), [], text)
+
+    def test_an_installer_error_is_not_a_stale_directive(self) -> None:
+        # `#243/AC-3`, `#184`: exit 2 fails at once; the window and the previous pin are not asked.
+        self.change(10)
+        root = caller(self.base, self.history, self.old)
+        broken = fake_installer(self.base, "main", 2, "settings.json is malformed")
+        pin_installer = fake_installer(self.base, "previous", 0, "fine")
+        code, text = call("--root", str(root), "--directive", str(broken), "--directive", str(pin_installer),
+                          "--directive-history", str(self.history.repo))
+        self.assertEqual(code, 2, text)
+        self.assertFalse((pin_installer.parent / "called").exists())
+        self.assertEqual(annotations(text, "warning"), [], text)
+
+    def test_a_history_with_no_directive_change_fails_a_stale_directive_as_today(self) -> None:
+        # `#243/AC-3`: commits that leave the block (an agency change, a file outside the skill) open no window.
+        self.history.commit(5, other="another agency change")
+        self.history.commit(4)
+        root = self.base / "caller"
+        root.mkdir()
+        (root / "AGENTS.md").write_text("<!-- ahrena:agency:start -->\nsomething else\n<!-- ahrena:agency:end -->\n", encoding="utf-8")
+        code, text = grace(root, self.history)
+        self.assertEqual(code, 1, text)
+        self.assertEqual(annotations(text, "warning"), [], text)
+
+    def test_a_history_that_is_not_a_git_repository_fails_a_stale_directive_as_today(self) -> None:
+        # `#243/AC-3`: the window degrades to today's check; it never passes what it cannot read.
+        self.change(10)
+        root = caller(self.base, self.history, self.old)
+        shutil.rmtree(self.history.repo / ".git")
+        code, text = grace(root, self.history)
+        self.assertEqual(code, 1, text)
+        self.assertEqual(annotations(text, "warning"), [], text)
+
+    def test_the_window_reads_only_the_local_history_and_writes_nothing_in_the_caller(self) -> None:
+        # `#243/AC-4`: no network, no credential: git reads the checkout; the caller's files are left as they were.
+        self.change(10)
+        root = caller(self.base, self.history, self.old)
+        before = {path.name: path.read_bytes() for path in root.iterdir()}
+        with mock.patch.dict(os.environ, {"GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file"}):
+            code, text = grace(root, self.history)
+        self.assertEqual(code, 0, text)
+        self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()}, before)
+
+
+class FrameworkHistoryTest(unittest.TestCase):
+    """`#243`: the window reads the real history of ahrena-framework, whose checkout is in AHRENA_HISTORY under CI."""
+
+    def test_the_newest_directive_change_of_ahrena_framework_is_found_and_rendered(self) -> None:
+        # `#243/AC-1`, `#243/AC-4`
+        history = os.environ.get("AHRENA_HISTORY")
+        if not history or not INSTALLER:
+            if os.environ.get("CI"):
+                raise AssertionError("AHRENA_HISTORY is not set: the job must fetch ahrena-framework main with its history")
+            raise unittest.SkipTest("AHRENA_HISTORY is not set")
+        change = claude_settings_check.directive_change(Path(history), Path(INSTALLER))
+        self.assertIsNotNone(change)
+        assert change is not None
+        self.assertRegex(change.commit, SHA)
+        for name in ("CLAUDE.md", "AGENTS.md"):
+            self.assertTrue(change.previous[name].startswith("<!-- ahrena:agency:start -->"), name)
+            self.assertTrue(change.current[name].endswith("<!-- ahrena:agency:end -->"), name)
+            self.assertNotEqual(change.previous[name], change.current[name], name)
+
+
 class ApplyTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -827,6 +1098,27 @@ class WorkflowTest(unittest.TestCase):
         )
         self.assertIn("name: claude-settings", self.text)
 
+    def test_the_directive_step_reads_the_history_of_the_installer_checkout(self) -> None:
+        # `#243/AC-1`, `#243/AC-2`: the window finds the previous directive in the history of the main checkout.
+        self.assertRegex(
+            self.text,
+            r"--directive \.ahrena-framework-previous/\S+/install\.py \\\n\s+--directive-history \.ahrena-framework\n",
+        )
+
+    def test_the_history_comes_from_the_public_framework_with_no_credential(self) -> None:
+        # `#243/AC-4`: a full-history checkout of ahrenatechnology/ahrena-framework, no token, no secret, no new permission.
+        for name, text in (("claude-settings-check.yml", self.text), ("scripts-test.yml", SCRIPTS_TEST.read_text(encoding="utf-8"))):
+            step = re.search(r"repository: ahrenatechnology/ahrena-framework\n\s+ref: main\n\s+path: \.ahrena-framework\n((?:\s+[a-z-]+: .*\n)+)", text)
+            self.assertIsNotNone(step, name)
+            assert step is not None
+            self.assertIn("fetch-depth: 0", step.group(1), name)
+            self.assertIn("persist-credentials: false", step.group(1), name)
+            self.assertNotIn("token:", step.group(1), name)
+        self.assertNotIn("secrets.", self.text)
+        self.assertNotIn("id-token", self.text)
+        permissions = re.findall(r"permissions:\n((?:\s+[a-z-]+: \S+\n)+)", self.text)
+        self.assertEqual([block.split() for block in permissions], [["contents:", "read"], ["contents:", "read"]])
+
     def test_actions_are_pinned_by_sha(self) -> None:
         # #86/AC-3
         for line in self.text.splitlines():
@@ -858,6 +1150,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn('"docs/claude-settings.md"', text)
         self.assertIn("AHRENA_INSTALLER", text)
         self.assertIn("AHRENA_PREVIOUS_INSTALLER", text)
+        self.assertIn("AHRENA_HISTORY: ${{ github.workspace }}/.ahrena-framework\n", text)
         self.assertIn("repository: ahrenatechnology/ahrena-framework", text)
 
 
@@ -906,6 +1199,12 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn(PREVIOUS, doc)
         self.assertNotIn("A ref atual do `ahrena`", doc)
         self.assertNotIn("Como subir o pin", doc)
+
+    def test_the_doc_explains_the_grace_window(self) -> None:
+        # `#243/AC-1`, `#243/AC-2`, `#243/AC-4` (checked by review; this keeps the statement from being dropped)
+        doc = DOC.read_text(encoding="utf-8")
+        for said in ("72 horas", "#243", "--directive-history", "ahrena-framework#506", "ahrena-framework#514", "contents: read", "claude-settings-grace"):
+            self.assertIn(said, doc)
 
     def test_the_doc_names_the_files_and_the_tests(self) -> None:
         # `#118/AC-4`, `#184/AC-4`

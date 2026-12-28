@@ -18,6 +18,10 @@ name: claude-settings-check
 # #184: directive its installer wrote, each with a `::warning`, so no caller turns red before its own pull request.
 # #184: Stage 2 (#185) drops the previous installer and the commit.
 #
+# #243: the grace window. When ahrena-framework changes the directive, the directive its installer wrote just before
+# #243: that change still passes for 72 hours, with a `::warning` naming the commit and the hours left; then it fails.
+# #243: The script finds the change in the history of the installer checkout (public, `contents: read`, no credential).
+#
 # The script and the sources come from this repository's `ref` (main by default), by a second checkout, so a fix
 # to the minimum set reaches every caller without a pin to move. This repository's own ci.yml passes its own commit as
 # `ref`, to check a change to the script before it is on main.
@@ -68,14 +72,15 @@ jobs:
             agents/codex-config.toml
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      # #243: the whole history of the public framework (small), for the grace window to find the directive before its
+      # #243: newest change; no sparse checkout, so the historical installers are read from local objects only.
       - name: Checkout the installer of the agency
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: ahrenatechnology/ahrena-framework
           ref: main
           path: .ahrena-framework
-          sparse-checkout: engineering/development/skills/installing-the-agency
-          sparse-checkout-cone-mode: true
+          fetch-depth: 0
           persist-credentials: false
       - name: Checkout the previous installer of the agency
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -100,4 +105,5 @@ jobs:
           git -C .ahrena-framework log -1 --format='installer: ahrena-framework %H'
           python3 .claude-settings-check/.github/scripts/claude_settings_check.py --root . \
             --directive .ahrena-framework/engineering/development/skills/installing-the-agency/scripts/install.py \
-            --directive .ahrena-framework-previous/engineering/development/skills/installing-the-agency/scripts/install.py
+            --directive .ahrena-framework-previous/engineering/development/skills/installing-the-agency/scripts/install.py \
+            --directive-history .ahrena-framework

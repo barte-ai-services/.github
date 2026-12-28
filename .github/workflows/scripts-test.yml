@@ -28,7 +28,8 @@ name: scripts-test
 #     the rounds) and the conditions of the jobs around it, offline;
 #   - argos.yml: the review job runs the ahrena-agents image latest and logs its digest, against a fake docker, offline;
 #   - claude-settings-check.yml, #87: the script, the cases and the workflow's contract; the directive cases run the
-#     installer of ahrena-framework main and, during the switch (#184), the one of the previous pin, by sparse checkouts.
+#     installer of ahrena-framework main and, during the switch (#184), the one of the previous pin; #243: the grace window
+#     against fixture histories, offline, and against the history of ahrena-framework main, fetched whole.
 on:
   pull_request:
     paths:
@@ -265,8 +266,7 @@ jobs:
           repository: ahrenatechnology/ahrena-framework
           ref: main
           path: .ahrena-framework
-          sparse-checkout: engineering/development/skills/installing-the-agency
-          sparse-checkout-cone-mode: true
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -279,4 +279,5 @@ jobs:
       - env:
           AHRENA_INSTALLER: ${{ github.workspace }}/.ahrena-framework/engineering/development/skills/installing-the-agency/scripts/install.py
           AHRENA_PREVIOUS_INSTALLER: ${{ github.workspace }}/.ahrena-framework-previous/engineering/development/skills/installing-the-agency/scripts/install.py
+          AHRENA_HISTORY: ${{ github.workspace }}/.ahrena-framework
         run: python3 -m unittest discover -s .github/scripts -p claude_settings_check_test.py -v
