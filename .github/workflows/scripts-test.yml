@@ -41,7 +41,7 @@ on:
       - ".github/workflows/ahrena-directive-sync.yml"
       - ".github/workflows/agents-sync.yml"
       - ".github/workflows/argos.yml"
-      - ".github/workflows/auto-merge.yml"
+      - ".github/workflows/argos-auto-merge.yml"
       - ".github/workflows/ci.yml"
       - ".github/workflows/claude-settings-check.yml"
       - ".github/workflows/dependency-audit.yml"

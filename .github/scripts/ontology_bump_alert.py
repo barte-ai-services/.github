@@ -1,6 +1,6 @@
 """The alert of a red ontology bump pull request (barte-ai-services/.github#130, parent #128; ADR-0060 of the platform-ontology).
 
-The bump pull request (branch `ci/ontology-pin-bump`, opened by ontology-pin-bump.yml) is merged by the herald (auto-merge.yml)
+The bump pull request (branch `ci/ontology-pin-bump`, opened by ontology-pin-bump.yml) is merged by the herald (argos-auto-merge.yml)
 when the Argos approved its head. This script is the other side: when a required check of that pull request is red, a person
 has to know, and every red is counted. No agent fixes it.
 

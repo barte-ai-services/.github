@@ -1,13 +1,14 @@
 name: dependabot-auto-merge
 
-# Reusable: liga o auto-merge (squash) no PR do dependabot quando a atualização é patch ou minor (#110).
+# Reusable: turns auto-merge (squash) on for a Dependabot pull request when the update is a patch or a minor (#110).
 #
-# O reusable do Argos pula o dependabot[bot], e o auto-merge.yml da org só liga o que o Argos aprovou, então
-# a dependência ficava esperando um clique. Aqui o auto-merge é ligado e o GitHub só mescla quando os checks
-# obrigatórios do ruleset do repositório passam. Major fica de fora e espera revisão, e PR de outro autor é ignorado.
+# A Dependabot pull request gets no code review of its own, so without this workflow an update waited for someone
+# to click. Here auto-merge is turned on, and GitHub merges only once the required checks of the repository's
+# ruleset pass. A major update is left out and waits for review; a pull request by any other author is ignored.
 #
-# Ativação no repo chamador (.github/workflows/dependabot-auto-merge.yml). O gatilho é pull_request_target, porque o
-# token de um pull_request do dependabot é somente leitura. O workflow não faz checkout nem roda código do PR.
+# Activation in the calling repository (.github/workflows/dependabot-auto-merge.yml). The trigger is
+# pull_request_target, because the token of a Dependabot pull_request is read-only. The workflow checks nothing
+# out and runs no code of the pull request.
 #   on:
 #     pull_request_target:
 #       types: [opened, reopened, synchronize]
@@ -19,7 +20,7 @@ name: dependabot-auto-merge
 #       if: github.event.pull_request.user.login == 'dependabot[bot]'
 #       uses: barte-ai-services/.github/.github/workflows/dependabot-auto-merge.yml@<sha>
 #
-# O repositório precisa de allow_auto_merge ligado; sem ele o passo avisa e o PR espera um humano.
+# The repository needs allow_auto_merge on; without it the step warns and the pull request waits for a person.
 
 on:
   workflow_call:

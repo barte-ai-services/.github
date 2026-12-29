@@ -464,7 +464,7 @@ def selects(case: Json) -> str:
 
 
 class BumpPullRequestSelection(unittest.TestCase):
-    """#130/AC-1: the herald (auto-merge.yml) chooses the bump pull request, by the rule of argos_merge_gate.py, on real comments."""
+    """#130/AC-1: the herald (argos-auto-merge.yml) chooses the bump pull request, by the rule of argos_merge_gate.py, on real comments."""
 
     def test_a_bump_pr_with_the_ci_argos_approve_on_its_head_is_chosen(self) -> None:
         # guild#393, for #130: author argos-by-ahrena[bot], branch ci/ontology-pin-bump; the comment is the one the CI Argos published

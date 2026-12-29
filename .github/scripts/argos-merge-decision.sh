@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The answer of argos_merge_gate.py for a pull request, with what was said about the commits its head carries over.
-# The merge job of argos.yml and auto-merge.yml both ask through this script, and not the gate directly.
+# The merge job of argos.yml and argos-auto-merge.yml both ask through this script, and not the gate directly.
 #
 # When the head is a clean merge of the default branch ("Update branch"), it says nothing new about the pull request:
 # what a review said about the commit before it still holds, also when the CI Argos has already approved the new head.

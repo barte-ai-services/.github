@@ -444,7 +444,7 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
 
-      # A head that differs from the last reviewed head only by merges of the base (auto-merge.yml updates the
+      # A head that differs from the last reviewed head only by merges of the base (argos-auto-merge.yml updates the
       # branch of a PR behind main) inherits the opinion: a new review would only swap one opinion for another on
       # the same code. "Only merges of the base" is checked commit by commit, from the head down the first
       # parents to the reviewed commit: each is a merge whose second parent is in the base, and whose tree is the

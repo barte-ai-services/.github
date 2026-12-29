@@ -2,7 +2,7 @@
 """Whether a bot may merge a pull request (barte-ai-services/.github#116, #168).
 
 One rule for the two bots that merge: the merge job of the reusable argos.yml (argos-by-ahrena) and
-auto-merge.yml (herald-barte). It allows a merge only when all of this holds for the current head:
+argos-auto-merge.yml (herald-barte). It allows a merge only when all of this holds for the current head:
 - the pull request is open, not a draft, not from a fork, at the head the caller read, based on the
   repository's default branch, and without argos:hold;
 - no one else edited or deleted a comment of the CI Argos, and its newest review approves that head with
