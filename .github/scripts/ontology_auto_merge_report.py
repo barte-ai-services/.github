@@ -1,6 +1,6 @@
 """Which callers of the ontology bump have `allow_auto_merge` off (barte-ai-services/.github#130).
 
-The herald (auto-merge.yml) enables auto-merge only in a repository that allows it, so the bump pull request of a caller that
+The herald (argos-auto-merge.yml) enables auto-merge only in a repository that allows it, so the bump pull request of a caller that
 does not stays open, green and approved, until a person clicks. This only reports. It changes no setting and writes nothing:
 the template (barte-ai-platform) has the setting off on purpose, by .github/platform-repos.json of the infra, and turning it
 on is a decision of its own.

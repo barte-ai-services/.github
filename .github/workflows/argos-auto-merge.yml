@@ -1,4 +1,4 @@
-name: auto-merge
+name: argos-auto-merge
 
 # Liga o auto-merge nos PRs abertos da org que o Argos aprovou, para que um PR aprovado e com o CI verde
 # entre na main sem ninguém clicar (barte-ai-services/infra#183). O ruleset de cada repo exige só os
@@ -45,7 +45,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: auto-merge
+  group: argos-auto-merge
   cancel-in-progress: false
 
 jobs:

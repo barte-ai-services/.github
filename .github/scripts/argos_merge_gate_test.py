@@ -1,7 +1,7 @@
 """No bot merges a pull request the Argos, or a person, has not released (#116, #168, #173).
 
 Runs argos_merge_gate.py, the merge job of .github/workflows/argos.yml and the herald's step of
-.github/workflows/auto-merge.yml, read as text, against the fake `gh` of argos-merge-gate-fake/.
+.github/workflows/argos-auto-merge.yml, read as text, against the fake `gh` of argos-merge-gate-fake/.
 Standard library only; needs bash and jq on the PATH.
 
     python3 -m unittest discover -s .github/scripts -p argos_merge_gate_test.py -v
@@ -39,7 +39,7 @@ STRICTER = {
     "ac3-ci-approve-on-head": "wait", "ac3-session-approve-full-sha": "wait", "ac3-session-approve-on-head": "wait",
     "ac4-session-approve-old-head": "wait",
 }
-HERALD = (HERE.parent / "workflows" / "auto-merge.yml").read_text(encoding="utf-8")
+HERALD = (HERE.parent / "workflows" / "argos-auto-merge.yml").read_text(encoding="utf-8")
 HERALD_STEP = "- name: liga o auto-merge nos PRs abertos"
 MERGE_STEP = "- name: Merges only what the gate allows"
 REVIEW_STEP = "- name: o Argos lê o PR"
@@ -919,14 +919,14 @@ class ReusableMerge(Forge):
 class ReusableHold(unittest.TestCase):
     def test_the_reusable_never_adds_or_removes_the_hold(self) -> None:
         """#116/AC-3: argos:hold is a person's label. The verdict script still puts back one a non-admin removed."""
-        for name, text in {"argos.yml": TEXT, "auto-merge.yml": HERALD}.items():
+        for name, text in {"argos.yml": TEXT, "argos-auto-merge.yml": HERALD}.items():
             with self.subTest(name):
                 code = "\n".join(line for line in text.splitlines() if not line.strip().startswith("#"))
                 for call in ("argos:hold", "gh pr edit", "gh label", "--remove-label", "DELETE"):
                     self.assertNotIn(call, code)
                 # The herald's label for a head that no second review could read; argos.yml adds none to
                 # the PR. Its follow-ups job makes the follow-ups' own label in the repository, after the merge.
-                labels = 1 if name == "auto-merge.yml" else 0
+                labels = 1 if name == "argos-auto-merge.yml" else 0
                 on_the_pr = code.split("\n  follow-ups:\n", 1)[0]
                 self.assertEqual(on_the_pr.count("/labels"), labels)
                 self.assertEqual(code.count("/labels\" -f 'labels[]=argos:second-review'"), labels)
@@ -1023,7 +1023,7 @@ class Publish(Forge):
 
 
 class Herald(Forge):
-    """The step of auto-merge.yml."""
+    """The step of argos-auto-merge.yml."""
 
     def sweep(self, given: Json, author: str = "writer") -> tuple[list[str], str]:
         given = copy.deepcopy(given)

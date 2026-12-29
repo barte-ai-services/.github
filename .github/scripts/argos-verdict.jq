@@ -1,4 +1,4 @@
-# Decides whether auto-merge.yml may enable auto-merge on a PR (barte-ai-services/.github#56).
+# Decides whether argos-auto-merge.yml may enable auto-merge on a PR (barte-ai-services/.github#56).
 #
 # Input: {pr, head, app, writers, labels, comments}
 #   pr        the PR number
