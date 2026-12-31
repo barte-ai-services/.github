@@ -11,6 +11,13 @@ name: handbook-check
 # The check fails when the file has no block, or when the block differs from the source. A stale block becomes a
 # red pull request, not an AI following an old rule. The fix is to copy the source block again (the Forge does it).
 #
+# #264: the grace window. A version of the block that main replaced less than 72 hours ago still passes, with a
+# `::warning` naming the commit that replaced it and the hours left; from 72 hours on it fails. Each version counts from
+# the moment it was replaced, so a second change does not shorten the window. A block that was never the source fails at
+# once. Only a block that differs from the source pays for this: the step then clones the public history of this
+# repository, with no credential and no permission beyond `contents: read`, and runs .github/scripts/handbook_grace.py
+# from that clone. A history that cannot be read fails, and the error says so.
+#
 # Ativação no repo chamador (.github/workflows/ci.yml, as a job):
 #   handbook:
 #     uses: barte-ai-services/.github/.github/workflows/handbook-check.yml@main
@@ -19,7 +26,8 @@ name: handbook-check
 #
 # #187: barte-ai-services/.github itself passes `source_path: agents/handbook-block.md`, and compares its AGENTS.md
 # against the block of the same commit; otherwise a pull request that changes the block would be red until it is on
-# main. Every other repository leaves it empty and compares against main, as before.
+# main. Every other repository leaves it empty and compares against main, as before. With `source_path` the comparison is
+# exact, with no grace window (#264).
 
 on:
   workflow_call:
@@ -39,6 +47,7 @@ permissions:
 jobs:
   handbook:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -46,11 +55,13 @@ jobs:
             ${{ inputs.file }}
             ${{ inputs.source_path }}
           sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: The block matches agents/handbook-block.md
         env:
           FILE: ${{ inputs.file }}
           SOURCE: https://raw.githubusercontent.com/barte-ai-services/.github/main/agents/handbook-block.md
           SOURCE_PATH: ${{ inputs.source_path }}
+          HISTORY: https://github.com/barte-ai-services/.github.git
         run: |
           set -euo pipefail
           if [ -n "$SOURCE_PATH" ]; then
@@ -72,8 +83,36 @@ jobs:
             echo "::error file=$FILE::$FILE has no handbook block. Copy agents/handbook-block.md from barte-ai-services/.github into it."
             exit 1
           fi
-          if ! diff -u expected.md actual.md; then
+          if cmp -s expected.md actual.md; then
+            echo "The handbook block in $FILE is current."
+            exit 0
+          fi
+          # The diff carries the caller's text: the runner obeys none of its lines until the random token.
+          resume=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+          echo "::stop-commands::$resume"
+          diff -u expected.md actual.md || true
+          echo "::$resume::"
+          if [ -n "$SOURCE_PATH" ]; then
             echo "::error file=$FILE::The handbook block in $FILE is stale. Copy agents/handbook-block.md from barte-ai-services/.github over it."
             exit 1
           fi
-          echo "The handbook block in $FILE is current."
+          # The grace window (#264). No git configuration, so no credential, reaches the clone.
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+          tmp=$(mktemp -d)
+          read_history() {
+            rm -rf "$tmp/history.git"
+            git -C "$tmp" -c http.lowSpeedLimit=1 -c http.lowSpeedTime=20 clone -q --bare --single-branch --branch main \
+              --filter=blob:none "$HISTORY" history.git || return 1
+            git -C "$tmp/history.git" show HEAD:.github/scripts/handbook_grace.py > "$tmp/handbook_grace.py"
+          }
+          for attempt in 1 2 3 4 5; do
+            if read_history; then
+              code=0
+              python3 -I "$tmp/handbook_grace.py" --history "$tmp/history.git" --block actual.md --file "$FILE" || code=$?
+              exit "$code"
+            fi
+            echo "Attempt $attempt to read the history of barte-ai-services/.github failed."
+            sleep "$((attempt * 3))"
+          done
+          echo "::error file=$FILE::The handbook block in $FILE is not the current one, and the history of barte-ai-services/.github could not be read to tell whether it is still inside the 72-hour window. Run the job again. Copy agents/handbook-block.md from barte-ai-services/.github over it."
+          exit 1

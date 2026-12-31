@@ -42,7 +42,7 @@ jobs:
 | `block` | sim | | O nome do bloco, `handbook` ou `ontology`. Só aceita `^[a-z0-9-]+$`. |
 | `file` | não | `AGENTS.md` | O arquivo de instruções que carrega o bloco. |
 
-O `handbook-check.yml` continua como está e confere só o bloco do handbook. O `agents-block-check.yml` com `block: handbook` confere o mesmo, pelo mesmo script.
+O `handbook-check.yml` confere só o bloco do handbook, com uma janela: uma versão que saiu da `main` há menos de 72 horas ainda passa, com um aviso que diz o commit que a substituiu e as horas que faltam. O `agents-block-check.yml` com `block: handbook` confere o mesmo bloco, pelo script abaixo e sem a janela.
 
 ### `agents-sync.yml`
 

@@ -265,6 +265,7 @@ class History(GraceCase):
         empty = self.base / "empty"
         empty.mkdir()
         git(empty, "init", "-q", "-b", "main")
+        git(empty, "commit", "-q", "--allow-empty", "-m", "a main that never held the block")
         carried = self.base / "actual.md"
         carried.write_text(block("one"), encoding="utf-8")
         for repository in (empty, self.base / "missing"):
