@@ -6,6 +6,10 @@ name: ahrena-directive-sync
 # regenerated; this workflow opens that change for them, once an hour, and the grace window of claude-settings-check.yml
 # (P2a) keeps them green while the pull request is reviewed and merged.
 #
+# The same issue and pull request keep the `barte:handbook` block of AGENTS.md equal to agents/handbook-block.md of this
+# run's commit (#266), in every repository that holds that block, whether or not it declares `ahrena`; one that does not
+# never has its `ahrena:agency` block touched. handbook-check.yml has its own 72-hour window (#264).
+#
 # For each stale repository (docs/ahrena-directive-sync.md has the whole contract):
 #   - one open issue, reused across runs: Issue Type `Task`, the repository's labels that fit, the org project
 #     `Barte AI Services` with Status, Frente, Priority, Origem da demanda, Motivação and Stage set, read back and the
@@ -13,7 +17,8 @@ name: ahrena-directive-sync
 #   - one pull request from `chore/<issue>-ahrena-directive-sync`, `Closes #<issue>`, with the issue's labels and in the
 #     same project, whose one commit, on the tip of the default branch, replaces only the text between the markers in
 #     CLAUDE.md and AGENTS.md. A later run moves that branch and updates that pull request; it never opens a second one.
-#     A current repository gets neither. A file with no block is left alone and reported.
+#     Its title and body name the blocks it changes. A current repository gets neither. A file without a block, or with it
+#     repeated or malformed, is left alone and reported.
 #   - a repository that fails does not stop the others; each failure is one `::error`, the step summary lists every
 #     repository, and the run ends red.
 #
@@ -25,16 +30,17 @@ name: ahrena-directive-sync
 #     the code of the grace window). What leaves the job is data: the framework commit and the block per file, as one
 #     JSON output.
 #   - `sync` is the only job that references the App key. It runs no code of a caller and no code of the framework: its
-#     one checkout is this repository's own .github/scripts, at the commit of this run, and its one script is
-#     ahrena_directive_sync.py. It reads the output of `render` from the environment and validates it as data (one
+#     one checkout is this repository's own .github/scripts and agents, at the commit of this run, and its one script is
+#     ahrena_directive_sync.py. That checkout brings the history of commits (no file contents) so that the texts name the
+#     last commit that changed agents/handbook-block.md, which stays the same when main moves. It reads the output of `render` from the environment and validates it as data (one
 #     marker-delimited block per instruction file, a 40-hex commit) before using it as text. It mints an installation
 #     token of the organization's App herald-barte (decision D1 of #243; app id: org variable RELEASE_APP_ID, key: org
 #     secret RELEASE_APP_PRIVATE_KEY), for the organization, and passes it to the script by the environment, never argv.
 #     The commit is made through the git data API (blobs, tree, commit, ref), so GitHub signs it as the App; git never
 #     commits or pushes. The App has no `workflows` permission and needs none: only CLAUDE.md and AGENTS.md change.
 #   - The project: adding an issue or a pull request to the org project needs the App's organization permission
-#     Projects: read and write (`organization_projects`). The first mint asks for it; while the installation lacks it,
-#     that mint fails, a second one without it runs, and every stale repository fails naming the permission, with no
+#     Projects: read and write (`organization_projects`), granted on 2026-12-31. The first mint asks for it; if the
+#     installation ever loses it, that mint fails, a second one without it runs, and every stale repository fails naming the permission, with no
 #     issue opened. A dry run reports the same as a failed precondition.
 #
 # Triggers: the hourly schedule, and workflow_dispatch with `repository` (only that one) and `dry-run` (list each
@@ -102,13 +108,16 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Checkout this repository's scripts
+      - name: Checkout this repository's scripts and handbook block
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           path: .directive-sync
-          sparse-checkout: .github/scripts
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/scripts
+            agents
           persist-credentials: false
-      # The first mint asks for the org project; while the installation lacks organization_projects it fails, and the
+      # The first mint asks for the org project; if the installation lacks organization_projects it fails, and the
       # second mint runs without it, so the script can still report every repository (each stale one fails, naming it).
       - name: Token of the herald-barte app, with the organization's projects
         id: app
@@ -147,4 +156,4 @@ jobs:
         run: |
           set -euo pipefail
           python3 -E -s "$GITHUB_WORKSPACE/.directive-sync/.github/scripts/ahrena_directive_sync.py" sync \
-            --org barte-ai-services --summary "$GITHUB_STEP_SUMMARY"
+            --org barte-ai-services --handbook "$GITHUB_WORKSPACE/.directive-sync/agents/handbook-block.md" --summary "$GITHUB_STEP_SUMMARY"
