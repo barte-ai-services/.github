@@ -144,7 +144,7 @@ class FakeForge:
 
     def commit_info(self, repo: str, sha: str) -> ads.Commit:
         commit = self.commits[sha]
-        return ads.Commit(sha, commit.parents, commit.author, commit.verified)
+        return ads.Commit(sha, commit.parents, commit.author, commit.verified, commit.message)
 
     def labels(self, repo: str) -> list[str]:
         return list(self.repos[repo].labels)
@@ -175,7 +175,7 @@ class FakeForge:
         issue = self.repos[repo].issues[number]
         projects = [ads.PROJECT_NUMBER] if issue["node"] in self.project_items else []
         kind = None if self.drop_type_on_read else issue["type"]
-        return ads.IssueState(number, issue["node"], kind, list(issue["labels"]), projects)
+        return ads.IssueState(number, issue["node"], issue["body"], kind, list(issue["labels"]), projects)
 
     def project(self, org: str, number: int) -> ads.Project:
         if not self.project_readable:
@@ -213,10 +213,10 @@ class FakeForge:
         assert branch in self.repos[repo].branches
         self.repos[repo].branches[branch] = sha
 
-    def find_open_pull(self, repo: str, branch: str) -> ads.Item | None:
+    def find_open_pull(self, repo: str, branch: str) -> ads.Pull | None:
         for number, pull in self.repos[repo].pulls.items():
             if pull["state"] == "open" and pull["head"] == branch:
-                return ads.Item(number, pull["node"])
+                return ads.Pull(number, pull["node"], pull["title"], pull["body"])
         return None
 
     def create_pull(self, repo: str, branch: str, base: str, title: str, body: str) -> ads.Item:
