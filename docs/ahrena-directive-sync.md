@@ -1,7 +1,14 @@
-# Sincronização da diretiva do Ahrena
+# Sincronização da diretiva do Ahrena e do bloco do handbook
 
-O workflow `.github/workflows/ahrena-directive-sync.yml` deste repositório mantém em dia o bloco `ahrena:agency` dos
-repositórios da organização ([barte-ai-services/.github#243](https://github.com/barte-ai-services/.github/issues/243), parte P2b).
+O workflow `.github/workflows/ahrena-directive-sync.yml` deste repositório mantém em dia dois blocos dos repositórios da
+organização: o `ahrena:agency` ([barte-ai-services/.github#243](https://github.com/barte-ai-services/.github/issues/243),
+parte P2b) e o `barte:handbook` ([barte-ai-services/.github#266](https://github.com/barte-ai-services/.github/issues/266)).
+Cada repositório recebe no máximo uma issue e um pull request, com os dois blocos juntos.
+
+| Bloco | Arquivos | Fonte | Quem recebe |
+| --- | --- | --- | --- |
+| `ahrena:agency` | `CLAUDE.md` e `AGENTS.md` | o instalador da `main` do `ahrenatechnology/ahrena-framework` | quem declara o marketplace `ahrena` em `.claude/settings.json` |
+| `barte:handbook` | `AGENTS.md` | o `agents/handbook-block.md` do commit da própria execução | quem já tem o bloco, declare ou não o `ahrena` |
 
 ## O problema que ele resolve
 
@@ -13,6 +20,10 @@ Quando o framework muda o texto da diretiva, todos os repositórios ficam desatu
 A janela de 72 horas do `claude-settings-check.yml` (parte P2a, [docs/claude-settings.md](claude-settings.md)) segura o
 check verde nesse intervalo. Este workflow abre a correção: em até uma hora depois da mudança, cada repositório desatualizado
 recebe uma issue e um pull request que trocam só o bloco.
+
+Com o bloco do handbook acontece o mesmo: o `handbook-check.yml` compara o `AGENTS.md` de cada repositório com o
+`agents/handbook-block.md` da `main`, e uma mudança nele deixa todos desatualizados. Esse check não tem janela: fica vermelho
+até o pull request da sincronização entrar.
 
 ## Quando roda
 
@@ -29,9 +40,10 @@ rodando).
 
 Para cada repositório que o App `herald-barte` alcança, fora os arquivados:
 
-1. **Não declara o `ahrena`** em `.claude/settings.json`: fica de fora (`skipped`).
-2. **Bloco em dia** em `CLAUDE.md` e `AGENTS.md`: nada é aberto (`current`).
-3. **Bloco desatualizado** em pelo menos um dos dois:
+1. **Não declara o `ahrena`** em `.claude/settings.json`: só o bloco do handbook é conferido, e o `ahrena:agency` nunca é
+   tocado. Sem um bloco do handbook que se possa ler, fica de fora (`skipped`).
+2. **Blocos em dia**: nada é aberto (`current`).
+3. **Pelo menos um bloco desatualizado**:
    1. **A issue.** Reaproveita a issue aberta pelo App que traz o marcador `<!-- ahrena-directive-sync -->` no corpo, ou
       abre uma, completa (decisão D2 da #243):
       - Issue Type `Task`;
@@ -42,20 +54,29 @@ Para cada repositório que o App `herald-barte` alcança, fora os arquivados:
 
       Depois a issue é lida de novo. Sem o tipo, sem labels ou fora do projeto, o repositório falha e nenhum pull request é
       aberto.
-   2. **O pull request.** Da branch `chore/<issue>-ahrena-directive-sync` para a branch padrão, com título e commit
-      `chore(agency): sync the Ahrena directive from ahrena-framework <sha curto>`, corpo com `Closes #<issue>`, o commit do
-      framework e o aviso de que só o bloco mudou, as labels da issue e o mesmo projeto.
+   2. **O pull request.** Da branch `chore/<issue>-ahrena-directive-sync` para a branch padrão, com as labels da issue e o
+      mesmo projeto. O título, o commit e o corpo dizem só os blocos que mudam, com o commit da fonte de cada um:
+      - `chore(agency): sync the Ahrena directive from ahrena-framework <sha curto>`;
+      - `chore(agency): sync the handbook block from barte-ai-services/.github <sha curto>`;
+      - `chore(agency): sync the Ahrena directive <sha curto> and the handbook block <sha curto>`.
+
+      O commit citado para o handbook é o último que mudou o `agents/handbook-block.md`, e não a ponta da `main`: outra
+      mudança neste repositório não gera commit nem texto novo nos pull requests abertos.
    3. **O commit.** Um só, em cima da ponta da branch padrão, que troca só o texto entre os marcadores de `CLAUDE.md` e
       `AGENTS.md`; nada fora deles e nenhum outro arquivo. É criado pela API de dados do git (blobs, tree, commit, ref), e
-      por isso o GitHub o assina como o App. Um commit que volta sem assinatura não é publicado. O git não roda.
+      por isso o GitHub o assina como o App. Um commit que volta sem assinatura não é publicado. O git só lê o histórico do
+      `agents/handbook-block.md`.
 4. **Uma execução seguinte** com o pull request aberto move a mesma branch para um commit novo sobre a branch padrão atual
    (quando a branch padrão ou o bloco mudou) e atualiza o mesmo pull request. Não abre segunda issue nem segundo pull
    request. A branch só é movida enquanto o commit da ponta é do App; um commit de outra pessoa nela faz o repositório falhar
    sem sobrescrever nada. Os campos do projeto só são preenchidos na issue que a própria execução abriu: na issue
-   reaproveitada e no pull request, o que uma pessoa ou a automação do projeto mudou (Status, Priority) fica como está.
+   reaproveitada e no pull request, o que uma pessoa ou a automação do projeto mudou (Status, Priority) fica como está. O
+   corpo da issue reaproveitada também não é reescrito: ele conta o que havia quando ela foi aberta, e o corpo do pull
+   request diz o que muda agora.
 
 Um arquivo sem o bloco, com o bloco repetido ou malformado, ausente, ou que não é um arquivo comum (um link simbólico para
-`AGENTS.md`, por exemplo) fica como está, e o resumo diz isso.
+`AGENTS.md`, por exemplo) fica como está, e o resumo diz isso. O workflow nunca cria um bloco. No do handbook, um marcador
+que divide a linha com outro texto conta como malformado, porque o `handbook-check.yml` compara linhas inteiras.
 
 Um repositório que falha não para os outros. Cada falha é uma linha `::error`, o resumo da execução lista todos os
 repositórios e o que foi feito em cada um, e a execução termina vermelha se algum falhou.
@@ -74,11 +95,12 @@ um runner.
 | Job | O que roda | O que tem |
 | --- | --- | --- |
 | `render` | o `install.py` do `ahrenatechnology/ahrena-framework` na `main`, numa pasta vazia, com `HOME` vazio (o `claude_settings_check.render` da janela de 72 horas) | nenhum secret; checkout com `persist-credentials: false`; o `github.token` só de leitura, que nenhum passo recebe |
-| `sync` | só o `ahrena_directive_sync.py` deste repositório, no commit da execução | o token do App `herald-barte`, pelo ambiente, nunca por argumento |
+| `sync` | só o `ahrena_directive_sync.py` deste repositório, no commit da execução, que também traz o `agents/handbook-block.md` | o token do App `herald-barte`, pelo ambiente, nunca por argumento |
 
 O que sai do `render` é dado: o commit do framework e o bloco de cada arquivo, num JSON. O `sync` valida esse JSON antes de
 usar (um commit de 40 hexadecimais, um único bloco delimitado pelos marcadores em cada arquivo, só `CLAUDE.md` e
-`AGENTS.md`) e o trata como texto, nunca como código.
+`AGENTS.md`) e o trata como texto, nunca como código. O `agents/handbook-block.md` passa pela mesma conferência: exatamente
+um bloco, de tamanho limitado, ou a execução para antes de abrir qualquer coisa.
 
 No dry run, o diff traz texto dos repositórios; ele é impresso entre `::stop-commands::` e o token que o encerra, sorteado a
 cada execução, para que nenhuma linha dele vire comando do workflow.
@@ -92,7 +114,8 @@ para a organização com `contents`, `issues` e `pull_requests` de escrita (de l
 O App não tem a permissão `workflows` e não precisa dela: só `CLAUDE.md` e `AGENTS.md` mudam.
 
 **Projetos.** Pôr a issue e o pull request no projeto da organização exige a permissão de organização do App
-**Projects: read and write** (`organization_projects`). A instalação do `herald-barte` não a tem hoje. Enquanto não tiver:
+**Projects: read and write** (`organization_projects`). A instalação do `herald-barte` a tem desde 31/12/2026. Se um dia ela
+faltar:
 
 - a primeira emissão do token, que pede `organization_projects`, falha, e uma segunda, sem ela, roda no lugar;
 - cada repositório desatualizado falha com um `::error` que nomeia a permissão, e nenhuma issue é aberta, porque ela nasceria

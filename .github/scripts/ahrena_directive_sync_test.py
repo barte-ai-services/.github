@@ -23,7 +23,7 @@ import urllib.error
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -44,6 +44,7 @@ HANDBOOK_START, HANDBOOK_END = "<!-- barte:handbook:start -->", "<!-- barte:hand
 HANDBOOK_OLD = f"{HANDBOOK_START}\nhandbook\n{HANDBOOK_END}"
 HANDBOOK_NEW = f"{HANDBOOK_START}\n## New handbook\n\nThe text of agents/handbook-block.md now.\n{HANDBOOK_END}"
 RENDERED = ads.Rendered(COMMIT, {"CLAUDE.md": NEW, "AGENTS.md": NEW})
+SOURCES = ads.Sources(RENDERED, ads.Rendered("b" * 40, {"AGENTS.md": HANDBOOK_OLD}))
 SETTINGS = json.dumps({"extraKnownMarketplaces": {"ahrena": {"source": {"source": "github", "repo": "x/y", "ref": "main"}}}})
 LABELS = ["ci 🏗️", "documentation 📃", "bug", "enhancement"]
 FIELDS = {name: ads.Field(f"F_{index}", {option: f"O_{index}_{option}" for option in (wanted, "Other")})
@@ -237,7 +238,7 @@ def stale_forge() -> FakeForge:
 def run(forge: FakeForge, dry_run: bool = False, only: str = "") -> tuple[list[ads.Outcome], str]:
     out = io.StringIO()
     with redirect_stdout(out):
-        outcomes = ads.sync_all(forge, ORG, RENDERED, only=only, dry_run=dry_run)
+        outcomes = ads.sync_all(forge, ORG, SOURCES, only=only, dry_run=dry_run)
     return outcomes, out.getvalue()
 
 
@@ -459,7 +460,7 @@ class OpensIssueAndPull(unittest.TestCase):
             summary = Path(tmp) / "summary.md"
             out = io.StringIO()
             with redirect_stdout(out):
-                code = ads.run_sync(forge, ORG, RENDERED, only="", dry_run=False, summary=summary)
+                code = ads.run_sync(forge, ORG, SOURCES, only="", dry_run=False, summary=summary)
             self.assertEqual(code, 1)
             self.assertEqual(out.getvalue().count("::error"), 1)
             text = summary.read_text(encoding="utf-8")
@@ -602,7 +603,7 @@ class Main(unittest.TestCase):
         forge = stale_forge()
         for only in ("missing", "../x", "other-org/stale", "a b"):
             with self.subTest(only=only), redirect_stdout(io.StringIO()):
-                self.assertEqual(ads.run_sync(forge, ORG, RENDERED, only=only, dry_run=False, summary=None), 2 if only != "missing" else 1)
+                self.assertEqual(ads.run_sync(forge, ORG, SOURCES, only=only, dry_run=False, summary=None), 2 if only != "missing" else 1)
         self.assertEqual(forge.writes, [])
 
     def test_sync_refuses_to_run_without_its_inputs(self) -> None:
@@ -610,13 +611,13 @@ class Main(unittest.TestCase):
             env = self.env()
             del env[missing]
             with self.subTest(missing=missing), redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(ads.main(["sync", "--org", ORG], env=env, forge=FakeForge()), 2)
+                self.assertEqual(ads.main(["sync", "--org", ORG, "--handbook", str(REPO / "agents" / "handbook-block.md")], env=env, forge=FakeForge()), 2)
             self.assertNotIn("t0ken-for-tests", out.getvalue())
 
     def test_dry_run_is_read_from_the_environment(self) -> None:
         forge = stale_forge()
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(ads.main(["sync", "--org", ORG], env=self.env(DRY_RUN="true"), forge=forge), 0)
+            self.assertEqual(ads.main(["sync", "--org", ORG, "--handbook", str(REPO / "agents" / "handbook-block.md")], env=self.env(DRY_RUN="true"), forge=forge), 0)
         self.assertEqual(forge.writes, [])
 
 
@@ -635,7 +636,7 @@ class Result:
     source: str
 
 
-def sync_from(forge: FakeForge, handbook: str = f"{HANDBOOK_NEW}\n", dry_run: bool = False, later_commit: bool = False) -> Result:
+def sync_from(forge: FakeForge, handbook: str = f"{HANDBOOK_NEW}\n", dry_run: bool = False, later_commits: tuple[str, ...] = ()) -> Result:
     """The `sync` command as the workflow runs it, against a checkout whose agents/handbook-block.md is `handbook`."""
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "source"
@@ -646,8 +647,8 @@ def sync_from(forge: FakeForge, handbook: str = f"{HANDBOOK_NEW}\n", dry_run: bo
         git(repo, "add", ".")
         git(repo, "commit", "-qm", "the handbook block")
         source = git(repo, "rev-parse", "HEAD")
-        if later_commit:
-            git(repo, "commit", "-q", "--allow-empty", "-m", "something else")
+        for message in later_commits:
+            git(repo, "commit", "-q", "--allow-empty", "-m", message)
         summary = Path(tmp) / "summary.md"
         summary.touch()
         env = {"GH_TOKEN": "t0ken-for-tests", "APP_SLUG": "example-app", "RENDERED": json.dumps({"commit": COMMIT, "blocks": RENDERED.blocks}),
@@ -826,14 +827,14 @@ class HandbookOpenSync(unittest.TestCase):
         sync_from(forge)
         before = dict(synced(forge)[0])
         forge.writes.clear()
-        self.assertEqual(sync_from(forge, later_commit=True).code, 0)
+        self.assertEqual(sync_from(forge, later_commits=("something else",)).code, 0)
         self.assertEqual(synced(forge)[0], before)
         for write in ("create_commit", "move_branch", "create_issue", "create_pull"):
             self.assertNotIn((write, "caller"), forge.writes)
 
 
 class HandbookLeftAlone(unittest.TestCase):
-    CASES: dict[str, tuple[str | ads.Entry, str]] = {
+    CASES: ClassVar[dict[str, tuple[str | ads.Entry, str]]] = {
         "missing": ("# A\n", "no barte:handbook block"),
         "repeated": (f"{HANDBOOK_OLD}\n\n{HANDBOOK_OLD}\n", "barte:handbook block repeated or malformed"),
         "no end": (f"{HANDBOOK_START}\nhandbook\n", "barte:handbook block repeated or malformed"),

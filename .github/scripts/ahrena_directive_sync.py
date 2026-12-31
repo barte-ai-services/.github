@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keeps the `ahrena:agency` directive block current in every repository of the organization (barte-ai-services/.github#243, P2b).
+"""Keeps the `ahrena:agency` and `barte:handbook` blocks current in every repository of the organization (barte-ai-services/.github#243, P2b, and #266).
 
 Stdlib only. ahrena-directive-sync.yml runs it in two jobs that never share a runner:
 
@@ -9,23 +9,26 @@ Stdlib only. ahrena-directive-sync.yml runs it in two jobs that never share a ru
         window), and writes `commit=<sha>` and `rendered=<json>` to FILE. The JSON is data: the framework commit and, per
         instruction file, the block between `<!-- ahrena:agency:start -->` and `<!-- ahrena:agency:end -->`.
 
-    ahrena_directive_sync.py sync --org ORG [--summary FILE]
+    ahrena_directive_sync.py sync --org ORG --handbook FILE [--summary FILE]
         In the `sync` job, the only one with the App token, and with no code of a caller or of the framework: reads
         RENDERED (that JSON, validated as data), GH_TOKEN and APP_SLUG (the herald-barte installation token and slug),
-        ONLY_REPOSITORY (optional) and DRY_RUN from the environment. For each repository the installation reaches whose
-        `.claude/settings.json` declares the `ahrena` marketplace and whose CLAUDE.md or AGENTS.md holds a block that
-        differs from the rendered one:
+        ONLY_REPOSITORY (optional) and DRY_RUN from the environment, and FILE, the agents/handbook-block.md of this
+        run's own checkout: exactly one `barte:handbook` block, or exit 2. The commit named for it is the last one that
+        changed FILE, so the checkout needs its history. Which block a repository gets is decided per block:
+          - `ahrena:agency`, in CLAUDE.md and AGENTS.md: when `.claude/settings.json` declares the `ahrena` marketplace;
+          - `barte:handbook`, in AGENTS.md: whenever the file holds that one block. Without `ahrena`, only this block.
+        For each repository the installation reaches with one of its blocks different from the source:
           1. one open issue, reused when there is one (found by a marker in its body, opened by the App): Issue Type
              `Task`, the repository's labels among LABEL_CANDIDATES, the org project PROJECT_NUMBER with PROJECT_FIELDS;
              then read back, and the repository fails when the type, the labels or the project are missing;
           2. one pull request from `chore/<issue>-ahrena-directive-sync` against the default branch, `Closes #<issue>`,
              with the issue's labels and in the same project, whose one commit, on the tip of the default branch,
              replaces only the text between the markers. The commit is made through the git data API, so GitHub signs it
-             as the App; an unsigned answer is never published. git is never run.
+             as the App; an unsigned answer is never published. git only reads the history of FILE.
           3. a later run updates the same pull request (its branch moves to a new commit on the current default branch
              when either changed) and opens no second issue or pull request. A current repository gets neither.
-        A file with no block, or that is not a regular file, is left alone and reported. A repository that fails does
-        not stop the others; each failure is one `::error`, the step summary lists every repository, and the exit is 1.
+        A file without the block, with it repeated or malformed, or that is not a regular file, is left alone and
+        reported; no block is ever created. A repository that fails does not stop the others; each failure is one `::error`, the step summary lists every repository, and the exit is 1.
         With DRY_RUN=true nothing is written: each repository is listed with the diff it would open, and the
         preconditions (a fitting label, the project readable, the branch the App's) are checked.
 
@@ -58,6 +61,9 @@ from typing import Any, Protocol
 START = "<!-- ahrena:agency:start -->"
 END = "<!-- ahrena:agency:end -->"
 INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")
+HANDBOOK_FILE = "AGENTS.md"
+HANDBOOK_SOURCE = "agents/handbook-block.md"
+HANDBOOK_REPOSITORY = "barte-ai-services/.github"
 SETTINGS = ".claude/settings.json"
 MARKETPLACE = "ahrena"
 SKILL = "engineering/development/skills/installing-the-agency"
@@ -111,9 +117,44 @@ class Failure(Exception):
 
 
 @dataclass(frozen=True)
+class Markers:
+    """The two lines that delimit a block. `whole_lines`: a marker that shares its line with other text is malformed."""
+
+    name: str
+    start: str
+    end: str
+    whole_lines: bool = False
+
+
+DIRECTIVE = Markers("ahrena:agency", START, END)
+# handbook-check.yml compares whole lines, so text beside a marker would never pass it
+HANDBOOK = Markers("barte:handbook", "<!-- barte:handbook:start -->", "<!-- barte:handbook:end -->", whole_lines=True)
+BLOCKS = (DIRECTIVE, HANDBOOK)
+
+
+@dataclass(frozen=True)
 class Rendered:
+    """What the callers should hold: the commit the block comes from and the block per instruction file."""
+
     commit: str
     blocks: dict[str, str]
+
+
+@dataclass(frozen=True)
+class Sources:
+    directive: Rendered
+    handbook: Rendered
+
+    def of(self, markers: Markers) -> Rendered:
+        return self.directive if markers == DIRECTIVE else self.handbook
+
+
+@dataclass(frozen=True)
+class Changes:
+    """What one repository's sync writes: each file's old and new text, and the files where each block changes."""
+
+    files: dict[str, tuple[str, str]]
+    blocks: dict[Markers, list[str]]
 
 
 @dataclass(frozen=True)
@@ -204,17 +245,24 @@ class Forge(Protocol):
 # --- the block -----------------------------------------------------------------------------------------------------
 
 
-def region(text: str) -> tuple[int, int] | None:
+def region(text: str, markers: Markers = DIRECTIVE) -> tuple[int, int] | None:
     """Where the one block of `text` starts and ends, or None when there is no block, or more than one, or it is malformed."""
-    if text.count(START) != 1 or text.count(END) != 1:
+    if text.count(markers.start) != 1 or text.count(markers.end) != 1:
         return None
-    start, end = text.find(START), text.find(END)
-    return (start, end + len(END)) if end > start else None
+    start, end = text.find(markers.start), text.find(markers.end) + len(markers.end)
+    if end < start + len(markers.start) or holds_marker(text[start:end], [other for other in BLOCKS if other != markers]):
+        return None
+    alone = text[:start].endswith("\n") or start == 0, text[end:].startswith("\n") or end == len(text)
+    return None if markers.whole_lines and not all(alone) else (start, end)
 
 
-def replace_block(text: str, block: str) -> str | None:
+def holds_marker(text: str, blocks: Sequence[Markers]) -> bool:
+    return any(marker in text for markers in blocks for marker in (markers.start, markers.end))
+
+
+def replace_block(text: str, block: str, markers: Markers = DIRECTIVE) -> str | None:
     """`text` with its block replaced by `block`, and nothing outside the markers touched; None when it has no single block."""
-    found = region(text)
+    found = region(text, markers)
     return None if found is None else text[: found[0]] + block + text[found[1] :]
 
 
@@ -272,6 +320,25 @@ def render_framework(framework: Path) -> Rendered:
     return parse_rendered(json.dumps({"commit": head.stdout.strip(), "blocks": blocks}))
 
 
+def read_handbook(source: Path) -> Rendered:
+    """agents/handbook-block.md of the checkout this run is from, taken as data, and the last commit that changed it.
+
+    That commit, unlike the checkout's HEAD, stays the same while other files change, so the texts stay the same too."""
+    try:
+        with source.open("rb") as handle:
+            text = handle.read(MAX_BLOCK + 1).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise InputError(f"{HANDBOOK_SOURCE} cannot be read") from None
+    block = text.removesuffix("\n")
+    if len(text.encode()) > MAX_BLOCK or text != f"{block}\n" or region(block, HANDBOOK) != (0, len(block)):
+        raise InputError(f"{HANDBOOK_SOURCE} is not one {HANDBOOK.name} block")
+    log = subprocess.run(["git", "-C", str(source.parent), "log", "-1", "--format=%H", "--", source.name], capture_output=True, text=True, check=False)
+    commit = log.stdout.strip()
+    if not SHA.fullmatch(commit):
+        raise InputError(f"the last commit of {HANDBOOK_SOURCE} cannot be read")
+    return Rendered(commit, {HANDBOOK_FILE: block})
+
+
 # --- the texts -----------------------------------------------------------------------------------------------------
 
 
@@ -279,38 +346,57 @@ def branch_for(number: int) -> str:
     return f"chore/{number}-ahrena-directive-sync"
 
 
-def title_for(rendered: Rendered) -> str:
-    return f"chore(agency): sync the Ahrena directive from ahrena-framework {rendered.commit[:7]}"
+def title_for(sources: Sources, changes: Changes) -> str:
+    directive, handbook = sources.directive.commit[:7], sources.handbook.commit[:7]
+    if HANDBOOK not in changes.blocks:
+        return f"chore(agency): sync the Ahrena directive from ahrena-framework {directive}"
+    if DIRECTIVE not in changes.blocks:
+        return f"chore(agency): sync the handbook block from {HANDBOOK_REPOSITORY} {handbook}"
+    return f"chore(agency): sync the Ahrena directive {directive} and the handbook block {handbook}"
 
 
-def issue_title() -> str:
-    return "Sincronizar a diretiva do Ahrena com a main do ahrena-framework"
+def issue_title(changes: Changes) -> str:
+    if HANDBOOK not in changes.blocks:
+        return "Sincronizar a diretiva do Ahrena com a main do ahrena-framework"
+    if DIRECTIVE not in changes.blocks:
+        return f"Sincronizar o bloco do handbook com a main do {HANDBOOK_REPOSITORY}"
+    return "Sincronizar a diretiva do Ahrena e o bloco do handbook"
 
 
-def issue_body(rendered: Rendered, files: Sequence[str]) -> str:
+def issue_body(sources: Sources, changes: Changes) -> str:
+    origins = {DIRECTIVE: f"do que o instalador do `{FRAMEWORK}` escreve hoje", HANDBOOK: f"do `{HANDBOOK_SOURCE}` de `{HANDBOOK_REPOSITORY}`"}
+    stale = "".join(
+        f"- O bloco `{markers.name}` de " + " e ".join(f"`{path}`" for path in files) + f" difere {origins[markers]} (commit `{sources.of(markers).commit}`).\n"
+        for markers, files in changes.blocks.items()
+    )
     return (
-        "O bloco `ahrena:agency` de " + " e ".join(f"`{name}`" for name in files) + " deste repositório difere do que o instalador "
-        f"do `{FRAMEWORK}` escreve hoje (commit `{rendered.commit}`).\n\n"
+        f"Neste repositório, quando esta issue foi aberta:\n\n{stale}\n"
         "O workflow `ahrena-directive-sync` de `barte-ai-services/.github` abre o pull request que fecha esta issue e o mantém "
-        "atualizado enquanto ele estiver aberto. Ele troca só o texto entre os marcadores `ahrena:agency`, nada fora deles. "
-        "Basta revisar e fazer o merge.\n\n"
+        "atualizado enquanto ele estiver aberto. Ele troca só o texto entre os marcadores dos blocos que sincroniza, nada fora "
+        "deles, e o corpo do pull request diz quais mudaram. Basta revisar e fazer o merge.\n\n"
         "Referência: `docs/ahrena-directive-sync.md` em `barte-ai-services/.github` (barte-ai-services/.github#243).\n\n"
         f"{ISSUE_MARKER}"
     )
 
 
-def pull_body(number: int, rendered: Rendered, files: Sequence[str]) -> str:
+def pull_body(number: int, sources: Sources, changes: Changes) -> str:
+    origins = {DIRECTIVE: f"as the installer of `{FRAMEWORK}` writes it", HANDBOOK: f"as `{HANDBOOK_SOURCE}` of `{HANDBOOK_REPOSITORY}` holds it"}
+    synced = "".join(
+        f"- `{markers.name}` in " + " and ".join(f"`{path}`" for path in files) + f", {origins[markers]} at commit `{sources.of(markers).commit}`.\n"
+        for markers, files in changes.blocks.items()
+    )
     return (
         f"Closes #{number}\n\n"
-        f"Syncs the `ahrena:agency` block with the installer of `{FRAMEWORK}` at commit `{rendered.commit}`.\n\n"
-        "Only the text between the `ahrena:agency` start and end markers changed, in " + " and ".join(f"`{name}`" for name in files)
-        + "; nothing outside the markers, and no other file.\n\n"
+        f"Syncs:\n\n{synced}\n"
+        "Only the text between the start and end markers named above changed; nothing outside them, and no other file.\n\n"
         "Opened by the `ahrena-directive-sync` workflow of `barte-ai-services/.github` (docs/ahrena-directive-sync.md)."
     )
 
 
-def commit_message(number: int, rendered: Rendered) -> str:
-    return f"{title_for(rendered)}\n\nOnly the ahrena:agency block changes, as the installer of {FRAMEWORK} at {rendered.commit} writes it.\n\nRefs #{number}\n"
+def commit_message(number: int, sources: Sources, changes: Changes) -> str:
+    origins = {DIRECTIVE: FRAMEWORK, HANDBOOK: HANDBOOK_REPOSITORY}
+    synced = "\n".join(f"{markers.name}: {origins[markers]} at {sources.of(markers).commit}" for markers in changes.blocks)
+    return f"{title_for(sources, changes)}\n\nOnly the text between these markers changes:\n{synced}\n\nRefs #{number}\n"
 
 
 def unified(changes: Mapping[str, tuple[str, str]]) -> str:
@@ -347,22 +433,40 @@ class ProjectCache:
         return self.value
 
 
-def stale_files(forge: Forge, repo: Repo, rendered: Rendered, notes: list[str]) -> dict[str, tuple[str, str]]:
-    changes: dict[str, tuple[str, str]] = {}
-    for path in INSTRUCTION_FILES:
-        entry = forge.entry(repo.name, path, repo.default_branch)
-        block = rendered.blocks.get(path)
-        new = None if entry is None or entry.kind != "file" or block is None else replace_block(entry.text, block)
-        if entry is None:
-            notes.append(f"{path}: absent")
-        elif entry.kind != "file":
-            notes.append(f"{path}: not a regular file, left alone")
-        elif block is None:
+def left_alone(path: str, text: str, markers: Markers) -> str:
+    problem = f"{markers.name} block repeated or malformed" if holds_marker(text, [markers]) else f"no {markers.name} block"
+    return f"{path}: {problem}, left alone"
+
+
+def updated(path: str, text: str, markers: Markers, sources: Sources, notes: list[str]) -> str:
+    """`text` with the block of `markers` as its source has it, or `text` itself, with a note when the block is left alone."""
+    block = sources.of(markers).blocks.get(path)
+    if block is None:
+        if markers == DIRECTIVE:
             notes.append(f"{path}: the installer writes no block for it, left alone")
-        elif new is None:
-            notes.append(f"{path}: no ahrena:agency block, left alone")
-        elif new != entry.text:
-            changes[path] = (entry.text, new)
+        return text
+    new = replace_block(text, block, markers)
+    if new is None:
+        notes.append(left_alone(path, text, markers))
+        return text
+    return new
+
+
+def changes_of(forge: Forge, repo: Repo, sources: Sources, blocks: Sequence[Markers], notes: list[str]) -> Changes:
+    """What brings `blocks` up to date in the instruction files that carry them; what cannot be is left alone, in `notes`."""
+    changes = Changes({}, {})
+    for path in INSTRUCTION_FILES if DIRECTIVE in blocks else (HANDBOOK_FILE,):
+        entry = forge.entry(repo.name, path, repo.default_branch)
+        if entry is None or entry.kind != "file":
+            notes.append(f"{path}: absent" if entry is None else f"{path}: not a regular file, left alone")
+            continue
+        text = entry.text
+        for markers in blocks:
+            before, text = text, updated(path, text, markers, sources, notes)
+            if text != before:
+                changes.blocks.setdefault(markers, []).append(path)
+        if text != entry.text:
+            changes.files[path] = (entry.text, text)
     return changes
 
 
@@ -376,7 +480,7 @@ def add_to_project(forge: Forge, project: Project, content_id: str, what: str, f
         raise Failure(f"{what} could not be added to the project {PROJECT_TITLE} ({error}); {PROJECT_PERMISSION}") from None
 
 
-def complete_issue(forge: Forge, repo: Repo, rendered: Rendered, files: Sequence[str], labels: list[str], project: Project) -> IssueState:
+def complete_issue(forge: Forge, repo: Repo, sources: Sources, changes: Changes, labels: list[str], project: Project) -> IssueState:
     """#243/AC-5: the open sync issue, opened when there is none, in the project with its fields, read back complete.
 
     The fields are set only on the issue this run opened: a reused issue keeps what a person or the project's
@@ -384,7 +488,7 @@ def complete_issue(forge: Forge, repo: Repo, rendered: Rendered, files: Sequence
     number = forge.find_open_issue(repo.name, ISSUE_MARKER)
     created = number is None
     if number is None:
-        number = forge.create_issue(repo.name, issue_title(), issue_body(rendered, files), ISSUE_TYPE, labels).number
+        number = forge.create_issue(repo.name, issue_title(changes), issue_body(sources, changes), ISSUE_TYPE, labels).number
     state = forge.issue_state(repo.name, number)
     add_to_project(forge, project, state.node_id, f"issue #{number}", fields=created)
     state = forge.issue_state(repo.name, number)
@@ -406,16 +510,16 @@ def lease(forge: Forge, repo: Repo, branch: str) -> Commit | None:
     return commit
 
 
-def publish(forge: Forge, repo: Repo, rendered: Rendered, number: int, changes: Mapping[str, tuple[str, str]]) -> None:
+def publish(forge: Forge, repo: Repo, sources: Sources, number: int, changes: Changes) -> None:
     """The one commit on the tip of the default branch, through the git data API, and the branch moved to it."""
     branch = branch_for(number)
     base = forge.branch_head(repo.name, repo.default_branch)
     if base is None:
         raise Failure(f"the default branch {repo.default_branch} cannot be read")
     tip = lease(forge, repo, branch)
-    if tip is not None and tip.parents == (base,) and all(forge.entry(repo.name, path, branch) == Entry("file", new) for path, (_, new) in changes.items()):
+    if tip is not None and tip.parents == (base,) and all(forge.entry(repo.name, path, branch) == Entry("file", new) for path, (_, new) in changes.files.items()):
         return  # #243/AC-6: the branch already holds this sync on this default branch
-    commit = forge.create_commit(repo.name, base, {path: new for path, (_, new) in changes.items()}, commit_message(number, rendered))
+    commit = forge.create_commit(repo.name, base, {path: new for path, (_, new) in changes.files.items()}, commit_message(number, sources, changes))
     if not commit.verified:
         raise Failure("GitHub did not sign the sync commit, and the sync publishes no unsigned commit")
     if tip is None:
@@ -426,27 +530,28 @@ def publish(forge: Forge, repo: Repo, rendered: Rendered, number: int, changes: 
         forge.move_branch(repo.name, branch, commit.sha)
 
 
-def sync_one(forge: Forge, repo: Repo, rendered: Rendered, dry_run: bool, project: ProjectCache) -> Outcome:
+def sync_one(forge: Forge, repo: Repo, sources: Sources, dry_run: bool, project: ProjectCache) -> Outcome:
     if repo.archived:
         return Outcome(repo.name, "skipped", "archived")
     settings = forge.entry(repo.name, SETTINGS, repo.default_branch)
-    if settings is None or settings.kind != "file" or not declares_ahrena(settings.text):
-        return Outcome(repo.name, "skipped", f"{SETTINGS} does not declare the {MARKETPLACE} marketplace")
+    ahrena = settings is not None and settings.kind == "file" and declares_ahrena(settings.text)
     outcome = Outcome(repo.name, "current")
-    changes = stale_files(forge, repo, rendered, outcome.notes)
-    if not changes:
+    changes = changes_of(forge, repo, sources, BLOCKS if ahrena else (HANDBOOK,), outcome.notes)
+    if not ahrena and outcome.notes:  # its one block could not be read, so nothing here is the sync's
+        outcome.status, outcome.detail = "skipped", f"{SETTINGS} does not declare the {MARKETPLACE} marketplace"
+    if not changes.files:
         return outcome
-    outcome.diff = unified(changes)
+    outcome.diff = unified(changes.files)
     try:
-        sync_stale(forge, repo, rendered, dry_run, project, changes, outcome)
+        sync_stale(forge, repo, sources, dry_run, project, changes, outcome)
     except (Failure, ForgeError) as error:
         outcome.status, outcome.detail, outcome.failed = "failed", str(error), True
     return outcome
 
 
-def sync_stale(forge: Forge, repo: Repo, rendered: Rendered, dry_run: bool, project: ProjectCache,
-               changes: Mapping[str, tuple[str, str]], outcome: Outcome) -> None:
-    files = list(changes)
+def sync_stale(forge: Forge, repo: Repo, sources: Sources, dry_run: bool, project: ProjectCache,
+               changes: Changes, outcome: Outcome) -> None:
+    where = " and ".join(changes.files) + " (" + ", ".join(markers.name for markers in changes.blocks) + ")"
     labels = pick_labels(forge.labels(repo.name))
     if not labels:
         raise Failure("the repository has no label among " + ", ".join(LABEL_CANDIDATES) + "; nothing is opened until one exists")
@@ -457,11 +562,11 @@ def sync_stale(forge: Forge, repo: Repo, rendered: Rendered, dry_run: bool, proj
         if existing is not None:
             lease(forge, repo, branch_for(existing))
         outcome.status = "would update" if pull else "would open"
-        outcome.detail = (f"pull request #{pull.number}" if pull else f"issue #{existing} and a pull request" if existing else "an issue and a pull request") + ", for " + " and ".join(files)
+        outcome.detail = (f"pull request #{pull.number}" if pull else f"issue #{existing} and a pull request" if existing else "an issue and a pull request") + ", for " + where
         return
-    state = complete_issue(forge, repo, rendered, files, labels, ready)
-    publish(forge, repo, rendered, state.number, changes)
-    title, body = title_for(rendered), pull_body(state.number, rendered, files)
+    state = complete_issue(forge, repo, sources, changes, labels, ready)
+    publish(forge, repo, sources, state.number, changes)
+    title, body = title_for(sources, changes), pull_body(state.number, sources, changes)
     pull = forge.find_open_pull(repo.name, branch_for(state.number))
     if pull is None:
         pull = forge.create_pull(repo.name, branch_for(state.number), repo.default_branch, title, body)
@@ -471,7 +576,7 @@ def sync_stale(forge: Forge, repo: Repo, rendered: Rendered, dry_run: bool, proj
         outcome.status = "updated"
     forge.add_labels(repo.name, pull.number, state.labels)
     add_to_project(forge, ready, pull.node_id, f"pull request #{pull.number}", fields=False)
-    outcome.detail = f"issue #{state.number}, pull request #{pull.number}, for " + " and ".join(files)
+    outcome.detail = f"issue #{state.number}, pull request #{pull.number}, for {where}"
 
 
 # --- the run -------------------------------------------------------------------------------------------------------
@@ -510,7 +615,7 @@ def targets(forge: Forge, org: str, only: str) -> list[Repo | str]:
     return [found if found is not None else name]
 
 
-def sync_all(forge: Forge, org: str, rendered: Rendered, only: str, dry_run: bool) -> list[Outcome]:
+def sync_all(forge: Forge, org: str, sources: Sources, only: str, dry_run: bool) -> list[Outcome]:
     """Every target repository, each on its own: a failure is kept in its outcome and the next one goes on."""
     project = ProjectCache(forge, org)
     outcomes: list[Outcome] = []
@@ -519,7 +624,7 @@ def sync_all(forge: Forge, org: str, rendered: Rendered, only: str, dry_run: boo
             outcome = Outcome(repo, "failed", "the repository does not exist or the App does not reach it", failed=True)
         else:
             try:
-                outcome = sync_one(forge, repo, rendered, dry_run, project)
+                outcome = sync_one(forge, repo, sources, dry_run, project)
             except (Failure, ForgeError) as error:
                 outcome = Outcome(repo.name, "failed", str(error), failed=True)
         report(outcome, dry_run)
@@ -531,11 +636,13 @@ def cell(text: str) -> str:
     return one_line(text).replace("|", "\\|").replace("<", "&lt;")
 
 
-def summary_of(outcomes: Sequence[Outcome], rendered: Rendered, dry_run: bool) -> str:
+def summary_of(outcomes: Sequence[Outcome], sources: Sources, dry_run: bool) -> str:
     lines = [
         f"## ahrena-directive-sync{' (dry run)' if dry_run else ''}",
         "",
-        f"Framework commit: `{rendered.commit}`",
+        f"Framework commit: `{sources.directive.commit}`",
+        "",
+        f"Handbook block commit: `{sources.handbook.commit}`",
         "",
         "| Repository | Result | Detail |",
         "| --- | --- | --- |",
@@ -548,9 +655,9 @@ def summary_of(outcomes: Sequence[Outcome], rendered: Rendered, dry_run: bool) -
     return "\n".join(lines) + "\n"
 
 
-def run_sync(forge: Forge, org: str, rendered: Rendered, only: str, dry_run: bool, summary: Path | None) -> int:
+def run_sync(forge: Forge, org: str, sources: Sources, only: str, dry_run: bool, summary: Path | None) -> int:
     try:
-        outcomes = sync_all(forge, org, rendered, only, dry_run)
+        outcomes = sync_all(forge, org, sources, only, dry_run)
     except InputError as error:
         print(f"::error title=ahrena-directive-sync::{error}")
         return 2
@@ -559,7 +666,7 @@ def run_sync(forge: Forge, org: str, rendered: Rendered, only: str, dry_run: boo
         return 1
     if summary is not None:
         with summary.open("a", encoding="utf-8") as handle:
-            handle.write(summary_of(outcomes, rendered, dry_run))
+            handle.write(summary_of(outcomes, sources, dry_run))
     failed = sum(outcome.failed for outcome in outcomes)
     print(f"{len(outcomes)} repositories, {failed} failed{' (dry run: nothing was opened)' if dry_run else ''}")
     return 1 if failed else 0
@@ -763,10 +870,10 @@ def command_sync(args: argparse.Namespace, env: Mapping[str, str], forge: Forge 
     missing = [name for name in ("GH_TOKEN", "APP_SLUG", "RENDERED") if not env.get(name)]
     if missing:
         raise InputError(", ".join(missing) + " is not in the environment")
-    rendered = parse_rendered(env["RENDERED"])
+    sources = Sources(parse_rendered(env["RENDERED"]), read_handbook(args.handbook))
     real = forge if forge is not None else GitHub(env["GH_TOKEN"], env["APP_SLUG"], org=args.org)
     dry_run = env.get("DRY_RUN", "").lower() == "true"
-    return run_sync(real, args.org, rendered, env.get("ONLY_REPOSITORY", "").strip(), dry_run, args.summary)
+    return run_sync(real, args.org, sources, env.get("ONLY_REPOSITORY", "").strip(), dry_run, args.summary)
 
 
 def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None, forge: Forge | None = None) -> int:
@@ -777,6 +884,7 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
     render.add_argument("--github-output", type=Path, required=True, help="the file the outputs are appended to")
     sync = commands.add_parser("sync", help="open or update the issue and the pull request of each stale repository (the sync job)")
     sync.add_argument("--org", required=True, help="the organization")
+    sync.add_argument("--handbook", type=Path, required=True, help=f"{HANDBOOK_SOURCE} of the checkout this run is from, with its history")
     sync.add_argument("--summary", type=Path, default=None, help="the step summary file")
     args = parser.parse_args(argv)
     environ = os.environ if env is None else env
