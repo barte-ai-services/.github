@@ -20,13 +20,16 @@ Stdlib only. ahrena-directive-sync.yml runs it in two jobs that never share a ru
         For each repository the installation reaches with one of its blocks different from the source:
           1. one open issue, reused when there is one (found by a marker in its body, opened by the App): Issue Type
              `Task`, the repository's labels among LABEL_CANDIDATES, the org project PROJECT_NUMBER with PROJECT_FIELDS;
-             then read back, and the repository fails when the type, the labels or the project are missing;
+             then read back, and the repository fails when the type, the labels, the project or the acceptance
+             criteria are missing. A reused issue with no criteria section gets one, and the rest of its body stays;
           2. one pull request from `chore/<issue>-ahrena-directive-sync` against the default branch, `Closes #<issue>`,
              with the issue's labels and in the same project, whose one commit, on the tip of the default branch,
              replaces only the text between the markers. The commit is made through the git data API, so GitHub signs it
              as the App; an unsigned answer is never published. git only reads the history of FILE.
           3. a later run updates the same pull request (its branch moves to a new commit on the current default branch
-             when either changed) and opens no second issue or pull request. A current repository gets neither.
+             when either changed, or when its commit has a subject of another format) and opens no second issue or pull
+             request. A framework commit that leaves the block as it was rewrites nothing. A current repository gets
+             neither.
         A file without the block, with it repeated or malformed, or that is not a regular file, is left alone and
         reported; no block is ever created. A repository that fails does not stop the others; each failure is one `::error`, the step summary lists every repository, and the exit is 1.
         With DRY_RUN=true nothing is written: each repository is listed with the diff it would open, and the
@@ -85,6 +88,16 @@ PROJECT_FIELDS = {
 }
 PROJECT_PERMISSION = "the herald-barte App needs the organization permission Projects: read and write (organization_projects), granted by an org owner"
 ISSUE_MARKER = "<!-- ahrena-directive-sync -->"
+# What check-traceability.py of ahrena-framework reads in the issue a pull request closes. The callers have no test of the
+# sync, so each criterion ends with the words by which that check takes it as decided by a reader.
+CRITERIA = (
+    "### Critérios de aceite\n\n"
+    "- AC-1: Cada bloco citado no corpo do pull request fica igual à fonte dele, no commit citado. (checked by review)\n"
+    "- AC-2: O pull request muda só o texto entre os marcadores desses blocos, e nenhum outro arquivo. (checked by review)"
+)
+CRITERIA_HEADING = re.compile(r"^#{1,6}\s*(?:Acceptance criteria|Crit[ée]rios de aceite)\s*$", re.IGNORECASE | re.MULTILINE)
+NOT_PROSE = re.compile(r"^(```|~~~).*?^\1[^\n]*$|<!--.*?-->", re.DOTALL | re.MULTILINE)
+COMMIT_ID = re.compile(r"\b[0-9a-f]{7}(?:[0-9a-f]{33})?\b")
 MAX_BLOCK = 64 * 1024
 NAME = re.compile(r"[A-Za-z0-9._-]+")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -178,6 +191,7 @@ class Commit:
     parents: tuple[str, ...]
     author_email: str
     verified: bool
+    message: str = ""
 
 
 @dataclass(frozen=True)
@@ -187,9 +201,16 @@ class Item:
 
 
 @dataclass(frozen=True)
+class Pull(Item):
+    title: str
+    body: str
+
+
+@dataclass(frozen=True)
 class IssueState:
     number: int
     node_id: str
+    body: str
     issue_type: str | None
     labels: list[str]
     projects: list[int]
@@ -229,6 +250,7 @@ class Forge(Protocol):
     def app_email(self) -> str: ...
     def find_open_issue(self, repo: str, marker: str) -> int | None: ...
     def create_issue(self, repo: str, title: str, body: str, issue_type: str, labels: list[str]) -> Item: ...
+    def update_issue_body(self, repo: str, number: int, body: str) -> None: ...
     def issue_state(self, repo: str, number: int) -> IssueState: ...
     def project(self, org: str, number: int) -> Project: ...
     def add_to_project(self, project_id: str, content_id: str) -> str: ...
@@ -236,7 +258,7 @@ class Forge(Protocol):
     def create_commit(self, repo: str, base: str, files: dict[str, str], message: str) -> Commit: ...
     def create_branch(self, repo: str, branch: str, sha: str) -> None: ...
     def move_branch(self, repo: str, branch: str, sha: str) -> None: ...
-    def find_open_pull(self, repo: str, branch: str) -> Item | None: ...
+    def find_open_pull(self, repo: str, branch: str) -> Pull | None: ...
     def create_pull(self, repo: str, branch: str, base: str, title: str, body: str) -> Item: ...
     def update_pull(self, repo: str, number: int, title: str, body: str) -> None: ...
     def add_labels(self, repo: str, number: int, labels: list[str]) -> None: ...
@@ -347,12 +369,13 @@ def branch_for(number: int) -> str:
 
 
 def title_for(sources: Sources, changes: Changes) -> str:
+    """The commit's subject and the pull request's title: with the ` (#12345)` of the squash, at most 72 characters."""
     directive, handbook = sources.directive.commit[:7], sources.handbook.commit[:7]
     if HANDBOOK not in changes.blocks:
-        return f"chore(agency): sync the Ahrena directive from ahrena-framework {directive}"
+        return f"chore(agency): sync the Ahrena directive at {directive}"
     if DIRECTIVE not in changes.blocks:
-        return f"chore(agency): sync the handbook block from {HANDBOOK_REPOSITORY} {handbook}"
-    return f"chore(agency): sync the Ahrena directive {directive} and the handbook block {handbook}"
+        return f"chore(agency): sync the handbook block at {handbook}"
+    return f"chore(agency): sync Ahrena {directive} and handbook {handbook}"
 
 
 def issue_title(changes: Changes) -> str:
@@ -375,8 +398,26 @@ def issue_body(sources: Sources, changes: Changes) -> str:
         "atualizado enquanto ele estiver aberto. Ele troca só o texto entre os marcadores dos blocos que sincroniza, nada fora "
         "deles, e o corpo do pull request diz quais mudaram. Basta revisar e fazer o merge.\n\n"
         "Referência: `docs/ahrena-directive-sync.md` em `barte-ai-services/.github` (barte-ai-services/.github#243).\n\n"
-        f"{ISSUE_MARKER}"
+        f"{CRITERIA}\n\n{ISSUE_MARKER}"
     )
+
+
+def has_criteria(body: str) -> bool:
+    return CRITERIA_HEADING.search(NOT_PROSE.sub("", body)) is not None
+
+
+def with_criteria(body: str) -> str:
+    """The body of a sync issue with the criteria before its marker, and the rest of it as it was."""
+    before, marker, after = body.rpartition(ISSUE_MARKER)
+    return f"{before}{CRITERIA}\n\n{marker}{after}"
+
+
+def same_but_commits(one: str, other: str) -> bool:
+    """Whether two texts of the sync differ only in the commits they name.
+
+    ahrena-framework moves many times a day without changing the directive. A text that names an earlier commit with the
+    same block is still true, and rewriting it would start every check of the caller again."""
+    return COMMIT_ID.sub("", one) == COMMIT_ID.sub("", other)
 
 
 def pull_body(number: int, sources: Sources, changes: Changes) -> str:
@@ -484,15 +525,18 @@ def complete_issue(forge: Forge, repo: Repo, sources: Sources, changes: Changes,
     """#243/AC-5: the open sync issue, opened when there is none, in the project with its fields, read back complete.
 
     The fields are set only on the issue this run opened: a reused issue keeps what a person or the project's
-    automation set on it since (#243/AC-6)."""
+    automation set on it since (#243/AC-6). Its body changes only to receive the criteria when it has none."""
     number = forge.find_open_issue(repo.name, ISSUE_MARKER)
     created = number is None
     if number is None:
         number = forge.create_issue(repo.name, issue_title(changes), issue_body(sources, changes), ISSUE_TYPE, labels).number
     state = forge.issue_state(repo.name, number)
+    if not has_criteria(state.body):
+        forge.update_issue_body(repo.name, number, with_criteria(state.body))
     add_to_project(forge, project, state.node_id, f"issue #{number}", fields=created)
     state = forge.issue_state(repo.name, number)
     missing = [what for what, ok in (("Issue Type Task", state.issue_type == ISSUE_TYPE), ("labels", bool(state.labels)),
+                                     ("acceptance criteria", has_criteria(state.body)),
                                      (f"project {PROJECT_TITLE}", PROJECT_NUMBER in state.projects)) if not ok]
     if missing:
         raise Failure(f"issue #{number} reads back without " + ", ".join(missing) + "; no pull request is opened for it")
@@ -510,16 +554,20 @@ def lease(forge: Forge, repo: Repo, branch: str) -> Commit | None:
     return commit
 
 
-def publish(forge: Forge, repo: Repo, sources: Sources, number: int, changes: Changes) -> None:
-    """The one commit on the tip of the default branch, through the git data API, and the branch moved to it."""
+def publish(forge: Forge, repo: Repo, sources: Sources, number: int, changes: Changes) -> bool:
+    """The one commit on the tip of the default branch, through the git data API, and the branch moved to it.
+
+    False when the branch is left as it is: it already holds this sync, on this default branch, under today's subject."""
     branch = branch_for(number)
     base = forge.branch_head(repo.name, repo.default_branch)
     if base is None:
         raise Failure(f"the default branch {repo.default_branch} cannot be read")
     tip = lease(forge, repo, branch)
-    if tip is not None and tip.parents == (base,) and all(forge.entry(repo.name, path, branch) == Entry("file", new) for path, (_, new) in changes.files.items()):
-        return  # #243/AC-6: the branch already holds this sync on this default branch
-    commit = forge.create_commit(repo.name, base, {path: new for path, (_, new) in changes.files.items()}, commit_message(number, sources, changes))
+    files = {path: new for path, (_, new) in changes.files.items()}
+    if (tip is not None and tip.parents == (base,) and same_but_commits(tip.message.partition("\n")[0], title_for(sources, changes))
+            and all(forge.entry(repo.name, path, branch) == Entry("file", new) for path, new in files.items())):
+        return False
+    commit = forge.create_commit(repo.name, base, files, commit_message(number, sources, changes))
     if not commit.verified:
         raise Failure("GitHub did not sign the sync commit, and the sync publishes no unsigned commit")
     if tip is None:
@@ -528,6 +576,7 @@ def publish(forge: Forge, repo: Repo, sources: Sources, number: int, changes: Ch
         raise Failure(f"the branch {branch} moved while the commit was made, and the sync does not overwrite what it did not read")
     else:
         forge.move_branch(repo.name, branch, commit.sha)
+    return True
 
 
 def sync_one(forge: Forge, repo: Repo, sources: Sources, dry_run: bool, project: ProjectCache) -> Outcome:
@@ -565,15 +614,13 @@ def sync_stale(forge: Forge, repo: Repo, sources: Sources, dry_run: bool, projec
         outcome.detail = (f"pull request #{pull.number}" if pull else f"issue #{existing} and a pull request" if existing else "an issue and a pull request") + ", for " + where
         return
     state = complete_issue(forge, repo, sources, changes, labels, ready)
-    publish(forge, repo, sources, state.number, changes)
+    published = publish(forge, repo, sources, state.number, changes)
     title, body = title_for(sources, changes), pull_body(state.number, sources, changes)
-    pull = forge.find_open_pull(repo.name, branch_for(state.number))
-    if pull is None:
-        pull = forge.create_pull(repo.name, branch_for(state.number), repo.default_branch, title, body)
-        outcome.status = "opened"
-    else:
+    opened = forge.find_open_pull(repo.name, branch_for(state.number))
+    pull = opened or forge.create_pull(repo.name, branch_for(state.number), repo.default_branch, title, body)
+    outcome.status = "updated" if opened else "opened"
+    if opened and (published or not same_but_commits(f"{opened.title}\n{opened.body}", f"{title}\n{body}")):
         forge.update_pull(repo.name, pull.number, title, body)
-        outcome.status = "updated"
     forge.add_labels(repo.name, pull.number, state.labels)
     add_to_project(forge, ready, pull.node_id, f"pull request #{pull.number}", fields=False)
     outcome.detail = f"issue #{state.number}, pull request #{pull.number}, for {where}"
@@ -768,7 +815,7 @@ class GitHub:
     @staticmethod
     def as_commit(data: Json) -> Commit:
         return Commit(str(data["sha"]), tuple(str(p["sha"]) for p in data.get("parents", [])), str((data.get("author") or {}).get("email", "")),
-                      (data.get("verification") or {}).get("verified") is True)
+                      (data.get("verification") or {}).get("verified") is True, str(data.get("message") or ""))
 
     def commit_info(self, repo: str, sha: str) -> Commit:
         return self.as_commit(self.call("GET", f"{self.repo(repo)}/git/commits/{sha}"))
@@ -793,16 +840,19 @@ class GitHub:
         data = self.call("POST", f"{self.repo(repo)}/issues", {"title": title, "body": body, "type": issue_type, "labels": labels})
         return Item(int(data["number"]), str(data["node_id"]))
 
+    def update_issue_body(self, repo: str, number: int, body: str) -> None:
+        self.call("PATCH", f"{self.repo(repo)}/issues/{number}", {"body": body})
+
     def issue_state(self, repo: str, number: int) -> IssueState:
         query = """query($owner: String!, $name: String!, $number: Int!) {
           repository(owner: $owner, name: $name) { issue(number: $number) {
-            id issueType { name } labels(first: 100) { nodes { name } }
+            id body issueType { name } labels(first: 100) { nodes { name } }
             projectItems(first: 50) { nodes { project { number owner { ... on Organization { login } } } } } } } }"""
         issue = self.graphql(query, {"owner": self._org, "name": repo, "number": number})["repository"]["issue"]
         projects = [int(n["project"]["number"]) for n in issue["projectItems"]["nodes"]
                     if str((n["project"].get("owner") or {}).get("login", "")).lower() == self._org.lower()]
         kind = (issue.get("issueType") or {}).get("name")
-        return IssueState(number, str(issue["id"]), str(kind) if kind else None, [str(n["name"]) for n in issue["labels"]["nodes"]], projects)
+        return IssueState(number, str(issue["id"]), str(issue["body"]), str(kind) if kind else None, [str(n["name"]) for n in issue["labels"]["nodes"]], projects)
 
     def project(self, org: str, number: int) -> Project:
         query = """query($org: String!, $number: Int!) { organization(login: $org) { projectV2(number: $number) {
@@ -838,10 +888,13 @@ class GitHub:
     def move_branch(self, repo: str, branch: str, sha: str) -> None:
         self.call("PATCH", f"{self.repo(repo)}/git/refs/heads/{urllib.parse.quote(branch)}", {"sha": sha, "force": True})
 
-    def find_open_pull(self, repo: str, branch: str) -> Item | None:
+    def find_open_pull(self, repo: str, branch: str) -> Pull | None:
         head = urllib.parse.quote(f"{self._org}:{branch}", safe=":")
         found = self.call("GET", f"{self.repo(repo)}/pulls?state=open&head={head}")
-        return Item(int(found[0]["number"]), str(found[0]["node_id"])) if found else None
+        if not found:
+            return None
+        pull = found[0]
+        return Pull(int(pull["number"]), str(pull["node_id"]), str(pull["title"]), str(pull.get("body") or ""))
 
     def create_pull(self, repo: str, branch: str, base: str, title: str, body: str) -> Item:
         data = self.call("POST", f"{self.repo(repo)}/pulls", {"title": title, "body": body, "head": branch, "base": base})

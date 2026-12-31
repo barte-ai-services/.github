@@ -50,28 +50,40 @@ Para cada repositório que o App `herald-barte` alcança, fora os arquivados:
       - as labels do repositório entre `ci`, `documentation`, `chore`, `agents` e `enhancement`, nessa ordem, comparadas pela
         primeira palavra (a `ci 🏗️` do `.github/labels.yml` vale como `ci`);
       - o projeto `Barte AI Services` (projeto 1 da organização), com Status `Todo`, Frente `Barte AI Platform`, Priority
-        `P1`, Origem da demanda `Barte`, Motivação `Necessidade técnica identificada` e Stage `Development`.
+        `P1`, Origem da demanda `Barte`, Motivação `Necessidade técnica identificada` e Stage `Development`;
+      - a seção «Critérios de aceite», que o check `traceability` dos repositórios cobra da issue que um pull request fecha.
+        Os repositórios não têm teste da sincronização, e por isso cada critério termina com `(checked by review)`, a marca
+        que esse check lê como decidida por quem revisa (#269).
 
-      Depois a issue é lida de novo. Sem o tipo, sem labels ou fora do projeto, o repositório falha e nenhum pull request é
-      aberto.
+      Uma issue reaproveitada sem essa seção a recebe, antes do marcador, e o resto do corpo fica como está. A que já a tem
+      não é escrita.
+
+      Depois a issue é lida de novo. Sem o tipo, sem labels, sem os critérios ou fora do projeto, o repositório falha e nenhum
+      pull request é aberto.
    2. **O pull request.** Da branch `chore/<issue>-ahrena-directive-sync` para a branch padrão, com as labels da issue e o
       mesmo projeto. O título, o commit e o corpo dizem só os blocos que mudam, com o commit da fonte de cada um:
-      - `chore(agency): sync the Ahrena directive from ahrena-framework <sha curto>`;
-      - `chore(agency): sync the handbook block from barte-ai-services/.github <sha curto>`;
-      - `chore(agency): sync the Ahrena directive <sha curto> and the handbook block <sha curto>`.
+      - `chore(agency): sync the Ahrena directive at <sha curto>`;
+      - `chore(agency): sync the handbook block at <sha curto>`;
+      - `chore(agency): sync Ahrena <sha curto> and handbook <sha curto>`.
+
+      Os três cabem em 72 caracteres mesmo com o ` (#12345)` que o squash acrescenta, que é o limite que o
+      `check-commit-message.py` e o `check-pull-request.py` do Ahrena cobram dos repositórios (#269).
 
       O commit citado para o handbook é o último que mudou o `agents/handbook-block.md`, e não a ponta da `main`: outra
-      mudança neste repositório não gera commit nem texto novo nos pull requests abertos.
+      mudança neste repositório não gera commit nem texto novo nos pull requests abertos. O da diretiva é a ponta da `main` do
+      framework quando o commit da sincronização foi feito: se ela anda sem mudar a diretiva, nada é reescrito, porque isso
+      reiniciaria o CI de cada repositório.
    3. **O commit.** Um só, em cima da ponta da branch padrão, que troca só o texto entre os marcadores de `CLAUDE.md` e
       `AGENTS.md`; nada fora deles e nenhum outro arquivo. É criado pela API de dados do git (blobs, tree, commit, ref), e
       por isso o GitHub o assina como o App. Um commit que volta sem assinatura não é publicado. O git só lê o histórico do
       `agents/handbook-block.md`.
 4. **Uma execução seguinte** com o pull request aberto move a mesma branch para um commit novo sobre a branch padrão atual
-   (quando a branch padrão ou o bloco mudou) e atualiza o mesmo pull request. Não abre segunda issue nem segundo pull
+   (quando a branch padrão ou o bloco mudou, ou quando o assunto do commit, fora os shas, não é o que a sincronização escreve
+   hoje) e atualiza o mesmo pull request. Não abre segunda issue nem segundo pull
    request. A branch só é movida enquanto o commit da ponta é do App; um commit de outra pessoa nela faz o repositório falhar
    sem sobrescrever nada. Os campos do projeto só são preenchidos na issue que a própria execução abriu: na issue
    reaproveitada e no pull request, o que uma pessoa ou a automação do projeto mudou (Status, Priority) fica como está. O
-   corpo da issue reaproveitada também não é reescrito: ele conta o que havia quando ela foi aberta, e o corpo do pull
+   corpo da issue reaproveitada também não é reescrito, fora a seção de critérios que lhe falte: ele conta o que havia quando ela foi aberta, e o corpo do pull
    request diz o que muda agora.
 
 Um arquivo sem o bloco, com o bloco repetido ou malformado, ausente, ou que não é um arquivo comum (um link simbólico para

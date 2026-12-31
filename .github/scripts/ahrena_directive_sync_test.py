@@ -1,4 +1,4 @@
-"""Tests of the directive and handbook block sync (barte-ai-services/.github#243, part P2b, and #266).
+"""Tests of the directive and handbook block sync (barte-ai-services/.github#243, part P2b, #266 and #269).
 
 No network: the forge is an in-memory fake behind the same interface the real one implements, the installer is a fixture
 in a temporary git repository, and the real REST client is driven by a fake opener. No real organization data: every
@@ -11,6 +11,8 @@ ahrena-framework to also render its real installer (scripts-test.yml does).
 from __future__ import annotations
 
 import base64
+import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -23,6 +25,7 @@ import urllib.error
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import ModuleType
 from typing import Any, ClassVar
 
 HERE = Path(__file__).resolve().parent
@@ -68,6 +71,7 @@ class FakeCommit:
     parents: tuple[str, ...]
     author: str
     verified: bool = True
+    message: str = ""
 
 
 @dataclass
@@ -140,7 +144,7 @@ class FakeForge:
 
     def commit_info(self, repo: str, sha: str) -> ads.Commit:
         commit = self.commits[sha]
-        return ads.Commit(sha, commit.parents, commit.author, commit.verified)
+        return ads.Commit(sha, commit.parents, commit.author, commit.verified, commit.message)
 
     def labels(self, repo: str) -> list[str]:
         return list(self.repos[repo].labels)
@@ -163,11 +167,15 @@ class FakeForge:
         fake.issues[number] = {"title": title, "body": body, "type": issue_type, "labels": list(labels), "state": "open", "author": APP_EMAIL, "node": node}
         return ads.Item(number, node)
 
+    def update_issue_body(self, repo: str, number: int, body: str) -> None:
+        self.writes.append(("update_issue_body", repo))
+        self.repos[repo].issues[number]["body"] = body
+
     def issue_state(self, repo: str, number: int) -> ads.IssueState:
         issue = self.repos[repo].issues[number]
         projects = [ads.PROJECT_NUMBER] if issue["node"] in self.project_items else []
         kind = None if self.drop_type_on_read else issue["type"]
-        return ads.IssueState(number, issue["node"], kind, list(issue["labels"]), projects)
+        return ads.IssueState(number, issue["node"], issue["body"], kind, list(issue["labels"]), projects)
 
     def project(self, org: str, number: int) -> ads.Project:
         if not self.project_readable:
@@ -190,7 +198,7 @@ class FakeForge:
         self.writes.append(("create_commit", repo))
         sha = self.sha()
         merged = {**self.commits[base].files, **{path: ads.Entry("file", text) for path, text in files.items()}}
-        self.commits[sha] = FakeCommit(merged, (base,), APP_EMAIL, not self.unsigned)
+        self.commits[sha] = FakeCommit(merged, (base,), APP_EMAIL, not self.unsigned, message)
         self.last_message = message
         self.last_files = dict(files)
         return ads.Commit(sha, (base,), APP_EMAIL, not self.unsigned)
@@ -205,10 +213,10 @@ class FakeForge:
         assert branch in self.repos[repo].branches
         self.repos[repo].branches[branch] = sha
 
-    def find_open_pull(self, repo: str, branch: str) -> ads.Item | None:
+    def find_open_pull(self, repo: str, branch: str) -> ads.Pull | None:
         for number, pull in self.repos[repo].pulls.items():
             if pull["state"] == "open" and pull["head"] == branch:
-                return ads.Item(number, pull["node"])
+                return ads.Pull(number, pull["node"], pull["title"], pull["body"])
         return None
 
     def create_pull(self, repo: str, branch: str, base: str, title: str, body: str) -> ads.Item:
@@ -356,7 +364,7 @@ class OpensIssueAndPull(unittest.TestCase):
         pull = next(iter(repo.pulls.values()))
         self.assertEqual(pull["head"], f"chore/{number}-ahrena-directive-sync")
         self.assertEqual(pull["base"], "main")
-        self.assertRegex(pull["title"], rf"^chore\(agency\): sync the Ahrena directive from ahrena-framework {COMMIT[:7]}$")
+        self.assertRegex(pull["title"], rf"^chore\(agency\): sync the Ahrena directive at {COMMIT[:7]}$")
         self.assertTrue(pull["body"].startswith(f"Closes #{number}\n"))
         self.assertIn(COMMIT, pull["body"])
         self.assertEqual(pull["labels"], sorted(issue["labels"]))
@@ -366,7 +374,7 @@ class OpensIssueAndPull(unittest.TestCase):
         forge = stale_forge()
         run(forge)
         self.assertEqual(set(forge.last_files), {"CLAUDE.md", "AGENTS.md"})
-        self.assertRegex(forge.last_message, rf"^chore\(agency\): sync the Ahrena directive from ahrena-framework {COMMIT[:7]}\n")
+        self.assertRegex(forge.last_message, rf"^chore\(agency\): sync the Ahrena directive at {COMMIT[:7]}\n")
         branch = next(iter(forge.repos["stale"].pulls.values()))["head"]
         base, head = forge.files_at("stale", "main"), forge.files_at("stale", branch)
         self.assertEqual(set(base), set(head))
@@ -636,7 +644,8 @@ class Result:
     source: str
 
 
-def sync_from(forge: FakeForge, handbook: str = f"{HANDBOOK_NEW}\n", dry_run: bool = False, later_commits: tuple[str, ...] = ()) -> Result:
+def sync_from(forge: FakeForge, handbook: str = f"{HANDBOOK_NEW}\n", dry_run: bool = False, later_commits: tuple[str, ...] = (),
+              framework: str = COMMIT) -> Result:
     """The `sync` command as the workflow runs it, against a checkout whose agents/handbook-block.md is `handbook`."""
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "source"
@@ -651,7 +660,7 @@ def sync_from(forge: FakeForge, handbook: str = f"{HANDBOOK_NEW}\n", dry_run: bo
             git(repo, "commit", "-q", "--allow-empty", "-m", message)
         summary = Path(tmp) / "summary.md"
         summary.touch()
-        env = {"GH_TOKEN": "t0ken-for-tests", "APP_SLUG": "example-app", "RENDERED": json.dumps({"commit": COMMIT, "blocks": RENDERED.blocks}),
+        env = {"GH_TOKEN": "t0ken-for-tests", "APP_SLUG": "example-app", "RENDERED": json.dumps({"commit": framework, "blocks": RENDERED.blocks}),
                "DRY_RUN": str(dry_run).lower()}
         out = io.StringIO()
         with redirect_stdout(out):
@@ -691,14 +700,14 @@ class HandbookPull(unittest.TestCase):
         for text in (pull["body"], forge.last_message):
             for named in ("ahrena:agency", "barte:handbook", COMMIT, result.source):
                 self.assertIn(named, text)
-        self.assertEqual(pull["title"], f"chore(agency): sync the Ahrena directive {COMMIT[:7]} and the handbook block {result.source[:7]}")
+        self.assertEqual(pull["title"], f"chore(agency): sync Ahrena {COMMIT[:7]} and handbook {result.source[:7]}")
 
     def test_266_AC_1_the_texts_name_only_the_block_that_changes(self) -> None:
         """#266/AC-1"""
         forge = forge_with({ads.SETTINGS: SETTINGS, "CLAUDE.md": claude_md(NEW), "AGENTS.md": agents_md(NEW)})
         source = sync_from(forge).source
         pull, _ = synced(forge)
-        self.assertEqual(pull["title"], f"chore(agency): sync the handbook block from barte-ai-services/.github {source[:7]}")
+        self.assertEqual(pull["title"], f"chore(agency): sync the handbook block at {source[:7]}")
         for text in (pull["body"], forge.last_message):
             self.assertIn(source, text)
             self.assertNotIn(COMMIT, text)
@@ -706,7 +715,7 @@ class HandbookPull(unittest.TestCase):
         forge = forge_with({ads.SETTINGS: SETTINGS, "CLAUDE.md": claude_md(OLD), "AGENTS.md": agents_md(NEW, HANDBOOK_NEW)})
         source = sync_from(forge).source
         pull, _ = synced(forge)
-        self.assertEqual(pull["title"], f"chore(agency): sync the Ahrena directive from ahrena-framework {COMMIT[:7]}")
+        self.assertEqual(pull["title"], f"chore(agency): sync the Ahrena directive at {COMMIT[:7]}")
         for text in (pull["body"], forge.last_message):
             self.assertNotIn(source, text)
             self.assertNotIn("barte:handbook", text)
@@ -818,7 +827,7 @@ class HandbookOpenSync(unittest.TestCase):
         self.assertEqual(pull["head"], head)
         self.assertEqual(len(forge.repos["caller"].issues), 1)
         self.assertEqual(files["AGENTS.md"].text, agents_md(NEW, HANDBOOK_NEW))
-        self.assertIn("handbook block", pull["title"])
+        self.assertIn("and handbook", pull["title"])
         self.assertIn(result.source, pull["body"])
 
     def test_266_AC_5_a_later_commit_of_the_source_repository_changes_nothing(self) -> None:
@@ -863,6 +872,235 @@ class HandbookLeftAlone(unittest.TestCase):
         _, files = synced(forge)
         self.assertEqual(files["AGENTS.md"].text, agents_md(NEW, broken))
         self.assertIn("AGENTS.md: barte:handbook block repeated or malformed, left alone", result.summary)
+
+
+OLD_SUBJECTS = (
+    "chore(agency): sync the Ahrena directive from ahrena-framework 0a183c1",
+    "chore(agency): sync the handbook block from barte-ai-services/.github e592cf5",
+    "chore(agency): sync the Ahrena directive 0a183c1 and the handbook block e592cf5",
+)
+CASES = {
+    "the directive": {ads.SETTINGS: SETTINGS, "CLAUDE.md": claude_md(OLD), "AGENTS.md": agents_md(NEW, HANDBOOK_NEW)},
+    "the handbook": {"AGENTS.md": agents_md(OLD)},
+    "both": {ads.SETTINGS: SETTINGS, "CLAUDE.md": claude_md(OLD), "AGENTS.md": agents_md(OLD)},
+}
+
+
+def the_issue(forge: FakeForge) -> dict[str, Value]:
+    (issue,) = forge.repos["caller"].issues.values()
+    return issue
+
+
+def tip_of(forge: FakeForge) -> FakeCommit:
+    pull, _ = synced(forge)
+    return forge.commits[forge.repos["caller"].branches[pull["head"]]]
+
+
+class SubjectLength(unittest.TestCase):
+    def test_269_AC_1_the_subject_and_the_title_fit_in_72_characters_with_the_squash_suffix(self) -> None:
+        """#269/AC-1"""
+        for what, files in CASES.items():
+            with self.subTest(what=what):
+                forge = forge_with(files)
+                sync_from(forge)
+                pull, _ = synced(forge)
+                self.assertEqual(forge.last_message.splitlines()[0], pull["title"])
+                self.assertLessEqual(len(pull["title"] + " (#12345)"), 72)
+                self.assertRegex(pull["title"], r"^chore\(agency\): \S.*[^.]$")
+
+
+class AcceptanceCriteria(unittest.TestCase):
+    OLD_BODY = f"Texto que uma pessoa editou.\r\n\r\n```\n### Acceptance criteria\n```\n\n{ads.ISSUE_MARKER}\n\nDepois do marcador."
+
+    def reused(self, body: str) -> FakeForge:
+        """A repository whose sync issue is already open, by the App, with `body`."""
+        forge = forge_with(CASES["both"])
+        forge.create_issue("caller", "t", body, "Task", ["ci 🏗️"])
+        return forge
+
+    def test_269_AC_2_a_new_issue_lists_its_criteria_decided_by_review(self) -> None:
+        """#269/AC-2"""
+        for what, files in CASES.items():
+            with self.subTest(what=what):
+                forge = forge_with(files)
+                sync_from(forge)
+                body = the_issue(forge)["body"]
+                section = body[body.index("\n### Critérios de aceite\n"):]
+                items = re.findall(r"(?m)^- AC-(\d+): \S.* \(checked by review\)$", section)
+                self.assertEqual(items, ["1", "2"])
+                self.assertEqual(section.count("AC-"), 2)
+                self.assertNotIn(("update_issue_body", "caller"), forge.writes)
+
+    def test_269_AC_3_an_open_issue_without_the_section_gets_it_once_and_keeps_its_text(self) -> None:
+        """#269/AC-3"""
+        forge = self.reused(self.OLD_BODY)
+        self.assertEqual(sync_from(forge).code, 0)
+        body = the_issue(forge)["body"]
+        before, after = self.OLD_BODY.split(ads.ISSUE_MARKER)
+        self.assertTrue(body.startswith(before))
+        self.assertTrue(body.endswith(ads.ISSUE_MARKER + after))
+        self.assertIn("### Critérios de aceite", body)
+        self.assertLess(forge.writes.index(("update_issue_body", "caller")), forge.writes.index(("create_commit", "caller")))
+        sync_from(forge)
+        self.assertEqual(the_issue(forge)["body"], body)
+        self.assertEqual(forge.writes.count(("update_issue_body", "caller")), 1)
+        self.assertEqual(len(forge.repos["caller"].issues), 1)
+
+    def test_269_AC_3_an_issue_that_has_the_section_is_not_written(self) -> None:
+        """#269/AC-3"""
+        for heading in ("### Critérios de aceite", "## Acceptance criteria", "### criterios de aceite"):
+            with self.subTest(heading=heading):
+                body = f"x\r\n\r\n{heading}\r\n\r\n- AC-1: outro. (checked by review)\r\n\r\n{ads.ISSUE_MARKER}"
+                forge = self.reused(body)
+                sync_from(forge)
+                self.assertEqual(the_issue(forge)["body"], body)
+                self.assertNotIn(("update_issue_body", "caller"), forge.writes)
+
+    def test_269_AC_3_an_issue_that_is_not_the_apps_is_not_written(self) -> None:
+        """#269/AC-3"""
+        forge = self.reused(self.OLD_BODY)
+        the_issue(forge)["author"] = "person@example.com"
+        sync_from(forge)
+        first, second = forge.repos["caller"].issues.values()
+        self.assertEqual(first["body"], self.OLD_BODY)
+        self.assertEqual(second["author"], APP_EMAIL)
+
+    def test_269_AC_3_the_dry_run_writes_no_issue(self) -> None:
+        """#269/AC-3"""
+        forge = self.reused(self.OLD_BODY)
+        forge.writes.clear()
+        sync_from(forge, dry_run=True)
+        self.assertEqual(forge.writes, [])
+
+
+class OldSubject(unittest.TestCase):
+    def test_269_AC_4_an_open_pull_request_with_an_old_subject_gets_a_new_commit_once(self) -> None:
+        """#269/AC-4"""
+        for old in OLD_SUBJECTS:
+            with self.subTest(old=old):
+                forge = forge_with(CASES["both"])
+                sync_from(forge)
+                pull, files = synced(forge)
+                wanted = pull["title"]
+                tip_of(forge).message = f"{old}\n\nbody\n"
+                pull["title"] = old
+                forge.writes.clear()
+                sync_from(forge)
+                self.assertEqual(tip_of(forge).message.splitlines()[0], wanted)
+                self.assertEqual(tip_of(forge).parents, (forge.repos["caller"].branches["main"],))
+                self.assertEqual(synced(forge)[1], files)
+                self.assertEqual(pull["title"], wanted)
+                forge.writes.clear()
+                sync_from(forge)
+                self.assertNotIn(("create_commit", "caller"), forge.writes)
+
+    def test_269_AC_4_a_framework_commit_that_changes_no_directive_changes_no_pull_request(self) -> None:
+        """#269/AC-4 #243/AC-6"""
+        for what, files in CASES.items():
+            with self.subTest(what=what):
+                forge = forge_with(files)
+                sync_from(forge)
+                pull, tip = dict(synced(forge)[0]), tip_of(forge)
+                forge.writes.clear()
+                sync_from(forge, framework="c" * 40)
+                self.assertIs(tip_of(forge), tip)
+                self.assertEqual(synced(forge)[0], pull)
+                for write in ("create_commit", "move_branch", "update_pull"):
+                    self.assertNotIn((write, "caller"), forge.writes)
+
+    def test_269_AC_4_a_pull_request_left_with_an_old_title_is_corrected_without_a_commit(self) -> None:
+        """#269/AC-4"""
+        forge = forge_with(CASES["both"])
+        sync_from(forge)
+        pull, _ = synced(forge)
+        wanted, pull["title"] = pull["title"], OLD_SUBJECTS[2]
+        forge.writes.clear()
+        sync_from(forge)
+        self.assertEqual(pull["title"], wanted)
+        self.assertNotIn(("create_commit", "caller"), forge.writes)
+
+
+def hook(name: str) -> ModuleType:
+    """A hook of ahrena-framework, loaded from the checkout AHRENA_FRAMEWORK names."""
+    path = Path(os.environ["AHRENA_FRAMEWORK"]) / "contributing" / "hooks" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class HookForge:
+    """What the hooks ask of the forge, answered from the fake organization."""
+
+    def __init__(self, forge: FakeForge) -> None:
+        self.issues = forge.repos["caller"].issues
+
+    def get(self, path: str) -> Value:
+        issue = self.issues.get(int(path.removeprefix("issues/")))
+        return issue and {"body": issue["body"], "state": issue["state"]}
+
+    def graphql(self, query: str, variables: Value) -> Value:
+        nodes = [{"number": number, "repository": {"nameWithOwner": f"{ORG}/caller"}} for number in self.issues]
+        return {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": nodes}}}}
+
+
+@unittest.skipUnless(os.environ.get("AHRENA_FRAMEWORK"), "AHRENA_FRAMEWORK is not set")
+class RealHooks(unittest.TestCase):
+    """The texts of the sync, judged by the hooks the callers run."""
+
+    def judge(self, name: str, forge: FakeForge) -> list[str]:
+        """What the hook finds in the repository's pull request, in a checkout with no test."""
+        module = hook(name)
+        (number, pull), = forge.repos["caller"].pulls.items()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            git(Path(tmp), "init", "-q")
+            git(Path(tmp), "commit", "-q", "--allow-empty", "-m", "x")
+            head = git(Path(tmp), "rev-parse", "HEAD")
+            event = {"repository": {"full_name": f"{ORG}/caller"},
+                     "pull_request": {"number": number, "title": pull["title"], "body": pull["body"], "base": {"sha": head}, "head": {"sha": head, "ref": pull["head"]}}}
+            findings, unchecked = module.judge(module.from_event(event), HookForge(forge))
+        self.assertEqual(unchecked, [])
+        return [str(finding) for finding in findings]
+
+    def test_269_AC_1_check_commit_message_and_check_pull_request_accept_the_three_cases(self) -> None:
+        """#269/AC-1"""
+        commits = hook("check-commit-message")
+        for what, files in CASES.items():
+            with self.subTest(what=what):
+                forge = forge_with(files)
+                forge.repos["caller"].next_number = 12344  # the squash suffix carries the pull request's number
+                sync_from(forge)
+                self.assertEqual(commits.judge(commits.Commit("sha", "gpgsig x", forge.last_message)), [])
+                self.assertEqual(self.judge("check-pull-request", forge), [])
+
+    def test_269_AC_1_the_hooks_refuse_an_old_subject(self) -> None:
+        """#269/AC-1"""
+        commits = hook("check-commit-message")
+        self.assertEqual([len(commits.subject_failures(old)) for old in OLD_SUBJECTS], [0, 1, 1])
+        forge = forge_with(CASES["the directive"])
+        sync_from(forge)
+        synced(forge)[0]["title"] = OLD_SUBJECTS[0]
+        self.assertRegex(" ".join(self.judge("check-pull-request", forge)), r"\[pr-quality\] condition 3")
+
+    def test_269_AC_2_check_traceability_accepts_the_new_issue(self) -> None:
+        """#269/AC-2"""
+        for what, files in CASES.items():
+            with self.subTest(what=what):
+                forge = forge_with(files)
+                sync_from(forge)
+                self.assertEqual(self.judge("check-traceability", forge), [])
+
+    def test_269_AC_3_check_traceability_accepts_the_issue_that_got_the_section(self) -> None:
+        """#269/AC-3"""
+        forge = forge_with(CASES["both"])
+        sync_from(forge)
+        issue = the_issue(forge)
+        issue["body"] = AcceptanceCriteria.OLD_BODY
+        self.assertRegex(" ".join(self.judge("check-traceability", forge)), "has no Acceptance criteria section")
+        sync_from(forge)
+        self.assertEqual(self.judge("check-traceability", forge), [])
 
 
 class FakeResponse:
@@ -922,6 +1160,21 @@ class RealForge(unittest.TestCase):
         forge = ads.GitHub("t", "app", Opener({"GET /repos/o/r/contents/CLAUDE.md": {"type": "symlink", "target": "AGENTS.md"}, "GET /repos/o/r/contents/AGENTS.md": missing}), org="o")
         self.assertEqual(forge.entry("r", "CLAUDE.md", "main"), ads.Entry("symlink", ""))
         self.assertIsNone(forge.entry("r", "AGENTS.md", "main"))
+
+    def test_269_AC_3_the_issue_edit_sends_only_the_body(self) -> None:
+        """#269/AC-3"""
+        opener = Opener({"PATCH /repos/o/r/issues/7": {"number": 7}})
+        ads.GitHub("t", "app", opener, org="o").update_issue_body("r", 7, "new body")
+        (request,) = opener.requests
+        self.assertEqual(json.loads(request.data), {"body": "new body"})
+
+    def test_269_AC_4_the_real_forge_reads_the_texts_the_sync_compares(self) -> None:
+        """#269/AC-4"""
+        commit = {"sha": "e" * 40, "parents": [], "author": {"email": "x"}, "message": "chore: m\n\nbody"}
+        opener = Opener({"GET /repos/o/r/git/commits/" + "e" * 40: commit, "GET /repos/o/r/pulls": [{"number": 3, "node_id": "PR_3", "title": "t", "body": None}]})
+        forge = ads.GitHub("t", "app", opener, org="o")
+        self.assertEqual(forge.commit_info("r", "e" * 40).message, "chore: m\n\nbody")
+        self.assertEqual(forge.find_open_pull("r", "b"), ads.Pull(3, "PR_3", "t", ""))
 
     def test_the_commit_goes_through_the_git_data_api_and_must_be_verified(self) -> None:
         answers = {
