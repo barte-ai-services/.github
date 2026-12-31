@@ -38,6 +38,7 @@ class HandbookBlock(unittest.TestCase):
             self.assertNotIn(retired, self.block)
 
     def test_this_repository_carries_the_current_block(self) -> None:
+        """#262/AC-3"""
         found = BLOCK.search(AGENTS.read_text(encoding="utf-8"))
         self.assertIsNotNone(found)
         self.assertEqual(found.group(0).rstrip("\n"), self.block.rstrip("\n"))
@@ -68,9 +69,16 @@ LEADS_BEFORE_187 = (
 )
 
 
-class ArgosAndAhrenaRules(unittest.TestCase):
-    """The four rules Fernando decided on 27/12/2026 (#186)."""
+LEADS_ADDED_BY_187 = (
+    "**O PR nasce aberto.**",
+    "**Uma review completa por PR.**",
+    "**Os follow-ups do Argos.**",
+    "**Comentário de bot nunca é ignorado**",
+    "**O Ahrena nunca é fixado.**",
+)
 
+
+class BlockRules(unittest.TestCase):
     def setUp(self) -> None:
         self.block = SOURCE.read_text(encoding="utf-8")
         self.bullets = [line for line in self.block.splitlines() if line.startswith("- **")]
@@ -79,6 +87,10 @@ class ArgosAndAhrenaRules(unittest.TestCase):
         found = [line for line in self.bullets if line.startswith(f"- {lead}")]
         self.assertEqual(len(found), 1, lead)
         return found[0]
+
+
+class ArgosAndAhrenaRules(BlockRules):
+    """The four rules Fernando decided on 27/12/2026 (#186)."""
 
     def test_AC1_a_pull_request_is_born_open_and_a_draft_says_why(self) -> None:
         """#187/AC-1"""
@@ -136,6 +148,21 @@ class ArgosAndAhrenaRules(unittest.TestCase):
         self.assertTrue(self.block.startswith("<!-- barte:handbook:start -->\n"))
         self.assertTrue(self.block.rstrip("\n").endswith("<!-- barte:handbook:end -->"))
         self.assertEqual(self.block.count("<!-- barte:handbook:"), 2)
+
+
+class ProviderNamesRule(BlockRules):
+    def test_AC1_a_provider_name_lives_only_in_the_connector(self) -> None:
+        """#262/AC-1"""
+        provider = self.bullet("**Nome de provedor só no conector.**")
+        for phrase in ("Campo, endereço, código de erro e regra de um provedor", "moram no conector",
+                       "Loom, Shell, Chronicle e ontologia falam em termos neutros", "Exceção pede ADR"):
+            self.assertIn(phrase, provider)
+
+    def test_AC2_the_rules_added_by_187_stay_beside_the_ones_before_it(self) -> None:
+        """#262/AC-2"""
+        for lead in LEADS_BEFORE_187 + LEADS_ADDED_BY_187:
+            with self.subTest(lead=lead):
+                self.bullet(lead)
 
 
 def job(text: str, name: str) -> str:
