@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """The second automated review, focused on one risk (barte-ai-services/.github#173).
 
-The CI Argos approves a pull request and its Decisor does not answer `auto_merge`: instead of a person, a
-second review decides. It is the same model runtime, started again with nothing of the first review: it gets
+The CI Argos approves a pull request and its Decisor sees a risk: instead of a person, a second review decides. It is the same model runtime, started again with nothing of the first review: it gets
 the diff and the area of the risk, and it is not told what the first one concluded.
 
 Run by the second-review job of the reusable argos.yml, from the commit of that workflow and never from the
 pull request, in a checkout of the head with its history. Three steps, so that no token of GitHub is in the
 environment of the one that runs the model:
 - `plan` (GH_TOKEN, REPO, PR, BASE, HEAD, INHERITED) reads the pull request's comments and writes `run`,
-  `areas` and `base` to GITHUB_OUTPUT. The model does not run when the review is not due, when it already
-  spoke about this diff, or when it asked for changes on MAX_ROUNDS commits;
+  `areas`, `base` and `rule` to GITHUB_OUTPUT. The model does not run when the review is not due, when it already
+  spoke about this diff, or when it asked for changes on MAX_ROUNDS commits. A Decisor that was unavailable is
+  no risk by itself (#182): the fixed rule sends the change to the model only when it touches a risk area, and
+  otherwise writes `release` instead of `run`;
 - `review` (the model's key, ARGOS_IMAGE, ARGOS_MODEL, PR, BASE, HEAD, AREAS) runs the model and leaves its
   answer in RUNNER_TEMP. It fails when the model did not conclude, which refuses the merge and is not a round;
-- `publish` (GH_TOKEN of the Argos app, REPO, PR, HEAD, MERGE_BASE, AREAS) posts the opinion as a new comment.
+- `publish` (GH_TOKEN of the Argos app, REPO, PR, HEAD, MERGE_BASE, AREAS, RULE) posts the opinion as a new comment;
+- `release` (GH_TOKEN of the Argos app, REPO, PR, BASE, HEAD, MERGE_BASE, INHERITED) plans again and, only when the
+  fixed rule lets the change go on without the model, posts the comment that releases the head and says why (#182).
 
 What the model wrote is data: only the verdict word, and findings cut to one line each, reach the comment,
 below a first line this script writes. argos_verdict.py reads that line, and only in a comment of the app.
@@ -112,6 +115,18 @@ AREAS = {
     ),
 }
 DEFAULT_AREA = "behavior"
+# What the runtime writes when it could not ask the Decisor (it asks again first), and what the review job writes
+# when the runtime wrote no decision at all. Any other answer that is not `auto_merge` is a risk. (#182)
+UNAVAILABLE = re.compile(r"^hold_for_human:\s*(?:Decisor indispon\u00edvel\b|sem decisor\s*$)")
+# The fixed rule for an unavailable Decisor (#182): a change that touches one of these goes to the second review, on
+# the area it touches; any other goes on without it. Security, access and permissions, migrations, and the
+# workflows and actions under .github/.
+RISK_AREAS = {
+    "security": AREAS["security"].paths,
+    "permissions": AREAS["permissions"].paths,
+    "data": paths(r"(^|[/_.-])(migrations?|alembic|flyway|liquibase)([/_.-]|$)"),
+    "supply_chain": paths(r"^\.github/(workflows|actions)/"),
+}
 # How the Decisor's answer names an area, once it carries one: `hold_for_human: area=data, ...`. (#173)
 NAMED = re.compile(r"\b(?:risk_)?area=([a-z_]+)")
 
@@ -206,6 +221,11 @@ def areas_of(decision: str, changed: list[str]) -> list[str]:
     ] or [DEFAULT_AREA]
 
 
+def risk_areas(changed: list[str]) -> list[str]:
+    """The risk areas of the fixed rule that the changed paths touch, in the order of AREAS. (#182)"""
+    return [name for name, pattern in RISK_AREAS.items() if pattern and any(pattern.search(path) for path in changed)]
+
+
 def git(*args: str, cwd: str | None = None) -> bytes:
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True).stdout
 
@@ -215,40 +235,59 @@ def output(**values: str) -> None:
         handle.writelines(f"{name}={value}\n" for name, value in values.items())
 
 
-def plan() -> int:
+def planned() -> tuple[dict[str, str], str]:
+    """What the plan writes to GITHUB_OUTPUT, and the line it prints. (#173, #182)"""
     env = os.environ
     repo, number, head = env["REPO"], env["PR"], env["HEAD"]
     said = spoken(repo, number, pages(f"repos/{repo}/issues/{number}/comments"))
     commit = reviewed(said.review)
     if said.altered_at:
-        return skip("alguém além do Argos editou ou apagou um comentário dele")
+        return skipped("alguém além do Argos editou ou apagou um comentário dele")
     if said.review is None:
-        return skip("o Argos não deixou parecer neste PR")
+        return skipped("o Argos não deixou parecer neste PR")
     # The review job proved that an inherited opinion is about the same diff. (#173)
     if commit is None or not approves(said.review, head, same_diff=env.get("INHERITED") == "true"):
-        return skip("o parecer do Argos não aprova este head")
+        return skipped("o parecer do Argos não aprova este head")
     if decided(said.review.body) == "auto_merge":
-        return skip("o Decisor respondeu auto_merge")
+        return skipped("o Decisor respondeu auto_merge")
     # The same diff is not read twice: a run repeated until it approves would not be a review. (#173)
     bases = {c: git("merge-base", env["BASE"], c).decode().strip() for c in {head, commit}}
     opinion = newest([o for o in counted(said.opinions, bases) if o.current], bases)
     if opinion is not None:
-        return skip(f"a segunda revisão já {'aprovou' if opinion.approved else 'pediu mudanças em'} {opinion.commit[:7]}")
+        return skipped(f"a segunda revisão já {'aprovou' if opinion.approved else 'pediu mudanças em'} {opinion.commit[:7]}")
     if rounds(said.opinions) >= MAX_ROUNDS:
-        return skip(f"a segunda revisão já pediu mudanças em {MAX_ROUNDS} commits: uma pessoa decide")
+        return skipped(f"a segunda revisão já pediu mudanças em {MAX_ROUNDS} commits: uma pessoa decide")
     base = bases[head]
     header = HEADER.search(said.review.body)
     decisor = DECISOR.search(header.group(0)) if header else None
+    decision = decisor.group(1) if decisor else ""
     names = git("diff", "--name-only", "--no-renames", "-z", f"{base}...{head}").decode("utf-8", "replace")
-    areas = areas_of(decisor.group(1) if decisor else "", [name for name in names.split("\0") if name])
-    output(run="true", areas=",".join(areas), base=base)
-    print(f"segunda revisão: {', '.join(AREAS[a].label for a in areas)}")
-    return 0
+    changed = [name for name in names.split("\0") if name]
+    if UNAVAILABLE.match(decision):
+        # Never because the Decisor is down: only the fixed rule sends the change to the model. (#182)
+        areas = risk_areas(changed)
+        if not areas:
+            return {"run": "false", "release": "true", "base": base, "rule": "no_risk_area"}, (
+                "segunda revisão: não roda, o Decisor ficou indisponível e a regra fixa não acha área de risco no PR"
+            )
+        labels = ", ".join(AREAS[a].label for a in areas)
+        return {"run": "true", "areas": ",".join(areas), "base": base, "rule": "risk_area"}, (
+            f"segunda revisão: o Decisor ficou indisponível, e a regra fixa a manda para {labels}"
+        )
+    areas = areas_of(decision, changed)
+    return {"run": "true", "areas": ",".join(areas), "base": base, "rule": "decisor"}, (
+        f"segunda revisão: {', '.join(AREAS[a].label for a in areas)}"
+    )
 
 
-def skip(why: str) -> int:
-    output(run="false")
-    print(f"segunda revisão: não roda, {why}")
+def skipped(why: str) -> tuple[dict[str, str], str]:
+    return {"run": "false"}, f"segunda revisão: não roda, {why}"
+
+
+def plan() -> int:
+    values, said = planned()
+    output(**values)
+    print(said)
     return 0
 
 
@@ -440,7 +479,7 @@ def listed(finding: Json) -> str:
     return f"- {icon} {line(finding.get('title')) or 'achado sem título'}" + (f" ({at})" if at else "")
 
 
-def body(said: Said, head: str, base: str, areas: list[str]) -> list[str]:
+def body(said: Said, head: str, base: str, areas: list[str], rule: str = "decisor") -> list[str]:
     """The lines of the comment above its closing. (#173)"""
     verdict = "approve" if said.approved else "request_changes"
     ordered = blocking(said.findings) + [f for f in said.findings if f["severity"] != "blocking"]
@@ -450,8 +489,7 @@ def body(said: Said, head: str, base: str, areas: list[str]) -> list[str]:
         "",
         f"**Veredito:** `{verdict}`  ·  **Foco:** {', '.join(AREAS[a].label for a in areas)}",
         "",
-        "O Argos aprovou, mas o Decisor não respondeu `auto_merge`. Por isso uma segunda revisão automática, sem ver a "
-        "conclusão da primeira, leu o PR com foco nesse risco.",
+        WHY.get(rule, WHY["decisor"]),
         "",
     ]
     if said.narration:
@@ -461,6 +499,16 @@ def body(said: Said, head: str, base: str, areas: list[str]) -> list[str]:
     if len(ordered) > FINDINGS_SHOWN:
         text += [f"E mais {len(ordered) - FINDINGS_SHOWN} achados.", ""]
     return text
+
+
+# Why the second review read the pull request, by the `rule` of the plan. (#182)
+WHY = {
+    "decisor": "O Argos aprovou, mas o Decisor não respondeu `auto_merge`: viu um risco. Por isso uma segunda revisão "
+    "automática, sem ver a conclusão da primeira, leu o PR com foco nesse risco.",
+    "risk_area": "O Argos aprovou, e o Decisor ficou indisponível. Pela regra fixa, uma mudança que toca uma área de risco "
+    "(segurança, migrações, workflows em `.github/`, acesso e permissões) vai para a segunda revisão, e este PR toca o "
+    "foco acima. Por isso uma segunda revisão automática, sem ver a conclusão da primeira, leu o PR com foco nesse risco.",
+}
 
 
 def closing(said: Said, asked: int) -> str:
@@ -486,19 +534,58 @@ def publish() -> int:
     said = opinion(parsed(Path(env["RUNNER_TEMP"], "second-review.json").read_text(encoding="utf-8")))
     comments = f"repos/{repo}/issues/{number}/comments"
     asked = rounds([o for o in read_opinions(pages(comments)) if o.commit != head])
-    parts = [*body(said, head, env["MERGE_BASE"], env["AREAS"].split(",")), closing(said, asked)]
-    text = "\n".join([*parts, "", f"<sub>commit {head[:7]} · segunda revisão</sub>", ""])
-    posted = gh("-X", "POST", comments, "-f", f"body={text}")
-    # The verdict and the gate read only the app's comments: one of another account would leave the merge refused. (#173)
-    if posted["user"]["login"] != ARGOS:
-        raise NotConcluded("o comentário não saiu com a identidade do app do Argos")
+    rule = env.get("RULE") or "decisor"
+    parts = [*body(said, head, env["MERGE_BASE"], env["AREAS"].split(","), rule), closing(said, asked)]
+    posted(comments, "\n".join([*parts, "", f"<sub>commit {head[:7]} · segunda revisão</sub>", ""]))
     print(f"segunda revisão: {'approve' if said.approved else 'request_changes'}")
+    return 0
+
+
+def posted(comments: str, text: str) -> None:
+    answer = gh("-X", "POST", comments, "-f", f"body={text}")
+    # The verdict and the gate read only the app's comments: one of another account would leave the merge refused. (#173)
+    if answer["user"]["login"] != ARGOS:
+        raise NotConcluded("o comentário não saiu com a identidade do app do Argos")
+
+
+def release() -> int:
+    """The fixed rule lets this head go on without the second review: the comment says so and releases it. (#182)
+
+    It plans again, with what the pull request says now, and posts nothing unless that plan releases. Its first
+    line is the one an approve of the second review has, so argos_verdict.py and argos_merge_gate.py read it as
+    they read one; the text says that no second review read the pull request, and why.
+    """
+    env = os.environ
+    repo, number, head = env["REPO"], env["PR"], env["HEAD"]
+    values, _ = planned()
+    if values.get("release") != "true":
+        raise NotConcluded("a regra fixa não libera este head sem a segunda revisão")
+    base = values["base"]
+    if env.get("MERGE_BASE", base) != base:
+        raise NotConcluded("a base do PR mudou desde o plano")
+    text = "\n".join([
+        f"<!-- argos-second-review commit={head} base={base} verdict=approve -->",
+        "## Ahrena · Segunda revisão",
+        "",
+        "**Veredito:** `approve`  ·  **Regra fixa:** nenhuma área de risco",
+        "",
+        "O Argos aprovou, e o Decisor ficou indisponível. Pela regra fixa, uma mudança que toca uma área de risco "
+        "(segurança, migrações, workflows em `.github/`, acesso e permissões) vai para a segunda revisão, e as outras "
+        "seguem sem ela. Este PR não toca nenhuma área de risco: nenhuma segunda revisão leu o PR.",
+        "",
+        "O PR entra quando os checks obrigatórios passarem.",
+        "",
+        f"<sub>commit {head[:7]} · regra fixa, sem segunda revisão</sub>",
+        "",
+    ])
+    posted(f"repos/{repo}/issues/{number}/comments", text)
+    print("segunda revisão: dispensada pela regra fixa")
     return 0
 
 
 def main() -> int:
     try:
-        return {"plan": plan, "review": review, "publish": publish}[sys.argv[1]]()
+        return {"plan": plan, "review": review, "publish": publish, "release": release}[sys.argv[1]]()
     except NotConcluded as error:
         print(f"::error::a segunda revisão não concluiu: {error}. O PR não entra; rode de novo os jobs que falharam.")
     except Exception as error:  # Whatever fails refuses. Only the type: the message may carry a response. (#173)

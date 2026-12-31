@@ -155,7 +155,8 @@ class Plan(SecondReview):
         """#173/AC-2: also when the Decisor did not answer, or cannot be read."""
         for decision in (*RISKS, *NO_DECISION):
             with self.subTest(decision=decision):
-                self.assertEqual(self.plan(self.given(self.first(decision))), {"run": "true", "areas": "data", "base": self.fork})
+                self.assertEqual(self.plan(self.given(self.first(decision)))["run"], "true")
+                self.assertEqual(self.plan(self.given(self.first(decision)))["areas"], "data")
 
     def test_it_runs_only_after_an_approve_of_this_head_that_the_app_wrote(self) -> None:
         """#173/AC-2"""
@@ -213,6 +214,115 @@ class Plan(SecondReview):
         done = self.execute("plan", self.given(self.first(), deny=["issues/5/comments"]), GH_TOKEN="job")
         self.assertEqual(done.returncode, 1)
         self.assertEqual((self.root / "output").read_text(), "")
+
+
+UNAVAILABLE = (
+    "hold_for_human: Decisor indisponível (429 quota of the day used up)",
+    "hold_for_human: Decisor indisponível (timeout)",
+    "hold_for_human: sem decisor",
+)
+RISK_PATHS = {
+    "src/auth/login.ts": "security", "lib/secrets.py": "security", "app/permissions.py": "permissions",
+    "infra/iam/policy.json": "permissions", "db/migrations/0002_x.py": "data", "alembic/versions/1.py": "data",
+    ".github/workflows/deploy.yml": "supply_chain", ".github/actions/setup/action.yml": "supply_chain",
+}
+# Paths that areas_of reads as a risk of their own, but that the fixed rule of #182 does not send. (#182)
+PLAIN_PATHS = ("src/orders/total.py", "docs/guide.md", "src/api/orders.py", "package-lock.json", "main.tf")
+
+
+class Rule(SecondReview):
+    """The Decisor answered, failed, or could not answer at all. (#182)"""
+
+    def change(self, files: dict[str, str]) -> None:
+        """This pull request becomes one commit with these files over the fork point."""
+        self.git("checkout", "-q", "-B", "other", self.fork)
+        self.head = self.commit(files)
+
+    def test_a_risk_runs_it_and_no_risk_does_not(self) -> None:
+        """#182/AC-1"""
+        self.change({"src/orders/total.py": "x\n"})
+        self.assertEqual(self.plan(self.given(self.first(HOLD_FOR_HUMAN))),
+                         {"run": "true", "areas": "behavior", "base": self.fork, "rule": "decisor"})
+        self.assertEqual(self.plan(self.given(self.first("auto_merge: risco=low"))), {"run": "false"})
+
+    def test_an_answer_on_the_retry_decides(self) -> None:
+        """#182/AC-2: the runtime asks again; what reaches the comment is the answer, and it decides."""
+        self.change({"db/migrations/0002_x.py": "x\n"})
+        self.assertEqual(self.plan(self.given(self.first("auto_merge: risco=low"))), {"run": "false"})
+        self.change({"src/orders/total.py": "x\n"})
+        self.assertEqual(self.plan(self.given(self.first(HOLD_FOR_HUMAN)))["rule"], "decisor")
+
+    def test_a_failed_decisor_sends_a_risky_change_to_the_second_review(self) -> None:
+        """#182/AC-3"""
+        for path, area in RISK_PATHS.items():
+            for decision in UNAVAILABLE:
+                with self.subTest(path=path, decision=decision):
+                    self.change({path: "x\n", "src/orders/total.py": "x\n"})
+                    self.assertEqual(self.plan(self.given(self.first(decision))),
+                                     {"run": "true", "areas": area, "base": self.fork, "rule": "risk_area"})
+
+    def test_a_failed_decisor_lets_any_other_change_go_on_without_it(self) -> None:
+        """#182/AC-3"""
+        for path in PLAIN_PATHS:
+            for decision in UNAVAILABLE:
+                with self.subTest(path=path, decision=decision):
+                    self.change({path: "x\n"})
+                    self.assertEqual(self.plan(self.given(self.first(decision))),
+                                     {"run": "false", "release": "true", "base": self.fork, "rule": "no_risk_area"})
+
+    def test_an_answer_that_cannot_be_read_still_runs_it(self) -> None:
+        """#182/AC-3: only a Decisor that said it was unavailable falls to the rule; anything else is not read as safe."""
+        self.change({"src/orders/total.py": "x\n"})
+        for decision in NO_DECISION:
+            with self.subTest(decision=decision):
+                self.assertEqual(self.plan(self.given(self.first(decision)))["rule"], "decisor")
+
+    def test_the_release_is_a_comment_of_the_app_that_the_gate_and_the_verdict_read(self) -> None:
+        """#182/AC-3 #182/AC-4"""
+        self.change({"docs/guide.md": "x\n"})
+        first = self.first(UNAVAILABLE[0])
+        done = self.execute("release", self.given(first), GH_TOKEN="app", MERGE_BASE=self.fork)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        text = self.comment()
+        self.assertTrue(text.startswith(f"<!-- argos-second-review commit={self.head} base={self.fork} verdict=approve -->\n"))
+        self.assertIn("Decisor ficou indisponível", text)
+        self.assertIn("regra fixa", text)
+        self.assertIn("nenhuma área de risco", text)
+        # What the Decisor's provider answered is not repeated. (#182)
+        self.assertNotIn("429", text)
+        self.assertNotIn("quota", text)
+        after = self.given(first, {**second(), "body": text})
+        self.assertTrue(self.gate(after).startswith("approve "), self.gate(after))
+        self.assertEqual(self.plan(after)["run"], "false")
+        self.assertNotIn("release", self.plan(after))
+
+    def test_the_release_posts_nothing_when_the_rule_does_not_release(self) -> None:
+        """#182/AC-3: a risky change, an answer of the Decisor, or no approve: nothing goes out."""
+        self.change({"src/auth/login.ts": "x\n"})
+        for given in (self.given(self.first(UNAVAILABLE[0])), self.given(self.first(HOLD_FOR_HUMAN)), self.given()):
+            done = self.execute("release", given, GH_TOKEN="app", MERGE_BASE=self.fork)
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertNotIn("POST", (self.root / "gh.log").read_text())
+
+    def test_the_release_must_go_out_as_the_app(self) -> None:
+        """#182/AC-3"""
+        self.change({"docs/guide.md": "x\n"})
+        given = self.given(self.first(UNAVAILABLE[0]), posts_as="github-actions[bot]")
+        self.assertEqual(self.execute("release", given, GH_TOKEN="app", MERGE_BASE=self.fork).returncode, 1)
+
+    def test_the_second_review_says_why_it_ran(self) -> None:
+        """#182/AC-4"""
+        self.assertEqual(self.review(APPROVES).returncode, 0)
+        for rule, says in {
+            "risk_area": ("Decisor ficou indisponível", "regra fixa", "dados"),
+            "decisor": ("o Decisor não respondeu `auto_merge`",),
+        }.items():
+            with self.subTest(rule):
+                self.assertEqual(self.review(APPROVES).returncode, 0)
+                done = self.publish(self.given(self.first()), RULE=rule)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                for text in says:
+                    self.assertIn(text, self.comment())
 
 
 class Areas(unittest.TestCase):
@@ -490,8 +600,22 @@ class Workflow(unittest.TestCase):
         self.assertEqual(re.findall(r"secrets\.[\w-]+", steps[model]), ["secrets.claude-token"])
         self.assertIn("persist-credentials: false", steps[0])
         self.assertNotIn("continue-on-error", self.job)
-        for i in (model, app, app + 1):
-            self.assertIn("if: steps.plan.outputs.run == 'true'", steps[i])
+        for i in (model, app + 1):
+            self.assertIn("if: steps.plan.outputs.run == 'true'\n", steps[i])
+        self.assertIn("if: steps.plan.outputs.run == 'true' || steps.plan.outputs.release == 'true'\n", steps[app])
+
+    def test_the_rule_releases_with_the_apps_token_and_no_model(self) -> None:
+        """#182/AC-3 #182/AC-6"""
+        steps = self.steps()
+        app = next(i for i, s in enumerate(steps) if "create-github-app-token" in s)
+        release = next(i for i, s in enumerate(steps) if "argos_second_review.py\" release" in s)
+        self.assertGreater(release, app)
+        self.assertIn("if: steps.plan.outputs.release == 'true'\n", steps[release])
+        self.assertIn("GH_TOKEN: ${{ steps.app.outputs.token }}", steps[release])
+        self.assertIn("MERGE_BASE: ${{ steps.plan.outputs.base }}", steps[release])
+        self.assertNotIn("secrets.", steps[release])
+        publish = next(i for i, s in enumerate(steps) if "argos_second_review.py\" publish" in s)
+        self.assertIn("RULE: ${{ steps.plan.outputs.rule }}", steps[publish])
 
     def test_both_reviews_run_the_same_image(self) -> None:
         # The review job runs `latest`; the second job keeps its digest of the same image until it moves too.
@@ -503,7 +627,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("job.workflow_sha", self.job)
         self.assertIn("^[0-9a-f]{40}$", self.job)
         runs = re.findall(r"python3 .*", self.job)
-        self.assertEqual(len(runs), 3)
+        self.assertEqual(len(runs), 4)
         self.assertTrue(all(r.startswith('python3 -I "$RUNNER_TEMP/argos-second-bin/argos_second_review.py"') for r in runs), runs)
 
     def test_the_wait_is_bounded(self) -> None:
