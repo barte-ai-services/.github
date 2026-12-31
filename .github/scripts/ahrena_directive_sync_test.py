@@ -1,4 +1,4 @@
-"""Tests of the Ahrena directive sync (barte-ai-services/.github#243, part P2b).
+"""Tests of the directive and handbook block sync (barte-ai-services/.github#243, part P2b, and #266).
 
 No network: the forge is an in-memory fake behind the same interface the real one implements, the installer is a fixture
 in a temporary git repository, and the real REST client is driven by a fake opener. No real organization data: every
@@ -40,6 +40,9 @@ APP_EMAIL = "1+example-app[bot]@users.noreply.github.com"
 COMMIT = "a" * 40
 OLD = f"{ads.START}\n## Old directive\n\nThe text the installer wrote before.\n{ads.END}"
 NEW = f"{ads.START}\n## New directive\n\nThe text the installer writes now.\n{ads.END}"
+HANDBOOK_START, HANDBOOK_END = "<!-- barte:handbook:start -->", "<!-- barte:handbook:end -->"
+HANDBOOK_OLD = f"{HANDBOOK_START}\nhandbook\n{HANDBOOK_END}"
+HANDBOOK_NEW = f"{HANDBOOK_START}\n## New handbook\n\nThe text of agents/handbook-block.md now.\n{HANDBOOK_END}"
 RENDERED = ads.Rendered(COMMIT, {"CLAUDE.md": NEW, "AGENTS.md": NEW})
 SETTINGS = json.dumps({"extraKnownMarketplaces": {"ahrena": {"source": {"source": "github", "repo": "x/y", "ref": "main"}}}})
 LABELS = ["ci 🏗️", "documentation 📃", "bug", "enhancement"]
@@ -54,8 +57,8 @@ def claude_md(block: str) -> str:
     return f"# Repo\n\nBefore the block, kept.\n\n{block}\n\nAfter the block, kept.\n"
 
 
-def agents_md(block: str) -> str:
-    return f"# AGENTS.md\n\n<!-- barte:handbook:start -->\nhandbook\n<!-- barte:handbook:end -->\n\n{block}\n"
+def agents_md(block: str, handbook: str = HANDBOOK_OLD) -> str:
+    return f"# AGENTS.md\n\nBefore the blocks, kept.\n\n{handbook}\n\nBetween the blocks, kept.\n\n{block}\n\nAfter the blocks, kept.\n"
 
 
 @dataclass
@@ -617,6 +620,250 @@ class Main(unittest.TestCase):
         self.assertEqual(forge.writes, [])
 
 
+def git(repo: Path, *args: str) -> str:
+    """git with a fixed identity and date, so the same content is the same commit in every run."""
+    fixed = {"GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}
+    options = ("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false")
+    return subprocess.run(["git", "-C", str(repo), *options, *args], check=True, capture_output=True, text=True, env={**os.environ, **fixed}).stdout.strip()
+
+
+@dataclass(frozen=True)
+class Result:
+    code: int
+    out: str
+    summary: str
+    source: str
+
+
+def sync_from(forge: FakeForge, handbook: str = f"{HANDBOOK_NEW}\n", dry_run: bool = False, later_commit: bool = False) -> Result:
+    """The `sync` command as the workflow runs it, against a checkout whose agents/handbook-block.md is `handbook`."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "source"
+        block = repo / "agents" / "handbook-block.md"
+        block.parent.mkdir(parents=True)
+        block.write_bytes(handbook.encode())
+        git(repo, "init", "-q")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "the handbook block")
+        source = git(repo, "rev-parse", "HEAD")
+        if later_commit:
+            git(repo, "commit", "-q", "--allow-empty", "-m", "something else")
+        summary = Path(tmp) / "summary.md"
+        summary.touch()
+        env = {"GH_TOKEN": "t0ken-for-tests", "APP_SLUG": "example-app", "RENDERED": json.dumps({"commit": COMMIT, "blocks": RENDERED.blocks}),
+               "DRY_RUN": str(dry_run).lower()}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = ads.main(["sync", "--org", ORG, "--handbook", str(block), "--summary", str(summary)], env=env, forge=forge)
+        return Result(code, out.getvalue(), summary.read_text(encoding="utf-8"), source)
+
+
+def forge_with(files: dict[str, str | ads.Entry], name: str = "caller") -> FakeForge:
+    forge = FakeForge()
+    forge.add_repo(name, files)
+    return forge
+
+
+def synced(forge: FakeForge, name: str = "caller") -> tuple[dict[str, Value], dict[str, ads.Entry]]:
+    """The one pull request of the repository and the files of its branch."""
+    (pull,) = forge.repos[name].pulls.values()
+    return pull, forge.files_at(name, pull["head"])
+
+
+def handbook_check_reads(text: str) -> str:
+    """What handbook-check.yml compares with agents/handbook-block.md, by its own awk program."""
+    program = "/<!-- barte:handbook:start -->/{p=1} p{print} /<!-- barte:handbook:end -->/{p=0}"
+    return subprocess.run(["awk", program], input=text, capture_output=True, text=True, check=True).stdout
+
+
+class HandbookPull(unittest.TestCase):
+    def test_266_AC_1_one_pull_request_changes_only_the_text_of_the_two_blocks(self) -> None:
+        """#266/AC-1 #254/AC-1"""
+        forge = forge_with({ads.SETTINGS: SETTINGS, "CLAUDE.md": claude_md(OLD), "AGENTS.md": agents_md(OLD), "README.md": "r\n"})
+        result = sync_from(forge)
+        self.assertEqual(result.code, 0)
+        pull, files = synced(forge)
+        self.assertEqual(files["AGENTS.md"].text, agents_md(NEW, HANDBOOK_NEW))
+        self.assertEqual(files["CLAUDE.md"].text, claude_md(NEW))
+        self.assertEqual(files["README.md"].text, "r\n")
+        self.assertEqual(forge.writes.count(("create_commit", "caller")), 1)
+        for text in (pull["body"], forge.last_message):
+            for named in ("ahrena:agency", "barte:handbook", COMMIT, result.source):
+                self.assertIn(named, text)
+        self.assertEqual(pull["title"], f"chore(agency): sync the Ahrena directive {COMMIT[:7]} and the handbook block {result.source[:7]}")
+
+    def test_266_AC_1_the_texts_name_only_the_block_that_changes(self) -> None:
+        """#266/AC-1"""
+        forge = forge_with({ads.SETTINGS: SETTINGS, "CLAUDE.md": claude_md(NEW), "AGENTS.md": agents_md(NEW)})
+        source = sync_from(forge).source
+        pull, _ = synced(forge)
+        self.assertEqual(pull["title"], f"chore(agency): sync the handbook block from barte-ai-services/.github {source[:7]}")
+        for text in (pull["body"], forge.last_message):
+            self.assertIn(source, text)
+            self.assertNotIn(COMMIT, text)
+            self.assertNotIn("ahrena:agency", text)
+        forge = forge_with({ads.SETTINGS: SETTINGS, "CLAUDE.md": claude_md(OLD), "AGENTS.md": agents_md(NEW, HANDBOOK_NEW)})
+        source = sync_from(forge).source
+        pull, _ = synced(forge)
+        self.assertEqual(pull["title"], f"chore(agency): sync the Ahrena directive from ahrena-framework {COMMIT[:7]}")
+        for text in (pull["body"], forge.last_message):
+            self.assertNotIn(source, text)
+            self.assertNotIn("barte:handbook", text)
+
+    def test_266_AC_1_a_synced_file_passes_handbook_check(self) -> None:
+        """#266/AC-1"""
+        for text in (agents_md(NEW), f"# A\n\n{HANDBOOK_OLD}", f"{HANDBOOK_OLD}\n"):
+            with self.subTest(text=text[-30:]):
+                forge = forge_with({"AGENTS.md": text})
+                sync_from(forge)
+                _, files = synced(forge)
+                self.assertEqual(handbook_check_reads(files["AGENTS.md"].text), f"{HANDBOOK_NEW}\n")
+
+    def test_266_AC_1_a_handbook_block_outside_agents_md_is_not_touched(self) -> None:
+        """#266/AC-1"""
+        forge = forge_with({ads.SETTINGS: SETTINGS, "CLAUDE.md": agents_md(NEW), "AGENTS.md": agents_md(NEW)})
+        sync_from(forge)
+        self.assertEqual(set(forge.last_files), {"AGENTS.md"})
+
+    def test_266_AC_1_a_source_that_is_not_one_block_is_refused_and_nothing_is_written(self) -> None:
+        """#266/AC-1"""
+        sources = {
+            "empty": "",
+            "no markers": "handbook\n",
+            "two blocks": f"{HANDBOOK_NEW}\n{HANDBOOK_NEW}\n",
+            "text before": f"x\n{HANDBOOK_NEW}\n",
+            "text after": f"{HANDBOOK_NEW}\nx\n",
+            "no final newline": HANDBOOK_NEW,
+            "a directive inside": f"{HANDBOOK_START}\n{NEW}\n{HANDBOOK_END}\n",
+            "over the limit": f"{HANDBOOK_START}\n{'x' * ads.MAX_BLOCK}\n{HANDBOOK_END}\n",
+        }
+        for what, source in sources.items():
+            with self.subTest(what=what):
+                forge = forge_with({ads.SETTINGS: SETTINGS, "AGENTS.md": agents_md(OLD)})
+                result = sync_from(forge, source)
+                self.assertEqual(result.code, 2)
+                self.assertIn("agents/handbook-block.md", result.out)
+                self.assertEqual(forge.writes, [])
+
+
+class HandbookCurrent(unittest.TestCase):
+    def test_266_AC_2_a_repository_with_both_blocks_current_gets_nothing(self) -> None:
+        """#266/AC-2 #254/AC-2"""
+        forge = forge_with({ads.SETTINGS: SETTINGS, "CLAUDE.md": claude_md(NEW), "AGENTS.md": agents_md(NEW, HANDBOOK_NEW)})
+        forge.add_repo("handbook-only", {"AGENTS.md": f"{HANDBOOK_NEW}\n"})
+        result = sync_from(forge)
+        self.assertEqual(result.code, 0)
+        self.assertEqual(forge.writes, [])
+        self.assertIn("| `caller` | current |", result.summary)
+        self.assertIn("| `handbook-only` | current |", result.summary)
+
+
+class HandbookDryRun(unittest.TestCase):
+    def test_266_AC_3_the_dry_run_lists_the_handbook_diff_and_opens_nothing(self) -> None:
+        """#266/AC-3 #254/AC-3"""
+        hostile = HANDBOOK_OLD.replace("handbook\n", "handbook\n::error::forged\n", 1)
+        forge = forge_with({"AGENTS.md": agents_md(OLD, hostile)})
+        result = sync_from(forge, dry_run=True)
+        self.assertEqual(result.code, 0)
+        self.assertEqual(forge.writes, [])
+        token = re.search(r"^::stop-commands::(\S+)$", result.out, re.MULTILINE)
+        assert token is not None
+        guarded = result.out[token.end():result.out.index(f"\n::{token.group(1)}::")]
+        for line in ("--- a/AGENTS.md", "-::error::forged", "+## New handbook"):
+            self.assertIn(line, guarded)
+            self.assertEqual(result.out.count(line), 1)
+            self.assertIn(line, result.summary)
+        self.assertIn("| `caller` | would open |", result.summary)
+
+
+class HandbookWithoutAhrena(unittest.TestCase):
+    def test_266_AC_4_only_the_handbook_block_changes(self) -> None:
+        """#266/AC-4"""
+        settings = json.dumps({"extraKnownMarketplaces": {"barte": {}}})
+        forge = forge_with({ads.SETTINGS: settings, "CLAUDE.md": claude_md(OLD), "AGENTS.md": agents_md(OLD)})
+        result = sync_from(forge)
+        self.assertEqual(result.code, 0)
+        pull, files = synced(forge)
+        self.assertEqual(files["AGENTS.md"].text, agents_md(OLD, HANDBOOK_NEW))
+        self.assertEqual(files["CLAUDE.md"].text, claude_md(OLD))
+        self.assertNotIn("ahrena:agency", pull["body"])
+        (issue,) = forge.repos["caller"].issues.values()
+        self.assertIn("barte:handbook", issue["body"])
+        self.assertIn(result.source, issue["body"])
+        self.assertNotIn(COMMIT, issue["body"])
+
+    def test_266_AC_4_a_repository_with_neither_is_skipped(self) -> None:
+        """#266/AC-4"""
+        forge = forge_with({"AGENTS.md": f"# A\n\n{OLD}\n"})
+        forge.add_repo("bare", {"README.md": "r\n"})
+        forge.add_repo("archived", {"AGENTS.md": agents_md(OLD)}, archived=True)
+        result = sync_from(forge)
+        self.assertEqual(forge.writes, [])
+        for name in ("caller", "bare", "archived"):
+            self.assertIn(f"| `{name}` | skipped |", result.summary)
+
+
+class HandbookOpenSync(unittest.TestCase):
+    def test_266_AC_5_an_open_directive_sync_is_updated_in_place(self) -> None:
+        """#266/AC-5"""
+        forge = forge_with({ads.SETTINGS: SETTINGS, "CLAUDE.md": claude_md(OLD), "AGENTS.md": agents_md(OLD)})
+        sync_from(forge, f"{HANDBOOK_OLD}\n")
+        before, _ = synced(forge)
+        self.assertNotIn("handbook", before["title"])
+        head = before["head"]
+        self.assertRegex(head, r"^chore/\d+-ahrena-directive-sync$")
+        result = sync_from(forge)
+        pull, files = synced(forge)
+        self.assertEqual(pull["head"], head)
+        self.assertEqual(len(forge.repos["caller"].issues), 1)
+        self.assertEqual(files["AGENTS.md"].text, agents_md(NEW, HANDBOOK_NEW))
+        self.assertIn("handbook block", pull["title"])
+        self.assertIn(result.source, pull["body"])
+
+    def test_266_AC_5_a_later_commit_of_the_source_repository_changes_nothing(self) -> None:
+        """#266/AC-5 #243/AC-6"""
+        forge = forge_with({"AGENTS.md": agents_md(OLD)})
+        sync_from(forge)
+        before = dict(synced(forge)[0])
+        forge.writes.clear()
+        self.assertEqual(sync_from(forge, later_commit=True).code, 0)
+        self.assertEqual(synced(forge)[0], before)
+        for write in ("create_commit", "move_branch", "create_issue", "create_pull"):
+            self.assertNotIn((write, "caller"), forge.writes)
+
+
+class HandbookLeftAlone(unittest.TestCase):
+    CASES: dict[str, tuple[str | ads.Entry, str]] = {
+        "missing": ("# A\n", "no barte:handbook block"),
+        "repeated": (f"{HANDBOOK_OLD}\n\n{HANDBOOK_OLD}\n", "barte:handbook block repeated or malformed"),
+        "no end": (f"{HANDBOOK_START}\nhandbook\n", "barte:handbook block repeated or malformed"),
+        "reversed": (f"{HANDBOOK_END}\nhandbook\n{HANDBOOK_START}\n", "barte:handbook block repeated or malformed"),
+        "text after the end marker": (f"{HANDBOOK_OLD} tail\n", "barte:handbook block repeated or malformed"),
+        "text before the start marker": (f"head {HANDBOOK_OLD}\n", "barte:handbook block repeated or malformed"),
+        "a directive inside": (f"{HANDBOOK_START}\n{OLD}\n{HANDBOOK_END}\n", "barte:handbook block repeated or malformed"),
+        "crossed with the directive": (f"{HANDBOOK_START}\n{ads.START}\n{HANDBOOK_END}\n{ads.END}\n", "barte:handbook block repeated or malformed"),
+        "symlink": (ads.Entry("symlink", ""), "not a regular file"),
+    }
+
+    def test_266_AC_6_the_file_stays_as_it_is_and_the_summary_says_so(self) -> None:
+        """#266/AC-6"""
+        for what, (agents, reason) in self.CASES.items():
+            with self.subTest(what=what):
+                result = sync_from(forge := forge_with({"AGENTS.md": agents}))
+                self.assertEqual((result.code, forge.writes), (0, []))
+                self.assertIn(f"AGENTS.md: {reason}, left alone", result.summary)
+                self.assertIn(f"AGENTS.md: {reason}, left alone", result.out)
+
+    def test_266_AC_6_a_malformed_handbook_block_does_not_stop_the_directive(self) -> None:
+        """#266/AC-6"""
+        broken = f"{HANDBOOK_START}\nhandbook"
+        forge = forge_with({ads.SETTINGS: SETTINGS, "AGENTS.md": agents_md(OLD, broken)})
+        result = sync_from(forge)
+        _, files = synced(forge)
+        self.assertEqual(files["AGENTS.md"].text, agents_md(NEW, broken))
+        self.assertIn("AGENTS.md: barte:handbook block repeated or malformed, left alone", result.summary)
+
+
 class FakeResponse:
     def __init__(self, body: Value) -> None:
         self.raw = b"" if body is None else json.dumps(body).encode()
@@ -729,6 +976,15 @@ class Workflow(unittest.TestCase):
         self.assertIn("rendered: ${{ steps.render.outputs.rendered }}", render)
         self.assertIn("RENDERED: ${{ needs.render.outputs.rendered }}", job("sync"))
 
+    def test_266_AC_1_the_sync_job_reads_the_handbook_of_its_own_commit_with_the_history_that_dates_it(self) -> None:
+        """#266/AC-1"""
+        sync = job("sync")
+        self.assertEqual(sync.count("actions/checkout@"), 1)
+        self.assertRegex(sync, r"(?m)^          fetch-depth: 0$")
+        self.assertRegex(sync, r"(?m)^          sparse-checkout: \|\n            \.github/scripts\n            agents\n")
+        self.assertIn('--handbook "$GITHUB_WORKSPACE/.directive-sync/agents/handbook-block.md"', sync)
+        self.assertNotIn("handbook", job("render"))
+
     def test_the_triggers_are_the_hourly_schedule_and_the_dispatch_with_its_inputs(self) -> None:
         self.assertRegex(WORKFLOW, r'(?m)^  schedule:\n    - cron: "\d+ \* \* \* \*"')
         self.assertRegex(WORKFLOW, r"(?m)^  workflow_dispatch:\n    inputs:\n")
@@ -765,6 +1021,13 @@ class Workflow(unittest.TestCase):
         text = DOC.read_text(encoding="utf-8")
         self.assertIn("organization_projects", text)
         self.assertIn("ahrena-directive-sync.yml", text)
+
+    def test_266_AC_4_the_doc_tells_which_repositories_get_each_block(self) -> None:
+        """#266/AC-4"""
+        text = DOC.read_text(encoding="utf-8")
+        self.assertIn("barte:handbook", text)
+        self.assertIn("agents/handbook-block.md", text)
+        self.assertNotIn("não a tem hoje", text)
 
 
 if __name__ == "__main__":
