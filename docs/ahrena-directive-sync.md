@@ -22,8 +22,8 @@ check verde nesse intervalo. Este workflow abre a correção: em até uma hora d
 recebe uma issue e um pull request que trocam só o bloco.
 
 Com o bloco do handbook acontece o mesmo: o `handbook-check.yml` compara o `AGENTS.md` de cada repositório com o
-`agents/handbook-block.md` da `main`, e uma mudança nele deixa todos desatualizados. Esse check não tem janela: fica vermelho
-até o pull request da sincronização entrar.
+`agents/handbook-block.md` da `main`, e uma mudança nele deixa todos desatualizados. Esse check
+tem a mesma janela de 72 horas (#264): a versão anterior passa com aviso até lá, e depois reprova.
 
 ## Quando roda
 

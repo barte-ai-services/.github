@@ -8,7 +8,7 @@ name: ahrena-directive-sync
 #
 # The same issue and pull request keep the `barte:handbook` block of AGENTS.md equal to agents/handbook-block.md of this
 # run's commit (#266), in every repository that holds that block, whether or not it declares `ahrena`; one that does not
-# never has its `ahrena:agency` block touched. handbook-check.yml has no grace window: a caller is red until it merges.
+# never has its `ahrena:agency` block touched. handbook-check.yml has its own 72-hour window (#264).
 #
 # For each stale repository (docs/ahrena-directive-sync.md has the whole contract):
 #   - one open issue, reused across runs: Issue Type `Task`, the repository's labels that fit, the org project
